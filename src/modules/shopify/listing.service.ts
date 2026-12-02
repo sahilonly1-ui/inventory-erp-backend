@@ -314,6 +314,8 @@ export async function createListing(jobId: string): Promise<string> {
     targetId = found?.id ?? null;
   }
 
+  // The same file object goes in the product's files and on its variant, as Shopify's example does.
+  const fileFor = new Map<string, any>([...variantImages, ...gallery].map((u, i) => [u, { originalSource: u, contentType: 'IMAGE', alt: `${title} ${i + 1}` }]));
   const input: any = {
     title, handle, vendor: brand, productType: category ?? undefined,
     category: (await categoryId(s.shop, category)) ?? undefined,
@@ -322,7 +324,8 @@ export async function createListing(jobId: string): Promise<string> {
     status: 'ACTIVE',
     tags: [...tagsFor(brand, category, title, variants), 'erp-created'],
     productOptions: options,
-    files: gallery.map((u, i) => ({ originalSource: u, contentType: 'IMAGE', alt: `${title} ${i + 1}` })),
+    // Shopify needs every variant's photo in the product's files too (it is stored once).
+    files: [...fileFor.values()],
     variants: variants.map(v => ({
       ...(v.existingVariantId ? { id: v.existingVariantId } : {}),
       optionValues: [...(multiMem ? [{ optionName: 'Storage', name: v.mem }] : []), { optionName: 'Colour', name: v.colour }],
@@ -330,7 +333,7 @@ export async function createListing(jobId: string): Promise<string> {
       compareAtPrice: v.compareAt ? v.compareAt.toFixed(2) : null,
       ...(v.sku ? { sku: v.sku } : {}),
       ...(v.barcode ? { barcodes: [{ value: v.barcode }] } : {}),
-      ...(v.image ? { file: { originalSource: v.image, contentType: 'IMAGE', alt: `${title} ${v.colour} ${v.mem}` } } : {}),
+      ...(v.image ? { file: fileFor.get(v.image) } : {}),
       inventoryPolicy: 'DENY',
       inventoryItem: { tracked: true },
       inventoryQuantities: [{ locationId: s.locationId, name: 'available', quantity: v.qty }],
