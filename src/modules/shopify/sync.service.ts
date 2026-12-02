@@ -268,6 +268,30 @@ export async function linkAllExact(userId: string | null) {
   return { linked, skipped };
 }
 
+/** Links many chosen pairs at once (admin ticked them on the Link page). One Shopify read for all. */
+export async function linkMany(pairs: { productId: string; variantId: string }[], userId: string | null) {
+  const s = await requireShop();
+  if (!Array.isArray(pairs) || !pairs.length) throw new Error('Nothing selected');
+  if (pairs.length > 2000) throw new Error('Too many at once (max 2000)');
+  const variants = await loadVariants(s.shop, s.locationId);
+  const seenV = new Set<string>(), seenP = new Set<string>();
+  const result = { linked: 0, skipped: 0, problems: [] as { productId: string; reason: string }[] };
+  for (const { productId, variantId } of pairs) {
+    const skip = (reason: string) => { result.skipped++; result.problems.push({ productId, reason }); };
+    if (seenV.has(variantId)) { skip('same website product chosen for two ERP products'); continue; }
+    if (seenP.has(productId)) { skip('chosen twice'); continue; }
+    seenV.add(variantId); seenP.add(productId);
+    const v = variants.get(variantId);
+    if (!v?.inventoryItemId) { skip('website product not found'); continue; }
+    const n = await x(`INSERT INTO shopify_links ("productId", shop, "variantId", "inventoryItemId", "shopifyProductId", "variantName", "linkedBy", "linkedAt")
+                       SELECT $1,$2,$3,$4,$5,$6,$7,now() WHERE EXISTS (SELECT 1 FROM products WHERE id=$1 AND "isDeleted"=false)
+                       ON CONFLICT DO NOTHING`,
+      productId, s.shop, variantId, v.inventoryItemId, v.shopifyProductId, v.displayName, userId);
+    if (n) result.linked++; else skip('already linked (product or website item)');
+  }
+  return result;
+}
+
 // ── Price rules ────────────────────────────────────────────────────────────
 export async function rules() {
   const [list, brands] = await Promise.all([

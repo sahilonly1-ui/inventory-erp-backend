@@ -135,6 +135,11 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   const ex = await svc.linkAllExact(null);
   check('link all exact links it', ex.linked, 1);
 
+  await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('E','E','E','Galaxy E','Samsung',1,2),('F','F','F','Galaxy F','Samsung',1,2)`);
+  shop.variants.push(V(5, 0, 100), V(6, 0, 100));
+  const bulk = await svc.linkMany([{ productId: 'E', variantId: 'gid://shopify/ProductVariant/5' }, { productId: 'F', variantId: 'gid://shopify/ProductVariant/5' }, { productId: 'F', variantId: 'gid://shopify/ProductVariant/1' }, { productId: 'C', variantId: 'gid://shopify/ProductVariant/6' }], null);
+  check('bulk: links good pairs, refuses duplicate variant, taken variant and deleted product', [bulk.linked, bulk.skipped], [1, 3]);
+
   console.log('\nSwitched off:\n');
   await svc.saveSettings({ mode: 'off' });
   calls.length = 0;
