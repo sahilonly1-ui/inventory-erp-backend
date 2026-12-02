@@ -1004,13 +1004,13 @@ export function upscaleImage(url, store) {
   let u = String(url || '').trim();
   if (!/^https?:\/\//i.test(u)) return '';
   if (u.startsWith('http://')) u = 'https://' + u.slice(7);
-  if (/rukminim\d*\.flixcart\.com\/image\/\d+\/\d+\//.test(u)) u = u.replace(/\/image\/\d+\/\d+\//, '/image/832/832/').replace(/\?.*$/, '?q=90');
+  if (/rukminim\d*\.flixcart\.com\/image\/\d+\/\d+\//.test(u) && !/cms-rpd-img/.test(u)) u = u.replace(/\/image\/\d+\/\d+\//, '/image/832/832/').replace(/\?.*$/, '?q=90');
   if (/m\.media-amazon\.com\/images\/I\//.test(u) || /images-amazon\.com\/images\/I\//.test(u)) u = u.replace(/\._[^/]*?_\.(jpe?g|png|webp)$/i, '._SL1500_.$1');
   return u;
 }
 
 /** Cleans what a store page gave for a listing: full-size, unique photos (max 8) and short highlight lines. */
-export function tidyListing(raw, store) {
+export function tidyListing(raw, store, max = 8) {
   const seen = new Set();
   const images = [];
   for (const u of raw?.images || []) {
@@ -1019,8 +1019,44 @@ export function tidyListing(raw, store) {
     const key = big.replace(/\?.*$/, '').toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key); images.push(big);
-    if (images.length >= 8) break;
+    if (images.length >= max) break;
   }
   const highlights = [...new Set((raw?.highlights || []).map(h => String(h).replace(/\s+/g, ' ').trim()).filter(h => h.length > 2 && h.length < 300))].slice(0, 12);
   return { title: String(raw?.title || '').trim().slice(0, 300), images, highlights, description: String(raw?.description || '').replace(/\s+/g, ' ').trim().slice(0, 3000) };
+}
+
+/** "Ai+ Nova 2 5G (64 GB Storage, 4 GB RAM) Online at Best Price On Flipkart.com" → "Ai+ Nova 2 5G". */
+export function familyTitle(t) {
+  return String(t || '').replace(/\s+(online at best price|buy online|price in india).*$/i, '').replace(/\([^()]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+const gb = (n, unit) => (n == null ? null : Math.round(Number(n) * (/tb/i.test(unit || '') ? 1024 : /mb/i.test(unit || '') ? 1 / 1024 : 1) * 1000) / 1000);
+
+/** RAM / storage / colour of one store variant page (Flipkart titles, headings and URLs). */
+export function variantFromPage(raw, price, store) {
+  const t = `${raw?.docTitle || ''} ${raw?.h1 || ''}`;
+  let ram = null, storage = null, colour = '';
+  let m = t.match(/(\d+(?:\.\d+)?)\s*(GB|TB|MB)\s*Storage\s*,\s*(\d+(?:\.\d+)?)\s*(GB|MB|TB)\s*RAM/i);
+  if (m) { storage = gb(m[1], m[2]); ram = gb(m[3], m[4]); }
+  if (ram == null && (m = t.match(/\((\d+(?:\.\d+)?)\s*(GB|MB)\s*RAM\)/i))) ram = gb(m[1], m[2]);
+  // h1 "Ai+ Nova 2 5G (Black, 64 GB)": colour is the part without digits.
+  const paren = String(raw?.h1 || '').match(/\(([^()]*)\)/);
+  if (paren) {
+    const parts = paren[1].split(',').map(x => x.trim());
+    colour = parts.find(x => x && !/\d/.test(x)) || '';
+    const st = parts.map(x => x.match(/^(\d+(?:\.\d+)?)\s*(GB|TB)$/i)).find(Boolean);
+    if (storage == null && st) storage = gb(st[1], st[2]);
+  }
+  if (!colour) {
+    // URL slug: /ai-nova-2-5g-black-64-gb/p/… → tokens after the model name, before the storage.
+    try {
+      const seg = new URL(raw.url).pathname.split('/').filter(Boolean)[0] || '';
+      const fam = familyTitle(raw.docTitle || raw.title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      let rest = seg.startsWith(fam + '-') ? seg.slice(fam.length + 1) : '';
+      rest = rest.replace(/-?\d+(?:-\d+)?-(gb|tb)$/i, '');
+      colour = rest.split('-').filter(Boolean).map(w => w[0].toUpperCase() + w.slice(1)).join(' ');
+    } catch { /* none */ }
+  }
+  const images = tidyListing({ images: raw?.images || [] }, store, 10).images;
+  return { url: raw?.url || '', pid: raw?.pid || '', colour, ram, storage, price: price?.price ?? null, mrp: price?.mrp ?? null, inStock: price?.inStock ?? null, images };
 }
