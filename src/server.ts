@@ -97,7 +97,11 @@ async function bootstrap() {
   // the database is slow to answer, start serving anyway rather than leave
   // every request hanging — on 26 Sep a stalled connection here kept the API
   // unreachable for over five hours.
-  await Promise.race([
+  // start:prod has just applied the same schema.sql (prisma/apply-schema.mjs) and
+  // leaves /tmp/erp-schema-ok when it succeeded: replaying it again only delayed
+  // every start (and so every "server is starting up" wait) by ~40 s.
+  if (fs.existsSync('/tmp/erp-schema-ok')) logger.info('Schema already applied by start:prod — skipping the replay');
+  else await Promise.race([
     ensureSchema().catch(e => logger.warn({ msg: e?.message }, 'Schema migration failed — continuing')),
     new Promise(r => setTimeout(() => { logger.warn('Schema migration still running after 60s — starting server anyway'); r(null); }, 60_000)),
   ]);

@@ -127,18 +127,36 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   console.log('\nLink list:\n');
   shop.variants = [V(1, 2, 19500), V(2, 0, 999, 'JBL'), V(3, 0, 9000), { ...V(4, 0, 500), sku: 'Galaxy New' }];
   await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('D','D','D','Galaxy New','Samsung',1,2)`);
-  const cands = await svc.candidates();
+  const cands = await svc.candidates({ fresh: true });
+  let callsBefore = 0;
   const d = cands.products.find((p: any) => p.productId === 'D');
   check('unlinked product gets the exact website match', [d.suggestions[0]?.variantId, d.suggestions[0]?.score], ['gid://shopify/ProductVariant/4', 99]);
   check('linked products show their link, a deleted one stays listed so it can be unlinked', [!!cands.products.find((p: any) => p.productId === 'A').linked, cands.products.find((p: any) => p.productId === 'C')?.stock], [true, 0]);
   check('only free variants offered for manual linking', cands.variants.map((v: any) => v.variantId), ['gid://shopify/ProductVariant/4']);
+  callsBefore = calls.length;
   const ex = await svc.linkAllExact(null);
+  const cached = await svc.candidates();
+  check('Link page reuses the Shopify read (no new Shopify call)', calls.slice(-1)[0]?.query.includes('productVariants') && calls.length === callsBefore, true);
   check('link all exact links it', ex.linked, 1);
 
   await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('E','E','E','Galaxy E','Samsung',1,2),('F','F','F','Galaxy F','Samsung',1,2)`);
   shop.variants.push(V(5, 0, 100), V(6, 0, 100));
   const bulk = await svc.linkMany([{ productId: 'E', variantId: 'gid://shopify/ProductVariant/5' }, { productId: 'F', variantId: 'gid://shopify/ProductVariant/5' }, { productId: 'F', variantId: 'gid://shopify/ProductVariant/1' }, { productId: 'C', variantId: 'gid://shopify/ProductVariant/6' }], null);
   check('bulk: links good pairs, refuses duplicate variant, taken variant and deleted product', [bulk.linked, bulk.skipped], [1, 3]);
+
+  console.log('\nStock figure on the Link page = sync figure:\n');
+  await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('G','G','G','Phone G','Samsung',1,2),('H','H','H','Phone H','Samsung',1,2)`);
+  await db(`INSERT INTO stock_levels ("productId","warehouseId",quantity) VALUES ('G','w1',4),('H','w1',1)`);
+  const unit = (p: string, imei: string, type: string, status: string) => db(`INSERT INTO imei_inventory ("productId","warehouseId",imei1,"imeiType",status) VALUES ($1,'w1',$2,$3,$4::"ImeiStatus")`, p, imei, type, status).catch(e => console.log('unit', e.message));
+  await unit('G', '111', 'NIL', 'IN_STOCK'); await unit('G', '112', 'NIL', 'IN_STOCK'); await unit('G', '113', 'DEMO', 'IN_STOCK'); await unit('G', '114', 'NIL', 'SOLD');
+  await unit('H', '121', 'DEMO', 'IN_STOCK');
+  const { sellableStockSql } = require(B + '/src/common/sellableStock.ts');
+  const truth = (await db(`SELECT p.id, ${sellableStockSql('p')}::int AS s FROM products p WHERE p."isDeleted"=false ORDER BY p.id`)).rows.map((r: any) => [r.id, r.s]);
+  const c2 = await svc.candidates();
+  const mine = c2.products.filter((p: any) => !/deleted/.test(p.model)).map((p: any) => [p.productId, p.stock]).sort((a: any, b: any) => a[0].localeCompare(b[0]));
+  check('grouped stock matches sellableStockSql for every product', JSON.stringify(mine), JSON.stringify(truth));
+  check('IMEI product: 2 regular in stock (demo and sold not counted)', truth.find((t: any) => t[0] === 'G')[1], 2);
+  check('only a demo unit → 0', truth.find((t: any) => t[0] === 'H')[1], 0);
 
   console.log('\nSwitched off:\n');
   await svc.saveSettings({ mode: 'off' });

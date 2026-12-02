@@ -55,6 +55,19 @@ const check = (n: string, a: any, e: any) => { const ok = JSON.stringify(a) === 
   await pool.query(`UPDATE shopify_auth SET "expiresAt" = now() + interval '1 minute'`);
   const [a, b] = await Promise.all([gql('itecharena-com.myshopify.com', '{a}'), gql('itecharena-com.myshopify.com', '{b}')]);
   check('near expiry: refreshed once (not twice) and new token used', [tokenCalls.length, tokenCalls[1]?.grant_type, tokenCalls[1]?.refresh_token, a.usedToken, b.usedToken], [2, 'refresh_token', 'ref_1', 'tok_2', 'tok_2']);
+  // Throttled by Shopify: waits for the bucket to refill, then succeeds.
+  let n = 0;
+  const prevFetch = (globalThis as any).fetch;
+  (globalThis as any).fetch = async (url: any, init: any) => {
+    if (!String(url).includes('/graphql.json')) return prevFetch(url, init);
+    n++;
+    if (n === 1) return { ok: true, status: 200, json: async () => ({ errors: [{ message: 'Throttled', extensions: { code: 'THROTTLED' } }], extensions: { cost: { requestedQueryCost: 400, throttleStatus: { maximumAvailable: 1000, currentlyAvailable: 350, restoreRate: 50 } } } }) };
+    return { ok: true, status: 200, json: async () => ({ data: { fine: true }, extensions: { cost: { throttleStatus: { maximumAvailable: 1000, currentlyAvailable: 900, restoreRate: 50 } } } }) };
+  };
+  const t0 = Date.now();
+  const thr = await gql('itecharena-com.myshopify.com', '{ x }');
+  const waited = Date.now() - t0;
+  check('throttled: waits about the time Shopify needs (≈1.2 s), then succeeds', [thr.fine, waited > 900 && waited < 4000], [true, true]);
   srv.close(); await pool.end();
   console.log(failures ? `\n${failures} FAILED` : '\nAll passed'); process.exit(failures ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });

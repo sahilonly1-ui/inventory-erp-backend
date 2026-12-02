@@ -23,6 +23,9 @@ export function createApp(): Application {
     cors({
       origin: env.CORS_ORIGINS === '*' ? true : env.CORS_ORIGINS.split(',').map((o) => o.trim()),
       credentials: true,
+      // Let the browser reuse the CORS check for 10 minutes instead of sending an
+      // extra OPTIONS round-trip (India → Oregon) before every API call.
+      maxAge: 600,
     }),
   );
   // Gzip every response. Product, IMEI and report lists are large JSON, and

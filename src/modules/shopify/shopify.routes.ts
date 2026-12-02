@@ -33,7 +33,7 @@ router.get('/locations', h(async (_req, res) => {
   ok(res, await svc.locations(s.shop));
 }));
 
-router.get('/candidates', h(async (_req, res) => ok(res, await svc.candidates())));
+router.get('/candidates', h(async (req, res) => ok(res, await svc.candidates({ fresh: req.query.fresh === '1' }))));
 router.put('/links/:productId', h(async (req, res) => {
   const variantId = String(req.body?.variantId ?? '');
   ok(res, await svc.link(req.params.productId, variantId, req.user?.id ?? null));

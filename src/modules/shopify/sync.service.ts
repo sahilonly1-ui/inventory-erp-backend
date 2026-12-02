@@ -94,7 +94,32 @@ async function requireShop(): Promise<Settings & { shop: string }> {
   return s as Settings & { shop: string };
 }
 
-export async function loadVariants(shop: string, locationId: string | null): Promise<Map<string, ShopVariant>> {
+// The Link page reuses one read of the website catalogue for a few minutes, so
+// linking, unlinking and switching filters don't re-download every product from
+// Shopify each time. The sync itself always reads fresh (fresh: true).
+let variantCache: { key: string; at: number; data: Map<string, ShopVariant> } | null = null;
+const VARIANT_CACHE_MS = 10 * 60_000;
+export function forgetVariantCache() { variantCache = null; }
+
+export async function loadVariants(shop: string, locationId: string | null, opts: { fresh?: boolean } = {}): Promise<Map<string, ShopVariant>> {
+  const key = `${shop}|${locationId ?? ''}`;
+  if (!opts.fresh && variantCache && variantCache.key === key && Date.now() - variantCache.at < VARIANT_CACHE_MS) return variantCache.data;
+  // Two screens asking at once share one Shopify read.
+  if (!inflight || inflight.key !== key) {
+    const mine: { key: string; p: Promise<Map<string, ShopVariant>> } = { key, p: null as any };
+    mine.p = readVariants(shop, locationId)
+      .then(data => { variantCache = { key, at: Date.now(), data }; return data; })
+      .finally(() => { if (inflight === mine) inflight = null; });
+    inflight = mine;
+  }
+  return inflight.p;
+}
+let inflight: { key: string; p: Promise<Map<string, ShopVariant>> } | null = null;
+// One array per catalogue read, so cached suggestions can tell the catalogue is unchanged.
+const vlists = new WeakMap<Map<string, ShopVariant>, ShopVariant[]>();
+function vlistOf(m: Map<string, ShopVariant>) { let a = vlists.get(m); if (!a) { a = [...m.values()]; vlists.set(m, a); } return a; }
+
+async function readVariants(shop: string, locationId: string | null): Promise<Map<string, ShopVariant>> {
   const out = new Map<string, ShopVariant>();
   let after: string | null = null;
   for (let page = 0; page < 60; page++) {
@@ -103,7 +128,7 @@ export async function loadVariants(shop: string, locationId: string | null): Pro
         pageInfo { hasNextPage endCursor }
         nodes {
           id sku displayName price compareAtPrice
-          barcodes(first: 5) { nodes { value } }
+          barcodes(first: 3) { nodes { value } }
           product { id title vendor status }
           inventoryItem { id tracked inventoryLevel(locationId: $loc) @include(if: $withLoc) { quantities(names: ["available"]) { quantity } } }
         }
@@ -149,15 +174,17 @@ async function openOrderUnits(shop: string): Promise<Map<string, number>> {
   return out;
 }
 
+let locCache: { shop: string; at: number; data: { id: string; name: string; isActive: boolean }[] } | null = null;
 export async function locations(shop: string) {
+  if (locCache && locCache.shop === shop && Date.now() - locCache.at < 30 * 60_000) return locCache.data;
   const d: any = await gql(shop, `{ locations(first: 20) { nodes { id name isActive } } }`);
-  return d.locations.nodes as { id: string; name: string; isActive: boolean }[];
+  locCache = { shop, at: Date.now(), data: d.locations.nodes };
+  return locCache.data;
 }
 
 // ── Status ─────────────────────────────────────────────────────────────────
 export async function status() {
-  const s = await getSettings();
-  const shops = await installedShops();
+  const [s, shops, lastRun, lastLiveRun] = await Promise.all([getSettings(), installedShops(), getMeta('lastRun'), getMeta('lastLiveRun')]);
   const cur = shops.find(r => r.shop === s.shop);
   const need = SHOPIFY_SCOPES.split(',');
   const have = new Set(String(cur?.scope ?? '').split(',').map(t => t.trim()).filter(Boolean));
@@ -173,34 +200,57 @@ export async function status() {
     missingScopes: missing,
     linked: counts?.linked ?? 0,
     pendingHolds: holds?.n ?? 0,
-    lastRun: await getMeta('lastRun'),
-    lastLiveRun: await getMeta('lastLiveRun'),
+    lastRun,
+    lastLiveRun,
     running: !!running,
     installUrl: s.shop ? `https://inventory-erp-backend-iplr.onrender.com/auth?shop=${s.shop}` : null,
   };
 }
 
 // ── Linking ────────────────────────────────────────────────────────────────
-export async function candidates() { const { variantMap: _m, shop: _s, ...rest } = await buildCandidates(); return rest; }
+// Suggestions only change when the product's name/EAN/brand or the Shopify catalogue
+// changes, so they are kept per product until the next catalogue read.
+const sugMemo = new Map<string, { sig: string; list: VariantLite[]; sug: ReturnType<typeof suggest> }>();
+function suggestCached(p: { id: string; model: string; sku: string; brand: string; ean?: string | null }, list: VariantLite[]) {
+  const sig = `${p.model}|${p.sku}|${p.brand}|${p.ean ?? ''}`;
+  const hit = sugMemo.get(p.id);
+  if (hit && hit.sig === sig && hit.list === list) return hit.sug;
+  const sug = suggest(p, list, 6);
+  sugMemo.set(p.id, { sig, list, sug });
+  return sug;
+}
 
-async function buildCandidates() {
+export async function candidates(opts: { fresh?: boolean } = {}) { const { variantMap: _m, shop: _s, ...rest } = await buildCandidates(opts); return rest; }
+
+async function buildCandidates(opts: { fresh?: boolean } = {}) {
   const s = await requireShop();
   const t0 = Date.now();
-  const variants = await loadVariants(s.shop, s.locationId);
+  const variants = await loadVariants(s.shop, s.locationId, opts);
   const t1 = Date.now();
-  const vlist = [...variants.values()];
+  const vlist = vlistOf(variants);
+  // Same rule as sellableStockSql(), worked out for every product in one pass
+  // (grouped) instead of two sub-queries per product.
   const products = await q(`
-    SELECT p.id, p.model, p.sku, p.brand, p.ean, p."isDeleted" AS deleted, c.name AS category, ${sellableStockSql('p')}::int AS stock,
+    WITH u AS (
+      SELECT "productId",
+             COUNT(*) FILTER (WHERE "imeiType" = 'NIL' AND status::text = 'IN_STOCK') AS total,
+             COUNT(*) FILTER (WHERE status::text <> 'SOLD' AND ("imeiType" IN ('DEMO', 'OPEN_BOX') OR status::text IN ('DEMO', 'OPEN_BOX'))) AS held
+      FROM imei_inventory WHERE "isDeleted" = false GROUP BY "productId"),
+    sl AS (SELECT "productId", SUM(quantity) AS q FROM stock_levels GROUP BY "productId")
+    SELECT p.id, p.model, p.sku, p.brand, p.ean, p."isDeleted" AS deleted, c.name AS category,
+           (CASE WHEN COALESCE(u.total, 0) > 0 OR COALESCE(u.held, 0) > 0 THEN u.total ELSE COALESCE(sl.q, 0) END)::int AS stock,
            l."variantId" AS "linkedVariantId", l."syncStock", l."syncPrice"
     FROM products p
     LEFT JOIN product_categories c ON c.id=p."categoryId"
     LEFT JOIN shopify_links l ON l."productId"=p.id AND l.shop=$1
+    LEFT JOIN u ON u."productId"=p.id
+    LEFT JOIN sl ON sl."productId"=p.id
     WHERE p."isDeleted"=false OR l."productId" IS NOT NULL
     ORDER BY p.brand, p.model`, s.shop);
   const taken = new Set<string>(products.filter(p => p.linkedVariantId).map(p => String(p.linkedVariantId)));
   const rows = products.map(p => {
     const linked = p.linkedVariantId ? variants.get(p.linkedVariantId) : null;
-    const sug = p.linkedVariantId ? [] : suggest(p, vlist, 3, taken);
+    const sug = p.linkedVariantId ? [] : suggestCached(p, vlist).filter(g => !taken.has(g.variantId)).slice(0, 3);
     return {
       productId: p.id, model: p.deleted ? `${p.model} (deleted in ERP)` : p.model, brand: p.brand, ean: p.ean, category: p.category, stock: p.deleted ? 0 : p.stock,
       linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, check: !!linked && linkLooksWrong(p.model, linked.displayName, linked.sku), syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
@@ -209,7 +259,7 @@ async function buildCandidates() {
   });
   logger.info({ shopifyMs: t1 - t0, totalMs: Date.now() - t0, products: products.length, variants: vlist.length }, 'Shopify link candidates built');
   const unlinkedVariants = vlist.filter(v => !taken.has(v.variantId)).map(v => ({ variantId: v.variantId, name: v.displayName, sku: v.sku, vendor: v.vendor, status: v.status }));
-  return { products: rows, variants: unlinkedVariants, variantMap: variants, shop: s.shop };
+  return { products: rows, variants: unlinkedVariants, variantMap: variants, shop: s.shop, shopifyReadAt: variantCache?.at ?? Date.now() };
 }
 
 export async function link(productId: string, variantId: string, userId: string | null) {
@@ -217,8 +267,10 @@ export async function link(productId: string, variantId: string, userId: string 
   if (!/^gid:\/\/shopify\/ProductVariant\/\d+$/.test(variantId)) throw new Error('Not a Shopify variant id');
   const [p] = await q(`SELECT id FROM products WHERE id=$1 AND "isDeleted"=false`, productId);
   if (!p) throw new Error('ERP product not found');
-  const d: any = await gql(s.shop, `query($id: ID!) { productVariant(id: $id) { id displayName product { id } inventoryItem { id } } }`, { id: variantId });
-  const v = d.productVariant;
+  const cached = variantCache?.data.get(variantId);
+  const v = cached
+    ? { id: cached.variantId, displayName: cached.displayName, product: { id: cached.shopifyProductId }, inventoryItem: { id: cached.inventoryItemId } }
+    : (await gql<any>(s.shop, `query($id: ID!) { productVariant(id: $id) { id displayName product { id } inventoryItem { id } } }`, { id: variantId })).productVariant;
   if (!v) throw new Error('That variant does not exist on Shopify any more');
   const [other] = await q(`SELECT "productId" FROM shopify_links WHERE shop=$1 AND "variantId"=$2 AND "productId"<>$3`, s.shop, variantId, productId);
   if (other) throw new Error('That Shopify variant is already linked to another ERP product — unlink it there first');
@@ -273,7 +325,9 @@ export async function linkMany(pairs: { productId: string; variantId: string }[]
   const s = await requireShop();
   if (!Array.isArray(pairs) || !pairs.length) throw new Error('Nothing selected');
   if (pairs.length > 2000) throw new Error('Too many at once (max 2000)');
-  const variants = await loadVariants(s.shop, s.locationId);
+  let variants = await loadVariants(s.shop, s.locationId);
+  // Something picked that the cached catalogue doesn't have (added on Shopify meanwhile): read it fresh once.
+  if (pairs.some(x => !variants.has(x.variantId))) variants = await loadVariants(s.shop, s.locationId, { fresh: true });
   const seenV = new Set<string>(), seenP = new Set<string>();
   const result = { linked: 0, skipped: 0, problems: [] as { productId: string; reason: string }[] };
   for (const { productId, variantId } of pairs) {
@@ -349,7 +403,7 @@ async function runOnce(opts: RunOptions) {
     stockChanges: 0, priceChanges: 0, held: 0, failed: 0, skipped: 0, ms: 0, error: null as string | null };
   if (!links.length) { summary.ms = Date.now() - started; await setMeta('lastRun', summary); return summary; }
 
-  const [variants, orders] = await Promise.all([loadVariants(s.shop, s.locationId), doStock ? openOrderUnits(s.shop) : Promise.resolve(new Map<string, number>())]);
+  const [variants, orders] = await Promise.all([loadVariants(s.shop, s.locationId, { fresh: true }), doStock ? openOrderUnits(s.shop) : Promise.resolve(new Map<string, number>())]);
   const ruleRows = doPrice ? await q(`SELECT "brandKey", store FROM shopify_price_rules`) : [];
   const ruleOf = new Map<string, string>(ruleRows.map(r => [r.brandKey, r.store]));
   const rejected = new Map<string, number>((await q(`SELECT "productId", "proposedPrice"::float AS p FROM shopify_price_holds WHERE status='rejected'`)).map(r => [r.productId, r.p]));

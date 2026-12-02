@@ -101,11 +101,21 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
  * throttling, 5xx and network failures. Mutations that change stock carry an
  * idempotency key, so a retry can never apply twice.
  */
+// Shopify's query-cost bucket, as last reported. Used to wait exactly as long as
+// needed instead of firing a request that will be throttled and retried blind.
+let bucket = { available: 1000, max: 1000, restore: 50, at: 0 };
+const bucketNow = () => Math.min(bucket.max, bucket.available + ((Date.now() - bucket.at) / 1000) * bucket.restore);
+
 export async function gql<T = any>(shop: string, query: string, variables: Record<string, unknown> = {}): Promise<T> {
   let lastErr: Error | null = null;
   let forced = false;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    if (attempt) await sleep(Math.min(8000, 600 * 2 ** attempt));
+  let waitMs = 0;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    if (attempt) await sleep(waitMs || Math.min(8000, 600 * 2 ** attempt));
+    waitMs = 0;
+    // Keep a reserve of ~300 points: if the bucket is lower, wait for it to refill first.
+    const need = 300 - bucketNow();
+    if (bucket.at && need > 0) await sleep(Math.min(10_000, (need / bucket.restore) * 1000));
     let res: Response;
     try {
       const token = await accessToken(shop, forced);
@@ -121,9 +131,19 @@ export async function gql<T = any>(shop: string, query: string, variables: Recor
     if (res.status === 429 || res.status >= 500) { lastErr = new ShopifyError(`Shopify busy (${res.status})`, true); continue; }
     const json: any = await res.json().catch(() => null);
     if (!json) { lastErr = new ShopifyError('Unreadable reply from Shopify', true); continue; }
+    const cost = json.extensions?.cost;
+    if (cost?.throttleStatus) {
+      const t = cost.throttleStatus;
+      bucket = { available: Number(t.currentlyAvailable) || 0, max: Number(t.maximumAvailable) || 1000, restore: Number(t.restoreRate) || 50, at: Date.now() };
+    }
     if (json.errors?.length) {
       const msg = json.errors.map((e: any) => e.message).join('; ');
-      if (json.errors.some((e: any) => e.extensions?.code === 'THROTTLED')) { lastErr = new ShopifyError(msg, true); continue; }
+      if (json.errors.some((e: any) => e.extensions?.code === 'THROTTLED')) {
+        // Wait exactly until the bucket holds what this query asked for.
+        const asked = Number(cost?.requestedQueryCost) || 300;
+        waitMs = Math.min(15_000, Math.max(500, ((asked - bucketNow()) / bucket.restore) * 1000 + 200));
+        lastErr = new ShopifyError(msg, true); continue;
+      }
       throw new ShopifyError(msg);
     }
     return json.data as T;
