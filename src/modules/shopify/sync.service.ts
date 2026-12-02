@@ -21,7 +21,7 @@ import { STORE_KEYS } from '../pricewatch/stores';
 import { gql, installedShops } from './client';
 import { SHOPIFY_SCOPES } from './oauth';
 import { brandKey, compareAtFor, decidePrice, websiteQuantity } from './rules';
-import { suggest, isExact, VariantLite } from './match';
+import { suggest, isExact, linkLooksWrong, VariantLite } from './match';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
 const x = (sql: string, ...p: unknown[]) => prisma.$executeRawUnsafe(sql, ...p);
@@ -203,7 +203,7 @@ async function buildCandidates() {
     const sug = p.linkedVariantId ? [] : suggest(p, vlist, 3, taken);
     return {
       productId: p.id, model: p.deleted ? `${p.model} (deleted in ERP)` : p.model, brand: p.brand, ean: p.ean, category: p.category, stock: p.deleted ? 0 : p.stock,
-      linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
+      linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, check: !!linked && linkLooksWrong(p.model, linked.displayName, linked.sku), syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
       suggestions: sug.map(g => ({ ...g, name: variants.get(g.variantId)!.displayName, sku: variants.get(g.variantId)!.sku, status: variants.get(g.variantId)!.status })),
     };
   });

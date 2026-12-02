@@ -77,3 +77,12 @@ export function suggest(p: ErpLite, variants: VariantLite[], max = 3, skip?: Set
 
 /** Only these are offered for one-click "confirm all": same barcode or same name as the website SKU. */
 export const isExact = (s: Suggestion) => s.score >= 99;
+
+/** For an existing link: true when the colour/variant in the ERP name's brackets is missing from the website name. */
+export function linkLooksWrong(model: string, websiteName: string, websiteSku: string | null): boolean {
+  const want = bracketTokens(model);
+  if (!want.size) return false;
+  const have = tokens(`${websiteSku ?? ''} ${websiteName}`);
+  for (const t of want) if (!have.has(t)) return true;
+  return false;
+}
