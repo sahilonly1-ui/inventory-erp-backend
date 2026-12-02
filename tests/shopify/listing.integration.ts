@@ -100,6 +100,16 @@ const PAGE = {
   check('every ERP product of the model linked', links.map((l: any) => [l.productId, l.variantName]), [['black', 'Ai+ Nova 2 5G - 6 GB RAM + 128 GB / Black'], ['black64', 'Ai+ Nova 2 5G - 4 GB RAM + 64 GB / Black'], ['blue', 'Ai+ Nova 2 5G - 6 GB RAM + 128 GB / Blue']]);
   check('note about the variant without a price', /Pink/.test((await L.listJobs())[0].error || ''), true);
 
+  console.log('\nAnother model mixed into the page:\n');
+  calls.length = 0;
+  await L.requestListings(['blue'], null);
+  const jm = await L.botJobs(5);
+  const mixed = { ...PAGE, family: 'Ai+ Nova 2 5G', variants: [...PAGE.variants.map((v: any) => ({ ...v, family: 'Ai+ Nova 2 5G' })), { ...pv('Thermo Orange', 6, 128, 24999), family: 'Infinix HOT 70 Pro 5G' }] };
+  await L.botResult(jm[0].id, mixed);
+  const setM = calls.find(c => c.query.includes('productSet'));
+  check('variants of another model never reach the listing', setM.variables.input.variants.some((v: any) => /Thermo/.test(JSON.stringify(v.optionValues))), false);
+  check('… and its price is not used', setM.variables.input.variants.some((v: any) => v.price === '24999.00'), false);
+
   console.log('\nRebuild & safety:\n');
   calls.length = 0;
   r = await L.requestListings(['blue'], null);

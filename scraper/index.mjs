@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, tidyListing, variantFromPage, familyTitle } from './lib.mjs';
+import { debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, tidyListing, variantFromPage, familyTitle, flipkartSlug } from './lib.mjs';
 
 const API = process.env.API_BASE || 'https://inventory-erp-backend-iplr.onrender.com/api/v1';
 const KEY = process.env.AGENT_KEY;
@@ -1622,22 +1622,33 @@ async function readListing(context, job) {
   const first = await readOnePage(context, job.url, job.store, job.name, { specs: true });
   if (!first.ok) return first;
   const pages = new Map([[first.raw.pid || job.url, first]]);
+  const famTitle = familyTitle(first.raw.docTitle || first.raw.title);
+  const rejected = [];
   if (job.store === 'flipkart') {
-    const queue = [...first.raw.swatches];
+    // Only the SAME model's variants: the link must have the model's URL name
+    // (/ai-nova-2-5g-…) and the page it opens must carry the same model title.
+    // Without this, a "similar products" or "compare" link near the top pulled
+    // other phones (Infinix, Samsung…) into the listing.
+    const famSlug = flipkartSlug(famTitle);
+    const sameModelLink = sw => { try { return new URL(sw.href).pathname.split('/').filter(Boolean)[0].startsWith(famSlug + '-'); } catch { return false; } };
+    const queue = first.raw.swatches.filter(sameModelLink);
     const seen = new Set([first.raw.pid]);
-    while (queue.length && pages.size < 40) {
+    while (queue.length && pages.size < 30) {
       const sw = queue.shift();
       if (!sw.pid || seen.has(sw.pid)) continue;
       seen.add(sw.pid);
       await sleep(600);
       const r = await readOnePage(context, sw.href, job.store, job.name);
       if (!r.ok) continue;
+      const t = familyTitle(r.raw.docTitle || r.raw.title);
+      if (t.toLowerCase() !== famTitle.toLowerCase()) { rejected.push(t); continue; }
       pages.set(sw.pid, r);
-      // A storage variant's page lists its own colours: walk those too.
-      for (const s2 of r.raw.swatches) if (s2.pid && !seen.has(s2.pid)) queue.push(s2);
+      // A storage variant's page lists its own colours: walk those too (same model only).
+      for (const s2 of r.raw.swatches) if (s2.pid && !seen.has(s2.pid) && sameModelLink(s2)) queue.push(s2);
     }
+    if (rejected.length) console.log(`    skipped ${rejected.length} page(s) of other models: ${[...new Set(rejected)].slice(0, 4).join(', ')}`);
   }
-  const variants = [...pages.values()].map(p => variantFromPage(p.raw, { price: p.price, mrp: p.mrp, inStock: p.inStock }, job.store));
+  const variants = [...pages.values()].map(p => ({ ...variantFromPage(p.raw, { price: p.price, mrp: p.mrp, inStock: p.inStock }, job.store), family: familyTitle(p.raw.docTitle || p.raw.title) }));
   const base = tidyListing({ ...first.raw, images: first.raw.images }, job.store);
   const showcase = tidyListing({ images: [...pages.values()].flatMap(p => p.raw.showcase) }, job.store, 15).images;
   return { ok: true, title: base.title, family: familyTitle(first.raw.docTitle || first.raw.title), highlights: base.highlights, description: base.description, images: variants[0]?.images ?? base.images, showcase, variants, specs: first.raw.specs || [] };

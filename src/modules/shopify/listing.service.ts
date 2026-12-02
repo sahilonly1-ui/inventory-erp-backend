@@ -146,7 +146,7 @@ export async function botJobs(limit = 5) {
 
 export interface PageResult {
   ok: boolean; error?: string; title?: string; family?: string; images?: string[]; highlights?: string[]; description?: string;
-  showcase?: string[]; variants?: { url?: string; colour?: string; ram?: number | null; storage?: number | null; price?: number | null; mrp?: number | null; inStock?: boolean | null; images?: string[] }[];
+  showcase?: string[]; variants?: { family?: string; url?: string; colour?: string; ram?: number | null; storage?: number | null; price?: number | null; mrp?: number | null; inStock?: boolean | null; images?: string[] }[];
 }
 
 const numOrNull = (v: unknown) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
@@ -161,6 +161,19 @@ export async function botResult(id: string, r: PageResult) {
     ram: numOrNull(v?.ram), storage: numOrNull(v?.storage), price: numOrNull(v?.price), mrp: numOrNull(v?.mrp),
     inStock: typeof v?.inStock === 'boolean' ? v.inStock : null, images: cleanImages(Array.isArray(v?.images) ? v.images : [], 10),
   }));
+  // Only the model this listing is for: a page of another model (a "similar products"
+  // link the scraper should never have followed) is dropped here as well.
+  const fam = String(r?.family ?? '').trim().toLowerCase();
+  const famOf = (v: any) => String(v?.family ?? '').trim().toLowerCase();
+  const otherModels = fam ? rawVariants.filter(v => famOf(v) && famOf(v) !== fam).map(famOf) : [];
+  if (otherModels.length) {
+    for (let k = variants.length - 1; k >= 0; k--) if (famOf(rawVariants[k]) && famOf(rawVariants[k]) !== fam) variants.splice(k, 1);
+    logger.warn({ id, otherModels: [...new Set(otherModels)] }, 'Listing: pages of other models dropped');
+  }
+  if (variants.length > 30) {
+    await x(`UPDATE shopify_listing_jobs SET status='failed', error=$2, "leasedAt"=NULL, "updatedAt"=now() WHERE id=$1`, id, `the store page showed ${variants.length} variants — more than one model mixed in? Not created; check the store link on Market Prices`);
+    return { ok: true, status: 'failed' };
+  }
   const photos = variants.reduce((n, v) => n + v.images.length, 0);
   if (!r?.ok || !photos) {
     const err = r?.ok ? 'no product photos found on the page' : String(r?.error || 'page could not be read').slice(0, 300);

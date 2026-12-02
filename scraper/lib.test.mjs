@@ -571,3 +571,10 @@ assert.equal(familyTitle('Ai+ Nova 2 5G (64 GB Storage, 4 GB RAM) Online at Best
   assert.deepEqual([dd.images.length, dd.highlights], [1, ['6000 mAh Battery']]);
 }
 console.log('listing variants ok');
+
+import { flipkartSlug } from './lib.mjs';
+assert.equal(flipkartSlug('Ai+ Nova 2 5G'), 'ai-nova-2-5g');
+assert.ok('ai-nova-2-5g-black-64-gb'.startsWith(flipkartSlug('Ai+ Nova 2 5G') + '-'));
+assert.ok(!'infinix-hot-70-pro-5g-thermo-orange-128-gb'.startsWith(flipkartSlug('Ai+ Nova 2 5G') + '-'));
+assert.ok(!'ai-nova-2-neo-5g-black-128-gb'.startsWith(flipkartSlug('Ai+ Nova 2 5G') + '-'));
+console.log('same-model links ok');
