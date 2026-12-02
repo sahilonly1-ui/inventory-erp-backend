@@ -15,8 +15,21 @@ import importRoutes from '../modules/imports/import.routes';
 import priceWatchRoutes from '../modules/pricewatch/pricewatch.routes';
 import specsRoutes from '../modules/specs/specs.routes';
 import festiveRoutes from '../modules/festive/festive.routes';
+import shopifyRoutes from '../modules/shopify/shopify.routes';
+import { stockMaybeChanged } from '../modules/shopify/sync.service';
 
 const router = Router();
+
+// Any successful change on a route that can move stock asks the Shopify sync to
+// re-check within ~15 s. Covers every Stock In / Stock Out / IMEI / import path,
+// including ones that don't raise a stock event. Does nothing while the sync is off.
+const STOCK_ROUTES = /^\/(inventory|imei|marketplace|products|imports|warehouses)(\/|$)/;
+router.use((req, res, next) => {
+  if (req.method !== 'GET' && STOCK_ROUTES.test(req.path)) {
+    res.on('finish', () => { if (res.statusCode < 400) stockMaybeChanged(); });
+  }
+  next();
+});
 
 router.get('/health', async (_req: Request, res: Response) => {
   try {
@@ -42,5 +55,6 @@ router.use('/imports', importRoutes);
 router.use('/specs', specsRoutes);
 router.use('/festive', festiveRoutes); // festival calendar for the ERP's look (public read)
 router.use('/price-watch', priceWatchRoutes); // admin-only market price tracker
+router.use('/shopify', shopifyRoutes); // admin-only ERP → Shopify stock & price sync
 
 export default router;

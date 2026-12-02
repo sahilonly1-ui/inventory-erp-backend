@@ -1,0 +1,68 @@
+/**
+ * Pure decision rules for the Shopify sync — no database, no network.
+ * Everything that decides a stock figure or a price for the website lives here
+ * so it can be tested on its own (src/__tests__/shopifyRules.test.ts).
+ */
+
+/** How many units the website may sell. Never negative, never fractional. */
+export function websiteQuantity(erpSellable: number, openOnlineOrders: number): number {
+  const a = Number.isFinite(erpSellable) ? Math.floor(erpSellable) : 0;
+  const b = Number.isFinite(openOnlineOrders) ? Math.max(0, Math.floor(openOnlineOrders)) : 0;
+  return Math.max(0, a - b);
+}
+/*
+ * Why open orders are subtracted: when a customer orders on the website, Shopify
+ * lowers its own stock at once, but the ERP still holds the unit until staff do
+ * Stock Out. Setting Shopify back to the ERP figure in that gap would put the sold
+ * unit on sale again. Counting the unfulfilled order lines keeps the website at
+ * what is really free to sell. Once staff stock it out AND mark the order
+ * fulfilled, both sides agree again. Between those two steps the website shows
+ * one fewer, never one more — errors only ever fall on the safe side.
+ */
+
+export interface PriceInput {
+  current: number | null;          // price on Shopify now
+  market: number | null;           // price read from the chosen store
+  marketStatus: string | null;     // snapshot status ('ok' required)
+  marketAgeHours: number | null;   // how old the reading is
+  mrp: number | null;              // ERP MRP (products.sellingPrice)
+  cost: number | null;             // ERP cost price
+  maxChangePct: number;            // above this the change is held for approval
+  maxAgeHours: number;             // older readings are not used
+}
+
+export type PriceDecision =
+  | { action: 'none'; reason: string }
+  | { action: 'skip'; reason: string }
+  | { action: 'hold'; price: number; reason: string }
+  | { action: 'apply'; price: number; reason: string };
+
+const good = (n: number | null | undefined): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
+
+export function decidePrice(i: PriceInput): PriceDecision {
+  if (i.marketStatus !== 'ok') return { action: 'skip', reason: `store reading not clean (${i.marketStatus ?? 'none'})` };
+  if (!good(i.market)) return { action: 'skip', reason: 'no price on the store page' };
+  if (i.marketAgeHours === null || !(i.marketAgeHours <= i.maxAgeHours)) return { action: 'skip', reason: `store reading older than ${i.maxAgeHours}h` };
+  const price = Math.round(i.market);
+  if (price < 1) return { action: 'skip', reason: 'price rounds to zero' };
+  if (good(i.current) && Math.round(i.current) === price) return { action: 'none', reason: 'already this price' };
+
+  if (good(i.mrp) && price > Math.round(i.mrp)) return { action: 'hold', price, reason: `above MRP ₹${Math.round(i.mrp)}` };
+  if (good(i.cost) && price < i.cost) return { action: 'hold', price, reason: `below cost price ₹${Math.round(i.cost)}` };
+  if (good(i.current)) {
+    const pct = (Math.abs(price - i.current) / i.current) * 100;
+    if (pct > i.maxChangePct) return { action: 'hold', price, reason: `${pct.toFixed(1)}% change (limit ${i.maxChangePct}%)` };
+  } else {
+    return { action: 'hold', price, reason: 'website has no price yet' };
+  }
+  return { action: 'apply', price, reason: 'matched store price' };
+}
+
+/** "Compare at" (struck-through) price: MRP when it is above the selling price, otherwise none. */
+export function compareAtFor(price: number, mrp: number | null): number | null {
+  return good(mrp) && Math.round(mrp) > price ? Math.round(mrp) : null;
+}
+
+/** Brand key used for the brand → store rules: case, spacing and odd characters ignored. */
+export const brandKey = (b: string | null | undefined) =>
+  String(b ?? '').replace(/[ ​-‍﻿]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();

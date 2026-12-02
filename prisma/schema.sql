@@ -700,3 +700,69 @@ CREATE TABLE IF NOT EXISTS price_watch_rejected (
 
 -- When a spec entry was last re-checked in the background (for a real source, or by a newer parser).
 ALTER TABLE spec_entries ADD COLUMN IF NOT EXISTS "checkedAt" TIMESTAMPTZ;
+
+-- ── Shopify sync (admin-only) ─────────────────────────────────────────────
+-- Tokens are AES-GCM encrypted by the server before they are stored here.
+CREATE TABLE IF NOT EXISTS shopify_auth (
+  shop TEXT PRIMARY KEY,
+  "accessToken" TEXT NOT NULL,
+  "refreshToken" TEXT,
+  "expiresAt" TIMESTAMPTZ,
+  "refreshExpiresAt" TIMESTAMPTZ,
+  scope TEXT NOT NULL DEFAULT '',
+  "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- One ERP product is one Shopify variant, confirmed by the admin. Nothing unlinked is ever touched.
+CREATE TABLE IF NOT EXISTS shopify_links (
+  "productId" TEXT PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+  shop TEXT NOT NULL,
+  "variantId" TEXT NOT NULL,
+  "inventoryItemId" TEXT NOT NULL,
+  "shopifyProductId" TEXT NOT NULL,
+  "variantName" TEXT,
+  "syncStock" BOOLEAN NOT NULL DEFAULT true,
+  "syncPrice" BOOLEAN NOT NULL DEFAULT true,
+  "linkedBy" TEXT,
+  "linkedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS shopify_links_variant_uq ON shopify_links(shop, "variantId");
+-- Brand → which store's price the website follows (amazon, flipkart, reliance, croma, official).
+CREATE TABLE IF NOT EXISTS shopify_price_rules (
+  "brandKey" TEXT PRIMARY KEY,
+  brand TEXT NOT NULL,
+  store TEXT NOT NULL,
+  "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+  "updatedBy" TEXT
+);
+CREATE TABLE IF NOT EXISTS shopify_settings (
+  key TEXT PRIMARY KEY,
+  value JSONB NOT NULL,
+  "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Every planned or made change, kept 90 days. dry = only planned (dry run).
+CREATE TABLE IF NOT EXISTS shopify_sync_log (
+  id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  "runId" TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  "productId" TEXT,
+  "variantId" TEXT,
+  name TEXT,
+  "oldValue" TEXT,
+  "newValue" TEXT,
+  status TEXT NOT NULL,
+  reason TEXT,
+  dry BOOLEAN NOT NULL DEFAULT false,
+  "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS shopify_sync_log_time ON shopify_sync_log("createdAt" DESC);
+CREATE INDEX IF NOT EXISTS shopify_sync_log_run ON shopify_sync_log("runId");
+-- Price changes that broke a safety rule wait here for the admin.
+CREATE TABLE IF NOT EXISTS shopify_price_holds (
+  "productId" TEXT PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+  "currentPrice" NUMERIC(12,2),
+  "proposedPrice" NUMERIC(12,2) NOT NULL,
+  store TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE shopify_price_holds ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';

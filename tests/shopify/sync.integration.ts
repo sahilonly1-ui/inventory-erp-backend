@@ -1,0 +1,136 @@
+/**
+ * Needs a throwaway local Postgres with prisma/schema.sql applied (socket /tmp/pg, port 55432).
+ * Shopify is faked at fetch(). It wipes the products and Shopify tables of THAT database — never point it at Supabase.
+ * Run from the repo root: npx ts-node --transpile-only tests/shopify/sync.integration.ts
+ */
+// Integration test: real Postgres + the real sync service, Shopify faked at fetch().
+process.env.DATABASE_URL = 'postgresql://postgres@localhost:55432/postgres';
+process.env.JWT_ACCESS_SECRET = 'x'.repeat(40); process.env.JWT_REFRESH_SECRET = 'y'.repeat(40);
+process.env.NODE_ENV = 'production'; process.env.SHOPIFY_API_SECRET = 'test-secret-0123456789'; process.env.SHOPIFY_API_KEY = 'k';
+const B = require('path').join(__dirname, '..', '..');
+const { Pool } = require(B + '/node_modules/pg');
+const pool = new Pool({ host: '/tmp/pg', port: 55432, user: 'postgres', database: 'postgres' });
+// Replace the Prisma client with pg for raw SQL (Prisma engines can't be downloaded here).
+const prismaPath = require.resolve(B + '/src/config/prisma.ts');
+const shim = { $queryRawUnsafe: async (sql: string, ...p: any[]) => (await pool.query(sql, p)).rows, $executeRawUnsafe: async (sql: string, ...p: any[]) => (await pool.query(sql, p)).rowCount };
+require.cache[prismaPath] = { id: prismaPath, filename: prismaPath, loaded: true, exports: { prisma: shim, inTransaction: () => false, inOneTransaction: (f: any) => f() } } as any;
+
+const calls: { query: string; variables: any }[] = [];
+let shop: any = {};
+(globalThis as any).fetch = async (url: string, init: any) => {
+  const body = JSON.parse(init.body);
+  calls.push(body);
+  const qy: string = body.query;
+  const json = (d: any) => ({ ok: true, status: 200, json: async () => ({ data: d }) });
+  if (qy.includes('productVariants(first: 100')) return json({ productVariants: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: shop.variants } });
+  if (qy.includes('orders(first: 50')) return json({ orders: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: shop.orders } });
+  if (qy.includes('inventorySetQuantities')) return json({ inventorySetQuantities: { userErrors: shop.invErrors ?? [] } });
+  if (qy.includes('productVariantsBulkUpdate')) return json({ productVariantsBulkUpdate: { userErrors: [] } });
+  if (qy.includes('productVariant(id')) return json({ productVariant: { id: body.variables.id, displayName: 'X', product: { id: 'gid://shopify/Product/9' }, inventoryItem: { id: 'gid://shopify/InventoryItem/9' } } });
+  throw new Error('unexpected query ' + qy.slice(0, 60));
+};
+
+let failures = 0;
+const check = (n: string, a: any, e: any) => { const ok = JSON.stringify(a) === JSON.stringify(e); if (!ok) failures++; console.log(`${ok ? '  PASS' : '  FAIL'}  ${n}${ok ? '' : `\n        expected ${JSON.stringify(e)}, got ${JSON.stringify(a)}`}`); };
+const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id: `gid://shopify/ProductVariant/${n}`, sku: `sku${n}`, displayName: `Var ${n}`, price: String(price), compareAtPrice: null, barcodes: { nodes: [] }, product: { id: `gid://shopify/Product/${n}`, title: `P${n}`, vendor, status: 'ACTIVE' }, inventoryItem: { id: `gid://shopify/InventoryItem/${n}`, tracked: true, inventoryLevel: { quantities: [{ quantity: avail }] } } });
+
+(async () => {
+  const svc = require(B + '/src/modules/shopify/sync.service.ts');
+  const { seal } = require(B + '/src/modules/shopify/client.ts');
+  const db = (s: string, ...p: any[]) => pool.query(s, p);
+  for (const t of ['shopify_sync_log', 'shopify_price_holds', 'shopify_links', 'shopify_price_rules', 'shopify_settings', 'shopify_auth', 'price_snapshots', 'price_watch_group_products', 'price_watch_items', 'imei_inventory', 'stock_levels', 'products', 'warehouses']) await db(`DELETE FROM ${t}`);
+  await db(`INSERT INTO warehouses (id, code, name) VALUES ('w1','W1','Main')`).catch(async e => { console.log('wh', e.message); });
+  const prod = (id: string, model: string, brand: string, mrp: number, cost: number, del = false) => db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice", "isDeleted") VALUES ($1,$1,$1,$2,$3,$5,$4,$6)`, id, model, brand, mrp, cost, del);
+  await prod('A', 'Galaxy A', 'Samsung', 25000, 17000);
+  await prod('B', 'JBL B', 'JBL', 1500, 800);
+  await prod('C', 'Old C', 'Samsung', 9000, 5000, true);
+  await db(`INSERT INTO stock_levels ("productId","warehouseId",quantity) VALUES ('A','w1',3),('B','w1',0),('C','w1',4)`);
+  await db(`INSERT INTO price_watch_items (id,"productId",name,brand) VALUES ('iA','A','Galaxy A','Samsung')`);
+  const snap = (price: number, status = 'ok', hoursAgo = 1) => db(`INSERT INTO price_snapshots ("itemId",store,status,price,"fetchedAt") VALUES ('iA','flipkart',$2,$1, now() - ($3 || ' hours')::interval)`, price, status, String(hoursAgo));
+  await snap(19500);
+  await db(`INSERT INTO shopify_auth (shop,"accessToken",scope) VALUES ('t.myshopify.com',$1,'write_products')`, seal('shpat_test'));
+  await svc.saveSettings({ shop: 't.myshopify.com' });
+  await svc.saveSettings({ locationId: 'gid://shopify/Location/1', mode: 'live' });
+  await svc.setRule('Samsung', 'flipkart', null);
+  for (const [p, n] of [['A', 1], ['B', 2], ['C', 3]] as const) await db(`INSERT INTO shopify_links ("productId",shop,"variantId","inventoryItemId","shopifyProductId") VALUES ($1,'t.myshopify.com',$2,$3,$4)`, p, `gid://shopify/ProductVariant/${n}`, `gid://shopify/InventoryItem/${n}`, `gid://shopify/Product/${n}`);
+
+  shop = { variants: [V(1, 5, 20000), V(2, 2, 999, 'JBL'), V(3, 1, 9000)], orders: [{ cancelledAt: null, lineItems: { nodes: [{ unfulfilledQuantity: 1, variant: { id: 'gid://shopify/ProductVariant/1' } }] } }, { cancelledAt: '2026-01-01', lineItems: { nodes: [{ unfulfilledQuantity: 5, variant: { id: 'gid://shopify/ProductVariant/1' } }] } }] };
+
+  console.log('\nDry run:\n');
+  calls.length = 0;
+  const dry = await svc.run({ dry: true, trigger: 'test' });
+  const writes = () => calls.filter(c => c.query.trim().startsWith('mutation'));
+  check('dry run sends no change to Shopify', writes().length, 0);
+  check('plans 3 stock changes and 1 price change', [dry.stockChanges, dry.priceChanges], [3, 1]);
+  const log = await svc.runLog(dry.runId);
+  const row = (k: string, p: string) => log.find((r: any) => r.kind === k && r.productId === p);
+  check('A: 3 in ERP − 1 open order (cancelled order ignored) = 2', [row('stock', 'A').oldValue, row('stock', 'A').newValue], ['5', '2']);
+  check('B: ERP 0 → website 0', row('stock', 'B').newValue, '0');
+  check('C: deleted in ERP → website 0', row('stock', 'C').newValue, '0');
+  check('A price follows Flipkart', [row('price', 'A').oldValue, row('price', 'A').newValue, row('price', 'A').status], ['20000', '19500', 'planned']);
+  check('JBL has no rule → no price row', row('price', 'B'), undefined);
+  check('dry rows are marked dry', log.every((r: any) => r.dry === true), true);
+
+  console.log('\nLive run:\n');
+  calls.length = 0;
+  const live = await svc.run({ dry: false, trigger: 'test' });
+  const inv = writes().find(c => c.query.includes('inventorySetQuantities'))!;
+  check('one stock call, idempotency key present', [writes().filter(c => c.query.includes('inventorySetQuantities')).length, /@idempotent\(key: "[0-9a-f-]+-s0"\)/.test(inv.query)], [1, true]);
+  check('compare-and-set uses the figure read from Shopify', inv.variables.input.quantities.map((q: any) => [q.quantity, q.changeFromQuantity]), [[2, 5], [0, 2], [0, 1]]);
+  const pr = writes().find(c => c.query.includes('productVariantsBulkUpdate'))!;
+  check('price call: 19500 with MRP as compare-at', pr.variables.variants, [{ id: 'gid://shopify/ProductVariant/1', price: '19500.00', compareAtPrice: '25000.00' }]);
+  check('live summary', [live.stockChanges, live.priceChanges, live.failed], [3, 1, 0]);
+  check('live rows applied', (await svc.runLog(live.runId)).map((r: any) => r.status).sort(), ['applied', 'applied', 'applied', 'applied']);
+
+  console.log('\nStock changed on Shopify mid-run (compare fails):\n');
+  shop.invErrors = [{ code: 'COMPARE_QUANTITY_STALE', message: 'stale' }];
+  calls.length = 0;
+  const stale = await svc.run({ dry: false, price: false, trigger: 'test' });
+  check('nothing counted as applied, all failed, retried one by one', [stale.stockChanges, stale.failed, writes().length], [0, 3, 4]);
+  shop.invErrors = [];
+
+  console.log('\nPrice safety:\n');
+  shop.variants = [V(1, 2, 19500)];
+  await snap(26000);
+  calls.length = 0;
+  const held = await svc.run({ dry: false, stock: false, trigger: 'test' });
+  check('above MRP is held, nothing written', [held.held, writes().length], [1, 0]);
+  const holds = await svc.listHolds();
+  check('hold listed with reason', [holds.length, holds[0].proposedPrice, /MRP/.test(holds[0].reason)], [1, 26000, true]);
+  await svc.rejectHold('A');
+  const again = await svc.run({ dry: false, stock: false, trigger: 'test' });
+  check('rejected price is not held again', [again.held, (await svc.listHolds()).length], [0, 0]);
+  await snap(19000, 'suspect');
+  const sus = await svc.run({ dry: false, stock: false, trigger: 'test' });
+  check('suspect reading → skipped, no write', [sus.skipped >= 1, sus.priceChanges], [true, 0]);
+  await snap(19000, 'ok', 50);
+  const old = await svc.run({ dry: false, stock: false, trigger: 'test' });
+  check('reading older than 36h → skipped', old.priceChanges, 0);
+  await snap(16500);
+  await svc.run({ dry: false, stock: false, trigger: 'test' });
+  calls.length = 0;
+  await svc.approveHold('A');
+  check('approve writes the held price', writes()[0]?.variables?.variants?.[0]?.price, '16500.00');
+  check('hold gone after approve', (await svc.listHolds()).length, 0);
+
+  console.log('\nLinking:\n');
+  let err = '';
+  try { await svc.link('B', 'gid://shopify/ProductVariant/1', null); } catch (e: any) { err = e.message; }
+  check('one variant cannot be linked to two products', /already linked/.test(err), true);
+  err = '';
+  try { await svc.link('A', 'not-an-id', null); } catch (e: any) { err = e.message; }
+  check('bad variant id refused', /Not a Shopify variant/.test(err), true);
+  err = '';
+  try { await svc.saveSettings({ shop: 'other.myshopify.com' }); } catch (e: any) { err = e.message; }
+  check('cannot point the sync at a store that has not installed the app', /not installed/.test(err), true);
+
+  console.log('\nSwitched off:\n');
+  await svc.saveSettings({ mode: 'off' });
+  calls.length = 0;
+  await svc.tick();
+  check('tick does nothing while off', calls.length, 0);
+
+  console.log(failures ? `\n${failures} FAILED\n` : '\nAll passed\n');
+  await pool.end();
+  process.exit(failures ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(1); });

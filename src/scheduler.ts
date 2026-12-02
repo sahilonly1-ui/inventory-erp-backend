@@ -2,6 +2,8 @@ import cron from 'node-cron';
 import { logger } from './config/logger';
 import { sendDailyStockInBackup } from './modules/reports/dailyBackup.service';
 import { tick as priceWatchTick } from './modules/pricewatch/pricewatch.service';
+import { tick as shopifyTick, stockChanged as shopifyStockChanged } from './modules/shopify/sync.service';
+import { domainEvents, StockChangedEvent } from './common/events';
 
 // Day-end in the showroom's timezone, not the server's — Render runs UTC, so
 // without this the "daily" mail would fire mid-afternoon local time and miss
@@ -16,6 +18,7 @@ function todayInTz(tz: string): string {
 
 export function startScheduler(): void {
   startPriceWatch();
+  startShopifySync();
   if (process.env.BACKUP_ENABLED === 'false') {
     logger.info('Daily backup scheduler disabled via BACKUP_ENABLED=false');
     return;
@@ -46,5 +49,21 @@ function startPriceWatch(): void {
   cron.schedule('*/30 * * * *', async () => {
     try { await priceWatchTick(); }
     catch (err) { logger.error({ err }, 'Price watch tick threw'); }
+  }, { timezone: TZ });
+}
+
+// ERP → Shopify: a stock movement is pushed within ~15 s, and a full check of every
+// linked product runs every 3 minutes (catches any path that moves stock without an
+// event). Does nothing until the admin switches the sync to Live.
+function startShopifySync(): void {
+  if (process.env.SHOPIFY_SYNC_ENABLED === 'false') return;
+  domainEvents.on('stock.changed', (e: StockChangedEvent) => shopifyStockChanged(e.productId));
+  let busy = false;
+  cron.schedule('*/3 * * * *', async () => {
+    if (busy) return;
+    busy = true;
+    try { await shopifyTick(); }
+    catch (err: any) { logger.error({ err: err?.message }, 'Shopify sync tick failed'); }
+    finally { busy = false; }
   }, { timezone: TZ });
 }

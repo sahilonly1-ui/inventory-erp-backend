@@ -1,0 +1,528 @@
+/**
+ * ERP → Shopify sync: stock and price for products the admin has linked.
+ *
+ * Safety model
+ *  - Only confirmed links are touched. Unlinked Shopify products are never changed.
+ *  - Stock: website = ERP sellable stock − units in open (unfulfilled) website orders.
+ *    Written with compare-and-set + an idempotency key, so a sale on the website
+ *    in the same second, or a retried request, can never produce a wrong figure.
+ *  - Price: only brands with a rule, only clean (status ok) readings younger than
+ *    maxAgeHours. Above MRP, below cost, or a jump over maxChangePct → held for the
+ *    admin instead of applied.
+ *  - Dry run plans and logs everything but changes nothing on Shopify.
+ *  - One run at a time. Any failure is logged per product; one bad product never
+ *    stops the others.
+ */
+import crypto from 'crypto';
+import { prisma } from '../../config/prisma';
+import { logger } from '../../config/logger';
+import { sellableStockSql } from '../../common/sellableStock';
+import { STORE_KEYS } from '../pricewatch/stores';
+import { gql, installedShops } from './client';
+import { SHOPIFY_SCOPES } from './oauth';
+import { brandKey, compareAtFor, decidePrice, websiteQuantity } from './rules';
+import { suggest, isExact, VariantLite } from './match';
+
+const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
+const x = (sql: string, ...p: unknown[]) => prisma.$executeRawUnsafe(sql, ...p);
+
+// ── Settings ───────────────────────────────────────────────────────────────
+export interface Settings {
+  shop: string | null;          // which installed store the sync writes to
+  locationId: string | null;    // Shopify location that holds the stock
+  mode: 'off' | 'live';         // off = nothing automatic; dry runs still work
+  stock: boolean;
+  price: boolean;
+  maxChangePct: number;
+  maxAgeHours: number;
+}
+const DEFAULTS: Settings = { shop: null, locationId: null, mode: 'off', stock: true, price: true, maxChangePct: 15, maxAgeHours: 36 };
+
+export async function getSettings(): Promise<Settings> {
+  const [r] = await q(`SELECT value FROM shopify_settings WHERE key='settings'`);
+  return { ...DEFAULTS, ...(r?.value ?? {}) };
+}
+export async function saveSettings(patch: Partial<Settings>): Promise<Settings> {
+  const cur = await getSettings();
+  const next: Settings = { ...cur };
+  if (patch.shop !== undefined) {
+    const shops = (await installedShops()).map(s => s.shop);
+    if (patch.shop !== null && !shops.includes(patch.shop)) throw new Error('That store has not installed the app');
+    if (patch.shop !== cur.shop) { next.locationId = null; next.mode = 'off'; } // a new store starts switched off
+    next.shop = patch.shop;
+  }
+  if (patch.locationId !== undefined) next.locationId = patch.locationId;
+  if (patch.mode !== undefined) {
+    if (!['off', 'live'].includes(patch.mode)) throw new Error('Unknown mode');
+    if (patch.mode === 'live' && (!next.shop || !next.locationId)) throw new Error('Choose the store and its location first');
+    next.mode = patch.mode;
+  }
+  if (typeof patch.stock === 'boolean') next.stock = patch.stock;
+  if (typeof patch.price === 'boolean') next.price = patch.price;
+  if (patch.maxChangePct !== undefined) {
+    const n = Number(patch.maxChangePct);
+    if (!(n >= 1 && n <= 50)) throw new Error('Price change limit must be 1–50%');
+    next.maxChangePct = n;
+  }
+  if (patch.maxAgeHours !== undefined) {
+    const n = Number(patch.maxAgeHours);
+    if (!(n >= 1 && n <= 168)) throw new Error('Price age limit must be 1–168 hours');
+    next.maxAgeHours = n;
+  }
+  await x(`INSERT INTO shopify_settings (key, value, "updatedAt") VALUES ('settings', $1::jsonb, now())
+           ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, "updatedAt"=now()`, JSON.stringify(next));
+  return next;
+}
+async function setMeta(key: string, value: unknown) {
+  await x(`INSERT INTO shopify_settings (key, value, "updatedAt") VALUES ($1, $2::jsonb, now())
+           ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, "updatedAt"=now()`, key, JSON.stringify(value));
+}
+async function getMeta<T>(key: string): Promise<T | null> {
+  const [r] = await q(`SELECT value FROM shopify_settings WHERE key=$1`, key);
+  return (r?.value ?? null) as T | null;
+}
+
+// ── Shopify reads ──────────────────────────────────────────────────────────
+export interface ShopVariant extends VariantLite {
+  inventoryItemId: string; tracked: boolean; available: number | null;
+  price: number | null; compareAt: number | null; shopifyProductId: string; status: string;
+}
+
+async function requireShop(): Promise<Settings & { shop: string }> {
+  const s = await getSettings();
+  if (!s.shop) throw new Error('No Shopify store chosen yet — install the app and pick the store on the Shopify Sync page');
+  return s as Settings & { shop: string };
+}
+
+export async function loadVariants(shop: string, locationId: string | null): Promise<Map<string, ShopVariant>> {
+  const out = new Map<string, ShopVariant>();
+  let after: string | null = null;
+  for (let page = 0; page < 60; page++) {
+    const d: any = await gql(shop, `query($after: String, $loc: ID!, $withLoc: Boolean!) {
+      productVariants(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id sku displayName price compareAtPrice
+          barcodes(first: 5) { nodes { value } }
+          product { id title vendor status }
+          inventoryItem { id tracked inventoryLevel(locationId: $loc) @include(if: $withLoc) { quantities(names: ["available"]) { quantity } } }
+        }
+      } }`, { after, loc: locationId ?? 'gid://shopify/Location/0', withLoc: !!locationId });
+    for (const n of d.productVariants.nodes) {
+      const lvl = n.inventoryItem?.inventoryLevel;
+      out.set(n.id, {
+        variantId: n.id, sku: n.sku ?? null, displayName: n.displayName, productTitle: n.product.title, vendor: n.product.vendor ?? null,
+        barcodes: (n.barcodes?.nodes ?? []).map((b: any) => b.value),
+        inventoryItemId: n.inventoryItem?.id, tracked: !!n.inventoryItem?.tracked,
+        // null = not stocked at this location (no inventory level yet)
+        available: lvl ? Number(lvl.quantities?.[0]?.quantity ?? 0) : null,
+        price: n.price != null ? Number(n.price) : null, compareAt: n.compareAtPrice != null ? Number(n.compareAtPrice) : null,
+        shopifyProductId: n.product.id, status: n.product.status,
+      });
+    }
+    if (!d.productVariants.pageInfo.hasNextPage) break;
+    after = d.productVariants.pageInfo.endCursor;
+  }
+  return out;
+}
+
+/** Units sold on the website that the ERP has not been told about yet (open, not fulfilled). */
+async function openOrderUnits(shop: string): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  let after: string | null = null;
+  for (let page = 0; page < 20; page++) {
+    const d: any = await gql(shop, `query($after: String) {
+      orders(first: 50, after: $after, query: "status:open -fulfillment_status:fulfilled") {
+        pageInfo { hasNextPage endCursor }
+        nodes { cancelledAt lineItems(first: 100) { nodes { unfulfilledQuantity variant { id } } } }
+      } }`, { after });
+    for (const o of d.orders.nodes) {
+      if (o.cancelledAt) continue;
+      for (const li of o.lineItems.nodes) {
+        if (!li.variant?.id || !(li.unfulfilledQuantity > 0)) continue;
+        out.set(li.variant.id, (out.get(li.variant.id) ?? 0) + li.unfulfilledQuantity);
+      }
+    }
+    if (!d.orders.pageInfo.hasNextPage) break;
+    after = d.orders.pageInfo.endCursor;
+  }
+  return out;
+}
+
+export async function locations(shop: string) {
+  const d: any = await gql(shop, `{ locations(first: 20) { nodes { id name isActive } } }`);
+  return d.locations.nodes as { id: string; name: string; isActive: boolean }[];
+}
+
+// ── Status ─────────────────────────────────────────────────────────────────
+export async function status() {
+  const s = await getSettings();
+  const shops = await installedShops();
+  const cur = shops.find(r => r.shop === s.shop);
+  const need = SHOPIFY_SCOPES.split(',');
+  const have = new Set(String(cur?.scope ?? '').split(',').map(t => t.trim()).filter(Boolean));
+  // write_x implies read_x in Shopify
+  const missing = cur ? need.filter(sc => !have.has(sc) && !(sc.startsWith('read_') && have.has('write_' + sc.slice(5)))) : need;
+  const [[counts], [holds]] = await Promise.all([
+    q(`SELECT COUNT(*)::int AS linked FROM shopify_links WHERE shop=$1`, s.shop ?? ''),
+    q(`SELECT COUNT(*)::int AS n FROM shopify_price_holds WHERE status='pending'`),
+  ]);
+  return {
+    settings: s,
+    shops: shops.map(r => ({ shop: r.shop, scope: r.scope, updatedAt: r.updatedAt })),
+    missingScopes: missing,
+    linked: counts?.linked ?? 0,
+    pendingHolds: holds?.n ?? 0,
+    lastRun: await getMeta('lastRun'),
+    lastLiveRun: await getMeta('lastLiveRun'),
+    running: !!running,
+    installUrl: s.shop ? `https://inventory-erp-backend-iplr.onrender.com/auth?shop=${s.shop}` : null,
+  };
+}
+
+// ── Linking ────────────────────────────────────────────────────────────────
+export async function candidates() {
+  const s = await requireShop();
+  const variants = await loadVariants(s.shop, s.locationId);
+  const vlist = [...variants.values()];
+  const products = await q(`
+    SELECT p.id, p.model, p.sku, p.brand, p.ean, c.name AS category, ${sellableStockSql('p')}::int AS stock,
+           l."variantId" AS "linkedVariantId", l."syncStock", l."syncPrice"
+    FROM products p
+    LEFT JOIN product_categories c ON c.id=p."categoryId"
+    LEFT JOIN shopify_links l ON l."productId"=p.id AND l.shop=$1
+    WHERE p."isDeleted"=false
+    ORDER BY p.brand, p.model`, s.shop);
+  const taken = new Set(products.filter(p => p.linkedVariantId).map(p => p.linkedVariantId));
+  const rows = products.map(p => {
+    const linked = p.linkedVariantId ? variants.get(p.linkedVariantId) : null;
+    const sug = p.linkedVariantId ? [] : suggest(p, vlist.filter(v => !taken.has(v.variantId)));
+    return {
+      productId: p.id, model: p.model, brand: p.brand, ean: p.ean, category: p.category, stock: p.stock,
+      linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
+      suggestions: sug.map(g => ({ ...g, name: variants.get(g.variantId)!.displayName, sku: variants.get(g.variantId)!.sku, status: variants.get(g.variantId)!.status })),
+    };
+  });
+  const unlinkedVariants = vlist.filter(v => !taken.has(v.variantId)).map(v => ({ variantId: v.variantId, name: v.displayName, sku: v.sku, vendor: v.vendor, status: v.status }));
+  return { products: rows, variants: unlinkedVariants };
+}
+
+export async function link(productId: string, variantId: string, userId: string | null) {
+  const s = await requireShop();
+  if (!/^gid:\/\/shopify\/ProductVariant\/\d+$/.test(variantId)) throw new Error('Not a Shopify variant id');
+  const [p] = await q(`SELECT id FROM products WHERE id=$1 AND "isDeleted"=false`, productId);
+  if (!p) throw new Error('ERP product not found');
+  const d: any = await gql(s.shop, `query($id: ID!) { productVariant(id: $id) { id displayName product { id } inventoryItem { id } } }`, { id: variantId });
+  const v = d.productVariant;
+  if (!v) throw new Error('That variant does not exist on Shopify any more');
+  const [other] = await q(`SELECT "productId" FROM shopify_links WHERE shop=$1 AND "variantId"=$2 AND "productId"<>$3`, s.shop, variantId, productId);
+  if (other) throw new Error('That Shopify variant is already linked to another ERP product — unlink it there first');
+  await x(`INSERT INTO shopify_links ("productId", shop, "variantId", "inventoryItemId", "shopifyProductId", "variantName", "linkedBy", "linkedAt")
+           VALUES ($1,$2,$3,$4,$5,$6,$7,now())
+           ON CONFLICT ("productId") DO UPDATE SET shop=EXCLUDED.shop, "variantId"=EXCLUDED."variantId", "inventoryItemId"=EXCLUDED."inventoryItemId",
+             "shopifyProductId"=EXCLUDED."shopifyProductId", "variantName"=EXCLUDED."variantName", "linkedBy"=EXCLUDED."linkedBy", "linkedAt"=now()`,
+    productId, s.shop, v.id, v.inventoryItem.id, v.product.id, v.displayName, userId);
+  await x(`DELETE FROM shopify_price_holds WHERE "productId"=$1`, productId);
+  return { ok: true, name: v.displayName };
+}
+
+export async function unlink(productId: string) {
+  await x(`DELETE FROM shopify_links WHERE "productId"=$1`, productId);
+  await x(`DELETE FROM shopify_price_holds WHERE "productId"=$1`, productId);
+  return { ok: true };
+}
+
+export async function setLinkFlags(productId: string, f: { syncStock?: boolean; syncPrice?: boolean }) {
+  if (typeof f.syncStock === 'boolean') await x(`UPDATE shopify_links SET "syncStock"=$2 WHERE "productId"=$1`, productId, f.syncStock);
+  if (typeof f.syncPrice === 'boolean') await x(`UPDATE shopify_links SET "syncPrice"=$2 WHERE "productId"=$1`, productId, f.syncPrice);
+  return { ok: true };
+}
+
+/** Links every product whose only exact match (same EAN, or same name as the website SKU) is free and unclaimed by anyone else. */
+export async function linkAllExact(userId: string | null) {
+  const { products } = await candidates();
+  const claims = new Map<string, string[]>();
+  for (const p of products) {
+    if (p.linked) continue;
+    const ex = p.suggestions.filter(isExact);
+    if (ex.length !== 1) continue;
+    claims.set(ex[0].variantId, [...(claims.get(ex[0].variantId) ?? []), p.productId]);
+  }
+  let linked = 0; const skipped: string[] = [];
+  for (const [variantId, ids] of claims) {
+    if (ids.length !== 1) { skipped.push(...ids); continue; } // two ERP products claim one variant: admin decides
+    try { await link(ids[0], variantId, userId); linked++; } catch { skipped.push(ids[0]); }
+  }
+  return { linked, skipped: skipped.length };
+}
+
+// ── Price rules ────────────────────────────────────────────────────────────
+export async function rules() {
+  const [list, brands] = await Promise.all([
+    q(`SELECT brand, store, "updatedAt" FROM shopify_price_rules ORDER BY brand`),
+    q(`SELECT DISTINCT brand FROM products WHERE "isDeleted"=false AND brand <> '' ORDER BY brand`),
+  ]);
+  return { rules: list, brands: brands.map(b => b.brand), stores: STORE_KEYS };
+}
+export async function setRule(brand: string, store: string | null, userId: string | null) {
+  const k = brandKey(brand);
+  if (!k) throw new Error('Brand is required');
+  if (store === null || store === '') { await x(`DELETE FROM shopify_price_rules WHERE "brandKey"=$1`, k); return { ok: true }; }
+  if (!STORE_KEYS.includes(store as any)) throw new Error('Unknown store');
+  await x(`INSERT INTO shopify_price_rules ("brandKey", brand, store, "updatedAt", "updatedBy") VALUES ($1,$2,$3,now(),$4)
+           ON CONFLICT ("brandKey") DO UPDATE SET brand=EXCLUDED.brand, store=EXCLUDED.store, "updatedAt"=now(), "updatedBy"=EXCLUDED."updatedBy"`,
+    k, brand.trim(), store, userId);
+  return { ok: true };
+}
+
+// ── The sync run ───────────────────────────────────────────────────────────
+interface LogRow { kind: 'stock' | 'price'; productId: string; variantId: string; name: string; oldValue: string; newValue: string; status: string; reason: string }
+
+let running: Promise<any> | null = null;
+
+export interface RunOptions { dry: boolean; stock?: boolean; price?: boolean; productIds?: string[]; trigger: string }
+
+export function run(opts: RunOptions) {
+  // Never two runs at once: a second request waits for the current one, then runs.
+  const go = async () => runOnce(opts);
+  const next = (running ?? Promise.resolve()).catch(() => undefined).then(go);
+  running = next.finally(() => { if (running === next) running = null; });
+  return next;
+}
+
+async function runOnce(opts: RunOptions) {
+  const s = await requireShop();
+  if (!s.locationId) throw new Error('Choose the Shopify location first');
+  const runId = crypto.randomUUID();
+  const doStock = opts.stock ?? s.stock;
+  const doPrice = opts.price ?? s.price;
+  const started = Date.now();
+
+  const links = await q(`
+    SELECT l.*, p.model, p.brand, p."isDeleted", p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost,
+           ${sellableStockSql('p')}::int AS sellable,
+           COALESCE(g."itemId", i.id) AS "itemId"
+    FROM shopify_links l
+    JOIN products p ON p.id=l."productId"
+    LEFT JOIN price_watch_group_products g ON g."productId"=p.id
+    LEFT JOIN price_watch_items i ON i."productId"=p.id
+    WHERE l.shop=$1 ${opts.productIds?.length ? `AND l."productId" = ANY($2::text[])` : ''}`,
+    ...[s.shop, ...(opts.productIds?.length ? [opts.productIds] : [])]);
+
+  const summary = { runId, dry: opts.dry, trigger: opts.trigger, at: new Date().toISOString(), linked: links.length,
+    stockChanges: 0, priceChanges: 0, held: 0, failed: 0, skipped: 0, ms: 0, error: null as string | null };
+  if (!links.length) { summary.ms = Date.now() - started; await setMeta('lastRun', summary); return summary; }
+
+  const [variants, orders] = await Promise.all([loadVariants(s.shop, s.locationId), doStock ? openOrderUnits(s.shop) : Promise.resolve(new Map<string, number>())]);
+  const ruleRows = doPrice ? await q(`SELECT "brandKey", store FROM shopify_price_rules`) : [];
+  const ruleOf = new Map<string, string>(ruleRows.map(r => [r.brandKey, r.store]));
+  const rejected = new Map<string, number>((await q(`SELECT "productId", "proposedPrice"::float AS p FROM shopify_price_holds WHERE status='rejected'`)).map(r => [r.productId, r.p]));
+
+  // Latest clean reading per item+store, for the items we need.
+  const need = links.filter(l => l.itemId && ruleOf.has(brandKey(l.brand))).map(l => l.itemId);
+  const snaps = need.length ? await q(`
+    SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, "fetchedAt"
+    FROM price_snapshots WHERE "itemId" = ANY($1::text[]) ORDER BY "itemId", store, "fetchedAt" DESC`, [...new Set(need)]) : [];
+  const snapOf = (itemId: string, store: string) => snaps.find(r => r.itemId === itemId && r.store === store);
+
+  const log: LogRow[] = [];
+  const stockPlan: { link: any; v: ShopVariant; target: number }[] = [];
+  const pricePlan = new Map<string, { id: string; price: string; compareAtPrice: string | null; link: any; old: number | null }[]>();
+  const holds: { productId: string; current: number | null; proposed: number; store: string; reason: string }[] = [];
+
+  for (const l of links) {
+    const v = variants.get(l.variantId);
+    const name = l.model;
+    if (!v) { log.push({ kind: 'stock', productId: l.productId, variantId: l.variantId, name, oldValue: '', newValue: '', status: 'failed', reason: 'linked variant no longer exists on Shopify — link it again' }); summary.failed++; continue; }
+
+    if (doStock && l.syncStock) {
+      const target = websiteQuantity(l.isDeleted ? 0 : Number(l.sellable), orders.get(v.variantId) ?? 0);
+      const pending = orders.get(v.variantId) ?? 0;
+      if (!v.tracked) { log.push({ kind: 'stock', productId: l.productId, variantId: v.variantId, name, oldValue: '', newValue: String(target), status: 'skipped', reason: 'Shopify is not tracking stock for this variant (turn on "Track quantity")' }); summary.skipped++; }
+      else if (v.available === null) { log.push({ kind: 'stock', productId: l.productId, variantId: v.variantId, name, oldValue: '', newValue: String(target), status: 'skipped', reason: 'variant is not stocked at the chosen location' }); summary.skipped++; }
+      else if (v.available !== target) {
+        stockPlan.push({ link: l, v, target });
+        log.push({ kind: 'stock', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.available), newValue: String(target), status: opts.dry ? 'planned' : 'pending', reason: `ERP sellable ${l.isDeleted ? 0 : l.sellable}${pending ? `, ${pending} in open website orders` : ''}` });
+      }
+    }
+
+    if (doPrice && l.syncPrice && !l.isDeleted) {
+      const store = ruleOf.get(brandKey(l.brand));
+      if (!store) continue; // brand has no rule: price is left alone
+      if (!l.itemId) { log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: '', status: 'skipped', reason: 'not on Market Prices yet' }); summary.skipped++; continue; }
+      const snap = snapOf(l.itemId, store);
+      const d = decidePrice({
+        current: v.price, market: snap?.price ?? null, marketStatus: snap?.status ?? null,
+        marketAgeHours: snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : null,
+        mrp: l.mrp, cost: l.cost, maxChangePct: s.maxChangePct, maxAgeHours: s.maxAgeHours,
+      });
+      if (d.action === 'none') continue;
+      if (d.action === 'skip') { log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: '', status: 'skipped', reason: `${store}: ${d.reason}` }); summary.skipped++; continue; }
+      if (d.action === 'hold') {
+        if (rejected.get(l.productId) === d.price) continue; // admin already said no to this exact price
+        holds.push({ productId: l.productId, current: v.price, proposed: d.price, store, reason: d.reason });
+        log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: String(d.price), status: 'held', reason: `${store}: ${d.reason}` });
+        summary.held++; continue;
+      }
+      const cmp = compareAtFor(d.price, l.mrp);
+      const arr = pricePlan.get(v.shopifyProductId) ?? [];
+      arr.push({ id: v.variantId, price: d.price.toFixed(2), compareAtPrice: cmp === null ? null : cmp.toFixed(2), link: l, old: v.price });
+      pricePlan.set(v.shopifyProductId, arr);
+      log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: String(d.price), status: opts.dry ? 'planned' : 'pending', reason: `follows ${store}` });
+    }
+  }
+
+  const mark = (kind: string, variantId: string, status: string, reason?: string) => {
+    const r = log.find(e => e.kind === kind && e.variantId === variantId && e.status === 'pending');
+    if (r) { r.status = status; if (reason) r.reason = `${r.reason} — ${reason}`; }
+  };
+
+  if (!opts.dry) {
+    // Stock: 100 per call, compare-and-set against the figure we just read.
+    for (let i = 0; i < stockPlan.length; i += 100) {
+      const chunk = stockPlan.slice(i, i + 100);
+      try {
+        const d: any = await gql(s.shop, `mutation($input: InventorySetQuantitiesInput!) {
+          inventorySetQuantities(input: $input) @idempotent(key: "${runId}-s${i}") { userErrors { code field message } } }`, {
+          input: {
+            name: 'available', reason: 'correction', referenceDocumentUri: `logistics://itecharena-erp/sync/${runId}`,
+            quantities: chunk.map(c => ({ inventoryItemId: c.v.inventoryItemId, locationId: s.locationId, quantity: c.target, changeFromQuantity: c.v.available })),
+          },
+        });
+        const errs = d.inventorySetQuantities.userErrors as any[];
+        if (!errs.length) { chunk.forEach(c => mark('stock', c.v.variantId, 'applied')); summary.stockChanges += chunk.length; }
+        else {
+          // The whole call is rejected on any error, so nothing in this chunk was written.
+          // Retry one by one so a single changed figure doesn't hold up the rest.
+          for (const c of chunk) {
+            try {
+              const r: any = await gql(s.shop, `mutation($input: InventorySetQuantitiesInput!) {
+                inventorySetQuantities(input: $input) @idempotent(key: "${runId}-s1-${c.v.inventoryItemId.split('/').pop()}") { userErrors { code message } } }`, {
+                input: { name: 'available', reason: 'correction', referenceDocumentUri: `logistics://itecharena-erp/sync/${runId}`,
+                  quantities: [{ inventoryItemId: c.v.inventoryItemId, locationId: s.locationId, quantity: c.target, changeFromQuantity: c.v.available }] },
+              });
+              const e1 = r.inventorySetQuantities.userErrors as any[];
+              if (!e1.length) { mark('stock', c.v.variantId, 'applied'); summary.stockChanges++; }
+              else { mark('stock', c.v.variantId, 'failed', e1.map(e => e.message).join('; ') + ' (will retry next run)'); summary.failed++; }
+            } catch (e: any) { mark('stock', c.v.variantId, 'failed', e.message); summary.failed++; }
+          }
+        }
+      } catch (e: any) { chunk.forEach(c => mark('stock', c.v.variantId, 'failed', e.message)); summary.failed += chunk.length; }
+    }
+
+    // Price: one call per Shopify product, all-or-nothing for its variants.
+    for (const [productId, vs] of pricePlan) {
+      try {
+        const d: any = await gql(s.shop, `mutation($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+          productVariantsBulkUpdate(productId: $productId, variants: $variants, allowPartialUpdates: false) { userErrors { field message } } }`,
+          { productId, variants: vs.map(v => ({ id: v.id, price: v.price, compareAtPrice: v.compareAtPrice })) });
+        const errs = d.productVariantsBulkUpdate.userErrors as any[];
+        if (!errs.length) { vs.forEach(v => mark('price', v.id, 'applied')); summary.priceChanges += vs.length; }
+        else { vs.forEach(v => mark('price', v.id, 'failed', errs.map(e => e.message).join('; '))); summary.failed += vs.length; }
+      } catch (e: any) { vs.forEach(v => mark('price', v.id, 'failed', e.message)); summary.failed += vs.length; }
+    }
+
+    // Holds are only stored on live runs. A product that now applies cleanly loses its hold.
+    for (const h of holds) {
+      await x(`INSERT INTO shopify_price_holds ("productId", "currentPrice", "proposedPrice", store, reason, status, "createdAt")
+               VALUES ($1,$2,$3,$4,$5,'pending',now())
+               ON CONFLICT ("productId") DO UPDATE SET "currentPrice"=EXCLUDED."currentPrice", "proposedPrice"=EXCLUDED."proposedPrice",
+                 store=EXCLUDED.store, reason=EXCLUDED.reason, status='pending', "createdAt"=now()`, h.productId, h.current, h.proposed, h.store, h.reason);
+    }
+    const cleared = [...pricePlan.values()].flat().map(v => v.link.productId);
+    if (cleared.length) await x(`DELETE FROM shopify_price_holds WHERE "productId" = ANY($1::text[])`, cleared);
+  } else {
+    summary.stockChanges = stockPlan.length;
+    summary.priceChanges = [...pricePlan.values()].reduce((n, a) => n + a.length, 0);
+  }
+
+  for (let i = 0; i < log.length; i += 200) {
+    const part = log.slice(i, i + 200);
+    const vals: unknown[] = [];
+    const rows = part.map((r, j) => {
+      vals.push(runId, r.kind, r.productId, r.variantId, r.name, r.oldValue, r.newValue, r.status === 'pending' ? 'failed' : r.status, r.reason, opts.dry);
+      const b = j * 10;
+      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10})`;
+    });
+    await x(`INSERT INTO shopify_sync_log ("runId", kind, "productId", "variantId", name, "oldValue", "newValue", status, reason, dry) VALUES ${rows.join(',')}`, ...vals);
+  }
+
+  summary.ms = Date.now() - started;
+  await setMeta('lastRun', summary);
+  if (!opts.dry) await setMeta('lastLiveRun', summary);
+  if (summary.failed) logger.warn({ summary }, 'Shopify sync finished with failures');
+  return summary;
+}
+
+export async function runLog(runId?: string, limit = 500) {
+  if (runId) return q(`SELECT * FROM shopify_sync_log WHERE "runId"=$1 ORDER BY kind, name LIMIT $2`, runId, limit);
+  return q(`SELECT * FROM shopify_sync_log WHERE status <> 'skipped' ORDER BY "createdAt" DESC LIMIT $1`, limit);
+}
+
+// ── Holds ──────────────────────────────────────────────────────────────────
+export async function listHolds() {
+  return q(`SELECT h."productId", h.store, h.reason, h.status, h."createdAt", h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS "proposedPrice",
+                   p.model, p.brand, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost
+            FROM shopify_price_holds h JOIN products p ON p.id=h."productId"
+            WHERE h.status='pending' ORDER BY h."createdAt" DESC`);
+}
+
+export async function approveHold(productId: string) {
+  const s = await requireShop();
+  const [h] = await q(`SELECT h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS proposed, p."sellingPrice"::float AS mrp, l."variantId", l."shopifyProductId", p.model
+                       FROM shopify_price_holds h JOIN products p ON p.id=h."productId" JOIN shopify_links l ON l."productId"=h."productId"
+                       WHERE h."productId"=$1 AND h.status='pending'`, productId);
+  if (!h) throw new Error('Nothing waiting for this product');
+  if (!(h.proposed >= 1)) throw new Error('Proposed price is not valid');
+  const cmp = compareAtFor(h.proposed, h.mrp);
+  const d: any = await gql(s.shop, `mutation($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+    productVariantsBulkUpdate(productId: $productId, variants: $variants, allowPartialUpdates: false) { userErrors { field message } } }`,
+    { productId: h.shopifyProductId, variants: [{ id: h.variantId, price: h.proposed.toFixed(2), compareAtPrice: cmp === null ? null : cmp.toFixed(2) }] });
+  const errs = d.productVariantsBulkUpdate.userErrors as any[];
+  if (errs.length) throw new Error(errs.map(e => e.message).join('; '));
+  await x(`DELETE FROM shopify_price_holds WHERE "productId"=$1`, productId);
+  await x(`INSERT INTO shopify_sync_log ("runId", kind, "productId", "variantId", name, "oldValue", "newValue", status, reason, dry)
+           VALUES ($1,'price',$2,$3,$4,$5,$6,'applied','approved by admin',false)`, crypto.randomUUID(), productId, h.variantId, h.model, String(h.currentPrice ?? ''), String(h.proposed));
+  return { ok: true };
+}
+
+export async function rejectHold(productId: string) {
+  await x(`UPDATE shopify_price_holds SET status='rejected' WHERE "productId"=$1`, productId);
+  return { ok: true };
+}
+
+// ── Automatic runs ─────────────────────────────────────────────────────────
+const dirty = new Set<string>();
+let dirtyAll = false;
+let dirtyTimer: NodeJS.Timeout | null = null;
+
+function schedulePush() {
+  if (dirtyTimer) return;
+  dirtyTimer = setTimeout(async () => {
+    dirtyTimer = null;
+    const all = dirtyAll; const ids = [...dirty];
+    dirtyAll = false; dirty.clear();
+    try {
+      const s = await getSettings();
+      if (s.mode !== 'live' || !s.stock || !s.shop || !s.locationId) return;
+      await run({ dry: false, stock: true, price: false, productIds: all ? undefined : ids, trigger: 'stock-change' });
+    } catch (e: any) { logger.error({ err: e?.message }, 'Shopify instant stock sync failed'); }
+  }, 15_000);
+}
+
+/** A stock movement in the ERP: push that product to Shopify within ~15 seconds. */
+export function stockChanged(productId: string) { dirty.add(productId); schedulePush(); }
+
+/** Something that can move stock succeeded (Stock In/Out, IMEI edits, imports…): re-check every linked product within ~15 s. */
+export function stockMaybeChanged() { dirtyAll = true; schedulePush(); }
+
+/** Called by the scheduler. Full stock check every tick, prices every 30 minutes. */
+let lastPriceRun = 0;
+export async function tick() {
+  const s = await getSettings();
+  if (s.mode !== 'live' || !s.shop || !s.locationId) return;
+  const doPrice = s.price && Date.now() - lastPriceRun > 29 * 60_000;
+  if (doPrice) lastPriceRun = Date.now();
+  await run({ dry: false, stock: s.stock, price: doPrice, trigger: 'schedule' });
+  await x(`DELETE FROM shopify_sync_log WHERE "createdAt" < now() - interval '90 days'`);
+}
