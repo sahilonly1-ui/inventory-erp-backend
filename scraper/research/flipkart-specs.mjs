@@ -24,7 +24,7 @@ for (const url of LIST) {
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(e => console.log('GOTO', e.message));
   await page.waitForTimeout(6000);
   for (let i = 0; i < 12; i++) { await page.mouse.wheel(0, 900).catch(() => {}); await page.waitForTimeout(400); }
-  console.log('HEADS0 ' + JSON.stringify(heads()));
+  console.log('HEADS0 ' + JSON.stringify(await page.evaluate(heads)));
   console.log('PAIRS0 ' + JSON.stringify((await page.evaluate(pairs)).slice(0, 120)));
   const hl = await page.evaluate(() => { const h = [...document.querySelectorAll('div,span')].find(e => e.childElementCount === 0 && /^product highlights$/i.test((e.innerText || '').trim())); let b = h?.parentElement; for (let k = 0; b && k < 4; k++) b = b.parentElement; return b ? b.innerText.slice(0, 1500) : null; });
   console.log('HL ' + JSON.stringify(hl));
