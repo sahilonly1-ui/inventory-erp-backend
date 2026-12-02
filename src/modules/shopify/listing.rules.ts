@@ -86,19 +86,26 @@ const COLOUR_ROW = /^(colou?r|browse type|model (number|name)|model id)$/i;
  * Description from the store page: Key Features, then the store's own Specifications
  * by section. The ERP Specifications sheet is used only when the store gave none.
  */
-// Inline styles only: theme CSS can't flatten them, and they work in every theme and email.
+// Inline styles only, so the theme can't flatten them — but every colour is the
+// theme's own CSS variable (--navy, --gold, --cream, --border, --muted from
+// layout/theme.liquid), with today's values as fallback. Change the theme colours
+// and every listing follows; no rebuild needed.
+const C = {
+  navy: 'var(--navy,#0A1628)', gold: 'var(--gold,#C9A84C)', goldLt: 'var(--gold-lt,#e8c96b)', goldDk: 'var(--gold-dk,#b8892a)',
+  cream: 'var(--cream,#f8f6f2)', border: 'var(--border,#f0ede8)', muted: 'var(--muted,#6b7280)',
+};
 const ST = {
-  h: 'margin:28px 0 12px;font-size:19px;font-weight:700;letter-spacing:.2px',
+  h: `margin:28px 0 14px;padding-left:12px;border-left:4px solid ${C.gold};font-size:20px;font-weight:800;line-height:1.2;letter-spacing:-.02em;color:${C.navy}`,
   chips: 'display:flex;flex-wrap:wrap;gap:10px;margin:0 0 8px;padding:0;list-style:none',
-  chip: 'flex:1 1 220px;display:flex;align-items:center;gap:10px;margin:0;padding:12px 14px;border:1px solid #e5e7eb;border-radius:12px;background:#f8fafc;font-size:14px;line-height:1.35',
-  tick: 'flex:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;background:#111827;color:#fff;font-size:12px;font-weight:700',
+  chip: `flex:1 1 220px;display:flex;align-items:center;gap:10px;margin:0;padding:12px 14px;border:1px solid ${C.border};border-radius:14px;background:${C.cream};font-size:14px;font-weight:500;line-height:1.35;color:${C.navy}`,
+  tick: `flex:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;background:linear-gradient(135deg,${C.goldDk},${C.goldLt});color:${C.navy};font-size:12px;font-weight:800`,
   grid: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;align-items:start',
-  card: 'border:1px solid #e5e7eb;border-radius:12px;overflow:hidden;background:#fff',
-  cardHead: 'margin:0;padding:10px 14px;background:#111827;color:#fff;font-size:14px;font-weight:700;letter-spacing:.3px',
+  card: `border:1px solid ${C.border};border-radius:14px;overflow:hidden;background:#fff;box-shadow:0 2px 10px rgba(10,22,40,.04)`,
+  cardHead: `margin:0;padding:11px 14px;background:${C.cream};border-bottom:2px solid ${C.gold};color:${C.navy};font-size:14px;font-weight:800;letter-spacing:.2px`,
   table: 'width:100%;border-collapse:collapse;margin:0;font-size:13.5px;table-layout:fixed',
-  th: 'width:42%;padding:9px 14px;text-align:left;vertical-align:top;font-weight:600;color:#4b5563;border-top:1px solid #f1f5f9;word-wrap:break-word',
-  td: 'padding:9px 14px;text-align:left;vertical-align:top;color:#111827;border-top:1px solid #f1f5f9;word-wrap:break-word',
-  zebra: 'background:#f9fafb',
+  th: `width:42%;padding:9px 14px;text-align:left;vertical-align:top;font-weight:600;color:${C.muted};border-top:1px solid ${C.border};word-wrap:break-word`,
+  td: `padding:9px 14px;text-align:left;vertical-align:top;font-weight:500;color:${C.navy};border-top:1px solid ${C.border};word-wrap:break-word`,
+  zebra: 'background:#fcfbf8',
 };
 
 /** Key Features as boxes with a tick. */
