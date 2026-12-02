@@ -785,3 +785,6 @@ CREATE TABLE IF NOT EXISTS shopify_listing_jobs (
   "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS shopify_listing_jobs_item_uq ON shopify_listing_jobs("itemId", shop);
+-- One website listing per model (all colours and RAM/storage variants).
+ALTER TABLE shopify_listing_jobs ADD COLUMN IF NOT EXISTS "familyKey" TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS shopify_listing_jobs_family_uq ON shopify_listing_jobs("familyKey", shop) WHERE "familyKey" IS NOT NULL;

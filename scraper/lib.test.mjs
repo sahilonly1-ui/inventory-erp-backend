@@ -558,3 +558,16 @@ const tl = tidyListing({ title: ' X ', images: ['https://rukminim2.flixcart.com/
 assert.deepEqual(tl.images, ['https://rukminim2.flixcart.com/image/832/832/a/x.jpeg', 'https://cdn.site/p1.webp']);
 assert.deepEqual(tl.highlights, ['8 GB RAM']);
 console.log('listing helpers ok');
+
+import { variantFromPage, familyTitle } from './lib.mjs';
+assert.equal(familyTitle('Ai+ Nova 2 5G (64 GB Storage, 4 GB RAM) Online at Best Price On Flipkart.com'), 'Ai+ Nova 2 5G');
+{
+  const v = variantFromPage({ docTitle: 'Ai+ Nova 2 5G (128 GB Storage, 6 GB RAM) Online at Best Price On Flipkart.com', h1: 'Ai+ Nova 2 5G (Midnight Black, 128 GB) (6 GB RAM)', url: 'https://www.flipkart.com/ai-nova-2-5g-midnight-black-128-gb/p/itmd?pid=X1', pid: 'X1', images: ['https://rukminim2.flixcart.com/image/800/1070/xif0q/mobile/a/b/c/-original-a.jpeg?q=80'] }, { price: 14999, mrp: 17499, inStock: true }, 'flipkart');
+  assert.deepEqual([v.colour, v.ram, v.storage, v.price, v.images[0]], ['Midnight Black', 6, 128, 14999, 'https://rukminim2.flixcart.com/image/832/832/xif0q/mobile/a/b/c/-original-a.jpeg?q=90']);
+  const w = variantFromPage({ docTitle: 'Ai+ Nova 2 5G (64 GB Storage, 4 GB RAM) Online at Best Price On Flipkart.com', h1: '', url: 'https://www.flipkart.com/ai-nova-2-5g-pink-64-gb/p/itm5?pid=X2', pid: 'X2', images: [] }, {}, 'flipkart');
+  assert.deepEqual([w.colour, w.ram, w.storage], ['Pink', 4, 64]);
+  assert.equal(upscaleImage('https://rukminim2.flixcart.com/image/446/250/cms-rpd-img/abc_5G.jpg.jpeg?q=80', 'flipkart'), 'https://rukminim2.flixcart.com/image/1620/910/cms-rpd-img/abc_5G.jpg.jpeg?q=90');
+  const dd = tidyListing({ images: ['https://rukminim2.flixcart.com/image/1620/910/cms-rpd-img/a.jpg?q=80', 'https://rukminim1.flixcart.com/image/446/250/cms-rpd-img/a.jpg?q=80'], highlights: ['+14', '6000 mAh Battery'] }, 'flipkart', 15);
+  assert.deepEqual([dd.images.length, dd.highlights], [1, ['6000 mAh Battery']]);
+}
+console.log('listing variants ok');

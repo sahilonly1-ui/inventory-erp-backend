@@ -58,7 +58,7 @@ export function cleanImages(urls: unknown[], max = 8): string[] {
     const s = String(u ?? '').trim();
     if (!/^https:\/\/[^\s]+$/i.test(s)) continue;
     if (/sprite|icon|logo|placeholder|pixel|spacer|\.svg(\?|$)|\.gif(\?|$)/i.test(s)) continue;
-    const key = s.replace(/\?.*$/, '').toLowerCase();
+    const key = s.replace(/\?.*$/, '').replace(/^https:\/\/rukminim\d*\./, 'https://rukminim.').replace(/\/image\/\d+\/\d+\//, '/image/').toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key); out.push(s);
     if (out.length >= max) break;
@@ -77,3 +77,134 @@ export function newListingPrice(i: { price: number | null; status: string | null
   if (i.cost && i.cost > 0 && price < i.cost) return { ok: false, reason: `store price ₹${price} is below cost ₹${Math.round(i.cost)}` };
   return { ok: true, price };
 }
+
+// ── Whole-model listings (every colour and RAM/storage variant) ──────────────
+
+const num = (s: string) => Number(s);
+const toGb = (n: number, unit: string) => (/tb/i.test(unit) ? n * 1024 : n);
+
+/** RAM and storage in GB from an ERP name: "8/128GB", "8GB/256GB", "8+256", "(128GB, Black)", "12GB RAM 256GB". */
+export function memOf(model: string): { ram: number | null; storage: number | null } {
+  const s = clean(model);
+  let m = s.match(/(\d+(?:\.\d+)?)\s*(?:GB)?\s*[\/+]\s*(\d+(?:\.\d+)?)\s*(GB|TB)\b/i);
+  if (m) return { ram: num(m[1]), storage: toGb(num(m[2]), m[3]) };
+  const ram = (m = s.match(/(\d+(?:\.\d+)?)\s*GB\s*RAM/i)) ? num(m[1]) : null;
+  const all = [...s.matchAll(/(\d+(?:\.\d+)?)\s*(GB|TB)\b(?!\s*RAM)/gi)].map(x => toGb(num(x[1]), x[2])).filter(n => n !== ram);
+  return { ram, storage: all.length ? Math.max(...all) : null };
+}
+
+/** Model name without colour, RAM or storage: "Ai+ Nova 2 5G 6/128GB (Blue)" → "Ai+ Nova 2 5G". */
+export function familyName(model: string): string {
+  return clean(clean(model)
+    .replace(/\(([^()]*)\)/g, ' ')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:GB)?\s*[\/+]\s*\d+(?:\.\d+)?\s*(?:GB|TB)\b/gi, ' ')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:GB|TB)(?:\s*RAM)?\b/gi, ' ')
+    .replace(/\s+[-|,]\s*$/, ''));
+}
+
+/** Same model? Brand + family name, case/spacing/punctuation ignored. */
+export const familyKey = (brand: string | null | undefined, model: string) =>
+  `${clean(brand ?? '').toLowerCase()}|${familyName(model).toLowerCase().replace(/[^a-z0-9+]+/g, ' ').trim()}`;
+
+const words = (s: string) => clean(s).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+/** ERP colour vs store colour: equal, or every word of one is in the other ("Black" ~ "Midnight Black"). */
+export function colourScore(erp: string, page: string): number {
+  const a = words(erp), b = words(page);
+  if (!a.length && !b.length) return 1;
+  if (!a.length || !b.length) return 0;
+  if (a.join(' ') === b.join(' ')) return 3;
+  if (a.every(w => b.includes(w)) || b.every(w => a.includes(w))) return 2;
+  return 0;
+}
+
+export const memLabel = (ram: number | null, storage: number | null) =>
+  ram && storage ? `${ram} GB RAM + ${storage} GB` : storage ? `${storage} GB` : ram ? `${ram} GB RAM` : 'Standard';
+
+export interface PageVariant { url?: string; colour: string; ram: number | null; storage: number | null; price: number | null; mrp: number | null; inStock: boolean | null; images: string[] }
+export interface ErpVariant { id: string; model: string; ean: string | null; mrp: number | null; cost: number | null; stock: number; marketPrice?: { price: number | null; status: string | null; ageHours: number | null } | null; existingVariantId?: string | null }
+export interface PlannedVariant { erpId: string | null; mem: string; colour: string; price: number; compareAt: number | null; qty: number; sku: string | null; barcode: string | null; image: string | null; existingVariantId: string | null }
+
+/**
+ * Every variant for one website listing: each store variant (colour × RAM/storage),
+ * with the ERP product it matches. Matched ones carry ERP stock and must pass the
+ * price safety checks; the rest are listed at the store's price with 0 stock
+ * (shown "sold out"). ERP products the store page doesn't show are still listed.
+ */
+export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours: number):
+  { ok: true; variants: PlannedVariant[]; notes: string[] } | { ok: false; reason: string } {
+  const notes: string[] = [];
+  const used = new Set<number>();
+  const out: PlannedVariant[] = [];
+  for (const e of erp) {
+    const em = memOf(e.model), ec = colourOf(e.model);
+    let best = -1, bestScore = 0;
+    page.forEach((p, i) => {
+      if (used.has(i)) return;
+      if (em.storage != null && p.storage != null && em.storage !== p.storage) return;
+      if (em.ram != null && p.ram != null && em.ram !== p.ram) return;
+      const sc = colourScore(ec, p.colour);
+      if (sc > bestScore) { bestScore = sc; best = i; }
+    });
+    const pv = best >= 0 ? page[best] : null;
+    if (pv) used.add(best);
+    const pagePrice = pv?.price && pv.price > 0 ? { price: pv.price, status: 'ok', ageHours: 0 } : null;
+    const src = pagePrice ?? e.marketPrice ?? null;
+    const pr = newListingPrice({ price: src?.price ?? null, status: src?.status ?? null, ageHours: src?.ageHours ?? null, maxAgeHours, mrp: e.mrp, cost: e.cost });
+    if (pr.ok === false) return { ok: false, reason: `${e.model}: ${pr.reason}` };
+    out.push({
+      erpId: e.id, mem: memLabel(pv?.ram ?? em.ram, pv?.storage ?? em.storage), colour: pv?.colour || ec || 'Standard',
+      price: pr.price, compareAt: e.mrp && Math.round(e.mrp) > pr.price ? Math.round(e.mrp) : null,
+      qty: Math.max(0, Math.floor(Number(e.stock) || 0)), sku: e.model, barcode: validBarcode(e.ean) ? String(e.ean).trim() : null,
+      image: pv?.images?.[0] ?? null, existingVariantId: e.existingVariantId ?? null,
+    });
+    if (!pv) notes.push(`${e.model} is not on the store page — listed from the ERP`);
+  }
+  page.forEach((p, i) => {
+    if (used.has(i)) return;
+    if (!(p.price && p.price > 0)) { notes.push(`${p.colour || '?'} ${memLabel(p.ram, p.storage)}: no price on the store — left out`); return; }
+    out.push({
+      erpId: null, mem: memLabel(p.ram, p.storage), colour: p.colour || 'Standard', price: Math.round(p.price),
+      compareAt: p.mrp && Math.round(p.mrp) > Math.round(p.price) ? Math.round(p.mrp) : null,
+      qty: 0, sku: null, barcode: null, image: p.images?.[0] ?? null, existingVariantId: null,
+    });
+  });
+  // Same colour + RAM/storage twice (e.g. an ERP duplicate): keep the first (ERP ones come first).
+  const seen = new Set<string>();
+  const variants = out.filter(v => { const k = `${v.mem}|${v.colour}`.toLowerCase(); if (seen.has(k)) { notes.push(`duplicate ${v.colour} ${v.mem} left out`); return false; } seen.add(k); return true; });
+  if (!variants.length) return { ok: false, reason: 'nothing to list' };
+  // Shown smallest RAM/storage first; colours in the store's order.
+  const memNum = (m: string) => { const n = (m.match(/\d+(?:\.\d+)?/g) ?? []).map(Number); return n.length === 2 ? n[1] * 1000 + n[0] : (n[0] ?? 0) * 1000; };
+  const colourRank = new Map<string, number>();
+  for (const p of page) if (!colourRank.has((p.colour || 'Standard').toLowerCase())) colourRank.set((p.colour || 'Standard').toLowerCase(), colourRank.size);
+  variants.sort((a, b) => memNum(a.mem) - memNum(b.mem) || (colourRank.get(a.colour.toLowerCase()) ?? 99) - (colourRank.get(b.colour.toLowerCase()) ?? 99));
+  return { ok: true, variants, notes };
+}
+
+/** Customer-facing tags: brand, category, model, RAM / storage, colours, 5G. */
+export function tagsFor(brand: string, category: string | null, title: string, variants: { mem: string; colour: string }[]): string[] {
+  const t = new Set<string>();
+  const add = (x: string | null | undefined) => { const c = clean(String(x ?? '')); if (c && c.length <= 40 && c !== 'Standard') t.add(c); };
+  add(brand); add(category); add(title);
+  if (/\b5G\b/i.test(title)) add('5G');
+  for (const v of variants) {
+    for (const part of v.mem.split('+')) add(part.trim());
+    add(v.colour);
+  }
+  return [...t].slice(0, 40);
+}
+
+/** Shopify Standard Product Taxonomy search words for an ERP category. */
+export function taxonomyTerm(erpCategory: string | null | undefined): string | null {
+  const c = clean(String(erpCategory ?? '')).toLowerCase();
+  const map: [RegExp, string][] = [
+    [/smart\s*phone|mobile|phone/, 'Smart Phones'], [/\btab|tablet|ipad/, 'Tablet Computers'],
+    [/smart\s*watch|watch/, 'Smart Watches'], [/ear\s*buds|tws|earphone|neckband/, 'Headphones'], [/head\s*phone/, 'Headphones'],
+    [/sound\s*bar/, 'Soundbars'], [/speaker/, 'Speakers'], [/tv stick|fire stick|streaming/, 'Streaming Media Players'],
+    [/\btv\b|television|led/, 'Televisions'], [/power\s*bank/, 'Power Banks'], [/charger|adapter/, 'Mobile Phone Chargers'],
+    [/cable/, 'Cables'], [/air purifier/, 'Air Purifiers'], [/laptop|notebook/, 'Laptops'], [/camera/, 'Cameras'],
+  ];
+  for (const [re, term] of map) if (re.test(c)) return term;
+  return c ? clean(String(erpCategory)) : null;
+}
+
+export const handleOf = (title: string) => clean(title).toLowerCase().replace(/\+/g, ' plus ').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 200);

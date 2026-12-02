@@ -19,7 +19,7 @@ import { logger } from '../../config/logger';
 import { sellableStockSql } from '../../common/sellableStock';
 import { STORE_KEYS } from '../pricewatch/stores';
 import { gql, installedShops } from './client';
-import { SHOPIFY_SCOPES } from './oauth';
+import { SHOPIFY_SCOPES, REQUIRED_SCOPES } from './oauth';
 import { brandKey, compareAtFor, decidePrice, websiteQuantity } from './rules';
 import { suggest, isExact, linkLooksWrong, VariantLite } from './match';
 
@@ -189,7 +189,9 @@ export async function status() {
   const need = SHOPIFY_SCOPES.split(',');
   const have = new Set(String(cur?.scope ?? '').split(',').map(t => t.trim()).filter(Boolean));
   // write_x implies read_x in Shopify
-  const missing = cur ? need.filter(sc => !have.has(sc) && !(sc.startsWith('read_') && have.has('write_' + sc.slice(5)))) : need;
+  const lacks = (sc: string) => !have.has(sc) && !(sc.startsWith('read_') && have.has('write_' + sc.slice(5)));
+  const missing = cur ? REQUIRED_SCOPES.filter(lacks) : REQUIRED_SCOPES;
+  const optionalMissing = cur ? need.filter(sc => !REQUIRED_SCOPES.includes(sc) && lacks(sc)) : [];
   const [[counts], [holds]] = await Promise.all([
     q(`SELECT COUNT(*)::int AS linked FROM shopify_links WHERE shop=$1`, s.shop ?? ''),
     q(`SELECT COUNT(*)::int AS n FROM shopify_price_holds WHERE status='pending'`),
@@ -198,6 +200,7 @@ export async function status() {
     settings: s,
     shops: shops.map(r => ({ shop: r.shop, scope: r.scope, updatedAt: r.updatedAt })),
     missingScopes: missing,
+    optionalMissingScopes: optionalMissing,
     linked: counts?.linked ?? 0,
     pendingHolds: holds?.n ?? 0,
     lastRun,

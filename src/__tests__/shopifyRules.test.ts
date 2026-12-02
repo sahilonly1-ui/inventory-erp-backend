@@ -90,5 +90,33 @@ check('suspect price refused', L.newListingPrice({ price: 14999, status: 'suspec
 check('description escapes HTML and skips price rows', L.descriptionHtml(['<b>6 GB</b> RAM'], { Display: '6.7"', Price: '1' }, ''), '<h3>Highlights</h3><ul><li>&lt;b&gt;6 GB&lt;/b&gt; RAM</li></ul><h3>Specifications</h3><table><tr><th>Display</th><td>6.7&quot;</td></tr></table>');
 check('images: https only, no logos, unique', L.cleanImages(['http://a/x.jpg', 'https://a/logo.png', 'https://a/1.jpg', 'https://a/1.jpg?v=2', 'https://a/2.webp']), ['https://a/1.jpg', 'https://a/2.webp']);
 
+console.log('\nWhole-model listings:\n');
+check('mem 6/128GB', L.memOf('Ai+ Nova 2 5G 6/128GB (Blue)'), { ram: 6, storage: 128 });
+check('mem (128GB, Black)', L.memOf('Apple iPhone 15 (128GB, Black)'), { ram: null, storage: 128 });
+check('mem 12GB RAM 256GB', L.memOf('Samsung S24 12GB RAM 256GB (Grey)'), { ram: 12, storage: 256 });
+check('mem 8+256', L.memOf('Moto Edge 50 8+256GB (Green)'), { ram: 8, storage: 256 });
+check('mem 1TB', L.memOf('iPhone 16 Pro (1TB, Black)'), { ram: null, storage: 1024 });
+check('family name', L.familyName('Ai+ Nova 2 5G 6/128GB (Blue)'), 'Ai+ Nova 2 5G');
+check('family name with brackets', L.familyName('Apple iPhone 15 (128GB, Black)'), 'Apple iPhone 15');
+check('same family across variants', L.familyKey('Ai+', 'Ai+ Nova 2 5G 4/64GB (Black)') === L.familyKey('Ai+', 'Ai+ Nova 2 5G 6/128GB (Blue)'), true);
+check('Neo is another model', L.familyKey('Ai+', 'Ai+ Nova 2 Neo 5G 4/128GB (Black)') === L.familyKey('Ai+', 'Ai+ Nova 2 5G 4/128GB (Black)'), false);
+check('colour Black ~ Midnight Black', L.colourScore('Black', 'Midnight Black'), 2);
+check('colour Blue ≠ Green', L.colourScore('Blue', 'Green'), 0);
+check('mem label', L.memLabel(6, 128), '6 GB RAM + 128 GB');
+check('handle', L.handleOf('Ai+ Nova 2 5G'), 'ai-plus-nova-2-5g');
+check('taxonomy smartphone', L.taxonomyTerm('Smartphone'), 'Smart Phones');
+check('taxonomy earbuds', L.taxonomyTerm('EarBuds'), 'Headphones');
+const pv = (colour: string, ram: number, storage: number, price: number | null) => ({ colour, ram, storage, price, mrp: null, inStock: true, images: [`https://x/${colour}-${ram}-${storage}.jpg`] });
+const page = [pv('Black', 4, 64, 13999), pv('Blue', 4, 64, 13999), pv('Blue', 6, 128, 14999), pv('Pink', 6, 128, null)];
+const erp = [{ id: 'e1', model: 'Ai+ Nova 2 5G 6/128GB (Blue)', ean: '8906202670732', mrp: 17999, cost: 13000, stock: 1 }];
+const plan = L.planVariants(erp, page, 36);
+check('plan: ERP variant matched to its page variant', plan.ok && plan.variants.find((v: any) => v.erpId === 'e1'), { erpId: 'e1', mem: '6 GB RAM + 128 GB', colour: 'Blue', price: 14999, compareAt: 17999, qty: 1, sku: 'Ai+ Nova 2 5G 6/128GB (Blue)', barcode: '8906202670732', image: 'https://x/Blue-6-128.jpg', existingVariantId: null });
+check('plan: all variants, smallest first, others with 0 stock', plan.ok && plan.variants.map((v: any) => [v.colour, v.mem, v.qty, v.price]), [['Black', '4 GB RAM + 64 GB', 0, 13999], ['Blue', '4 GB RAM + 64 GB', 0, 13999], ['Blue', '6 GB RAM + 128 GB', 1, 14999]]);
+check('plan: variant without a price left out with a note', plan.ok && plan.notes.some((n: string) => /Pink/.test(n)), true);
+check('plan: unsafe ERP price stops the listing', L.planVariants([{ ...erp[0], mrp: 14000 }], page, 36).ok, false);
+check('plan: ERP product not on the page still listed (Market Prices price)', (() => { const r = L.planVariants([{ id: 'e2', model: 'Ai+ Nova 2 5G 8/256GB (Gold)', ean: null, mrp: 20000, cost: 15000, stock: 2, marketPrice: { price: 17999, status: 'ok', ageHours: 3 } }], page, 36); const g = r.ok && r.variants.find((v: any) => v.erpId === 'e2'); return !!g && g.colour === 'Gold' && g.price === 17999 && g.qty === 2; })(), true);
+check('tags', L.tagsFor('Ai+', 'Smartphone', 'Ai+ Nova 2 5G', [{ mem: '6 GB RAM + 128 GB', colour: 'Blue' }]), ['Ai+', 'Smartphone', 'Ai+ Nova 2 5G', '5G', '6 GB RAM', '128 GB', 'Blue']);
+check('images: same picture from rukminim1/2 or other size counted once', L.cleanImages(['https://rukminim1.flixcart.com/image/832/832/a/x.jpg', 'https://rukminim2.flixcart.com/image/416/416/a/x.jpg']).length, 1);
+
 console.log(failures ? `\n${failures} FAILED\n` : '\nAll passed\n');
 process.exit(failures ? 1 : 0);

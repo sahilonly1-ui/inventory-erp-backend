@@ -20,7 +20,7 @@ import { dispatchScraper } from '../pricewatch/pricewatch.service';
 import { gql } from './client';
 import { getSettings, forgetVariantCache } from './sync.service';
 import { brandKey } from './rules';
-import { cleanImages, descriptionHtml, newListingPrice, optionValues, validBarcode } from './listing.rules';
+import { cleanImages, descriptionHtml, familyKey, familyName, handleOf, planVariants, tagsFor, taxonomyTerm, PageVariant } from './listing.rules';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
 const x = (sql: string, ...p: unknown[]) => prisma.$executeRawUnsafe(sql, ...p);
@@ -34,37 +34,74 @@ async function itemsOf(productIds: string[]) {
             WHERE p.id = ANY($1::text[])`, productIds);
 }
 
-/** Admin asked for listings: one job per model + variant. Returns what was queued and why others weren't. */
+/**
+ * Admin asked for listings. One job per MODEL (all colours and RAM/storage variants
+ * together), whichever of its products were ticked. Returns what was queued and why
+ * others weren't.
+ */
 export async function requestListings(productIds: string[], userId: string | null) {
   const s = await getSettings();
   if (!s.shop || !s.locationId) throw new Error('Finish Setup (store and location) first');
   if (!Array.isArray(productIds) || !productIds.length) throw new Error('Nothing selected');
   const rows = await itemsOf(productIds.slice(0, 500));
   const rules = new Map((await q(`SELECT "brandKey", store FROM shopify_price_rules`)).map(r => [r.brandKey, r.store]));
+  const ours = await ourProducts(s.shop);
   const problems: { productId: string; name: string; reason: string }[] = [];
-  const items = new Map<string, any>();
+  const families = new Map<string, any>();
   for (const r of rows) {
     if (!r.itemId) { problems.push({ productId: r.productId, name: r.model, reason: 'not on Market Prices yet' }); continue; }
     const store = rules.get(brandKey(r.brand));
     if (!store) { problems.push({ productId: r.productId, name: r.model, reason: `no price rule for ${r.brand} (tab 3)` }); continue; }
-    if (!items.has(r.itemId)) items.set(r.itemId, { ...r, store });
+    const fk = familyKey(r.brand, r.model);
+    const f = families.get(fk) ?? { fk, store, items: [] as any[], first: r };
+    f.items.push(r);
+    families.set(fk, f);
   }
   let queued = 0;
-  for (const it of items.values()) {
-    const [link] = await q(`SELECT url FROM price_watch_links WHERE "itemId"=$1 AND store=$2 AND url IS NOT NULL AND "notListed"=false`, it.itemId, it.store);
-    if (!link?.url) { problems.push({ productId: it.productId, name: it.model, reason: `no ${it.store} page found on Market Prices` }); continue; }
-    const linkedColours = await q(`SELECT 1 FROM shopify_links l JOIN price_watch_group_products g ON g."productId"=l."productId" WHERE g."itemId"=$1 AND l.shop=$2 LIMIT 1`, it.itemId, s.shop);
-    if (linkedColours.length) { problems.push({ productId: it.productId, name: it.model, reason: 'another colour is already on the website — link this one with Choose…' }); continue; }
-    const n = await x(`INSERT INTO shopify_listing_jobs ("itemId", shop, store, url, status, attempts, error, "requestedBy", "updatedAt")
-                       VALUES ($1,$2,$3,$4,'queued',0,NULL,$5,now())
-                       ON CONFLICT ("itemId", shop) DO UPDATE SET store=EXCLUDED.store, url=EXCLUDED.url, status='queued', attempts=0, error=NULL,
-                         "requestedBy"=EXCLUDED."requestedBy", "leasedAt"=NULL, page=NULL, "shopifyProductId"=NULL, "updatedAt"=now()
+  for (const f of families.values()) {
+    // A store page for this model: the ticked variant's first, else any variant of the model.
+    const itemIds = [...new Set(f.items.map((r: any) => r.itemId))];
+    const famItems = await q(`SELECT DISTINCT COALESCE(g."itemId", i.id) AS "itemId" FROM products p
+                              LEFT JOIN price_watch_group_products g ON g."productId"=p.id LEFT JOIN price_watch_items i ON i."productId"=p.id
+                              WHERE p."isDeleted"=false AND lower(p.brand)=lower($1)`, f.first.brand);
+    const allItems = [...itemIds, ...famItems.map(r => r.itemId).filter((id: string) => id && !itemIds.includes(id))];
+    const links = await q(`SELECT "itemId", url FROM price_watch_links WHERE "itemId" = ANY($1::text[]) AND store=$2 AND url IS NOT NULL AND "notListed"=false`, allItems, f.store);
+    const famLinks = [];
+    for (const l of links) {
+      const [p] = await q(`SELECT p.model, p.brand FROM products p LEFT JOIN price_watch_group_products g ON g."productId"=p.id LEFT JOIN price_watch_items i ON i."productId"=p.id
+                           WHERE COALESCE(g."itemId", i.id)=$1 AND p."isDeleted"=false LIMIT 1`, l.itemId);
+      if (p && familyKey(p.brand, p.model) === f.fk) famLinks.push(l);
+    }
+    const link = famLinks.find(l => itemIds.includes(l.itemId)) ?? famLinks[0];
+    if (!link?.url) { problems.push({ productId: f.first.productId, name: familyName(f.first.model), reason: `no ${f.store} page found on Market Prices` }); continue; }
+    // Colours already on the website as products we did NOT create: don't make a second listing.
+    const foreign = await q(`SELECT p.model FROM shopify_links l JOIN products p ON p.id=l."productId"
+                             WHERE l.shop=$1 AND p."isDeleted"=false AND lower(p.brand)=lower($2) AND NOT (l."shopifyProductId" = ANY($3::text[]))`, s.shop, f.first.brand, [...ours]);
+    const foreignNames = foreign.filter(r => familyKey(f.first.brand, r.model) === f.fk).map(r => r.model);
+    if (foreignNames.length) {
+      problems.push({ productId: f.first.productId, name: familyName(f.first.model), reason: `already on the website (${foreignNames.slice(0, 2).join(', ')}) — link the other colours to it with Choose…` });
+      continue;
+    }
+    const n = await x(`INSERT INTO shopify_listing_jobs ("itemId", "familyKey", shop, store, url, status, attempts, error, "requestedBy", "updatedAt")
+                       VALUES ($1,$2,$3,$4,$5,'queued',0,NULL,$6,now())
+                       ON CONFLICT ("familyKey", shop) WHERE "familyKey" IS NOT NULL DO UPDATE SET store=EXCLUDED.store, url=EXCLUDED.url, status='queued', attempts=0, error=NULL,
+                         "requestedBy"=EXCLUDED."requestedBy", "leasedAt"=NULL, page=NULL, "updatedAt"=now()
                        WHERE shopify_listing_jobs.status NOT IN ('queued','scraping','creating')`,
-      it.itemId, s.shop, it.store, link.url, userId);
-    if (n) queued++; else problems.push({ productId: it.productId, name: it.model, reason: 'already being created or created' });
+      link.itemId, f.fk, s.shop, f.store, link.url, userId).catch(async (e: any) => {
+        // The old one-variant job of the same entry: turn it into this model's job.
+        if (!/duplicate key|unique/i.test(String(e?.message))) throw e;
+        return x(`UPDATE shopify_listing_jobs SET "familyKey"=$2, store=$4, url=$5, status='queued', attempts=0, error=NULL, "requestedBy"=$6, "leasedAt"=NULL, page=NULL, "updatedAt"=now()
+                  WHERE "itemId"=$1 AND shop=$3 AND status NOT IN ('queued','scraping','creating')`, link.itemId, f.fk, s.shop, f.store, link.url, userId);
+      });
+    if (n) queued++; else problems.push({ productId: f.first.productId, name: familyName(f.first.model), reason: 'already being created' });
   }
   if (queued) dispatchScraper(true).catch(() => undefined); // cloud scraper now; the showroom PC picks it up too
   return { queued, problems };
+}
+
+/** Shopify products this ERP created (so they may be rebuilt). */
+async function ourProducts(shop: string): Promise<Set<string>> {
+  return new Set((await q(`SELECT "shopifyProductId" FROM shopify_listing_jobs WHERE shop=$1 AND "shopifyProductId" IS NOT NULL`, shop)).map(r => r.shopifyProductId));
 }
 
 export async function listJobs() {
@@ -77,8 +114,8 @@ export async function listJobs() {
 }
 
 export async function retryJob(id: string) {
-  const n = await x(`UPDATE shopify_listing_jobs SET status='queued', attempts=0, error=NULL, "leasedAt"=NULL, "updatedAt"=now() WHERE id=$1 AND (status='failed' OR (status='creating' AND "updatedAt" < now() - interval '15 minutes'))`, id);
-  if (!n) throw new Error('Only a failed (or stuck) listing can be tried again');
+  const n = await x(`UPDATE shopify_listing_jobs SET status='queued', attempts=0, error=NULL, "leasedAt"=NULL, "updatedAt"=now() WHERE id=$1 AND (status IN ('failed','done') OR (status='creating' AND "updatedAt" < now() - interval '15 minutes'))`, id);
+  if (!n) throw new Error('This listing is being made right now — wait for it to finish');
   dispatchScraper(true).catch(() => undefined);
   return { ok: true };
 }
@@ -106,13 +143,25 @@ export async function botJobs(limit = 5) {
   return rows.map(r => ({ id: r.id, store: r.store, url: r.url, name: names.get(r.itemId)?.name, brand: names.get(r.itemId)?.brand }));
 }
 
-export interface PageResult { ok: boolean; error?: string; title?: string; images?: string[]; highlights?: string[]; description?: string }
+export interface PageResult {
+  ok: boolean; error?: string; title?: string; family?: string; images?: string[]; highlights?: string[]; description?: string;
+  showcase?: string[]; variants?: { url?: string; colour?: string; ram?: number | null; storage?: number | null; price?: number | null; mrp?: number | null; inStock?: boolean | null; images?: string[] }[];
+}
+
+const numOrNull = (v: unknown) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
 
 export async function botResult(id: string, r: PageResult) {
   const [job] = await q(`SELECT * FROM shopify_listing_jobs WHERE id=$1`, id);
   if (!job || job.status !== 'scraping') return { ok: false, ignored: true };
-  const images = cleanImages(Array.isArray(r?.images) ? r.images : []);
-  if (!r?.ok || !images.length) {
+  // Older scrapers send one page; newer ones every variant of the model.
+  const rawVariants = Array.isArray(r?.variants) && r.variants.length ? r.variants : [{ images: r?.images ?? [] }];
+  const variants: PageVariant[] = rawVariants.slice(0, 60).map(v => ({
+    url: String(v?.url ?? '').slice(0, 500), colour: String(v?.colour ?? '').replace(/\s+/g, ' ').trim().slice(0, 40),
+    ram: numOrNull(v?.ram), storage: numOrNull(v?.storage), price: numOrNull(v?.price), mrp: numOrNull(v?.mrp),
+    inStock: typeof v?.inStock === 'boolean' ? v.inStock : null, images: cleanImages(Array.isArray(v?.images) ? v.images : [], 10),
+  }));
+  const photos = variants.reduce((n, v) => n + v.images.length, 0);
+  if (!r?.ok || !photos) {
     const err = r?.ok ? 'no product photos found on the page' : String(r?.error || 'page could not be read').slice(0, 300);
     // Blocked / timed out pages are tried again (up to 4 times); a page without photos is not.
     const again = !r?.ok && job.attempts < 4;
@@ -121,7 +170,10 @@ export async function botResult(id: string, r: PageResult) {
   }
   const page = {
     title: String(r.title ?? '').slice(0, 300),
-    images,
+    family: String(r.family ?? '').slice(0, 200),
+    images: variants.flatMap(v => v.images).slice(0, 40),
+    variants,
+    showcase: cleanImages(Array.isArray(r.showcase) ? r.showcase : [], 12),
     highlights: (Array.isArray(r.highlights) ? r.highlights : []).map(h => String(h).slice(0, 300)).slice(0, 20),
     description: String(r.description ?? '').slice(0, 4000),
   };
@@ -145,79 +197,152 @@ async function publications(shop: string): Promise<string[]> {
   return publicationIds.ids;
 }
 
+const categoryCache = new Map<string, string | null>();
+/** Shopify Standard Product Taxonomy category for an ERP category ("Smartphone" → Smart Phones). */
+async function categoryId(shop: string, erpCategory: string | null): Promise<string | null> {
+  const term = taxonomyTerm(erpCategory);
+  if (!term) return null;
+  if (categoryCache.has(term)) return categoryCache.get(term)!;
+  let id: string | null = null;
+  try {
+    const d: any = await gql(shop, `query($s: String!) { taxonomy { categories(search: $s, first: 10) { nodes { id fullName } } } }`, { s: term });
+    const nodes: any[] = d.taxonomy?.categories?.nodes ?? [];
+    const t = term.toLowerCase();
+    id = (nodes.find(n => String(n.fullName).toLowerCase().endsWith('> ' + t)) ?? nodes.find(n => String(n.fullName).toLowerCase().includes(t)) ?? null)?.id ?? null;
+  } catch (e: any) { logger.warn({ term, err: e?.message }, 'Shopify category lookup failed'); }
+  categoryCache.set(term, id);
+  return id;
+}
+
+/**
+ * Showcase pictures for the description. Copied into Shopify Files when the app may
+ * (write_files), so the page doesn't depend on the store's servers; otherwise the
+ * store's picture addresses are used as they are.
+ */
+async function showcaseUrls(shop: string, urls: string[], title: string): Promise<string[]> {
+  if (!urls.length) return [];
+  try {
+    const d: any = await gql(shop, `mutation($files: [FileCreateInput!]!) { fileCreate(files: $files) { files { id } userErrors { message } } }`,
+      { files: urls.map((u, i) => ({ originalSource: u, contentType: 'IMAGE', alt: `${title} ${i + 1}` })) });
+    const ids: string[] = (d.fileCreate.files ?? []).map((f: any) => f.id);
+    if (!ids.length) return urls;
+    for (let i = 0; i < 12; i++) {
+      await new Promise(r => setTimeout(r, 2500));
+      const n: any = await gql(shop, `query($ids: [ID!]!) { nodes(ids: $ids) { ... on MediaImage { id fileStatus image { url } } } }`, { ids });
+      const done = (n.nodes ?? []).filter((x: any) => x?.fileStatus === 'READY' && x.image?.url);
+      if (done.length === ids.length || i === 11) {
+        const byId = new Map<string, string>(done.map((x: any) => [x.id, x.image.url]));
+        return ids.map((id, k) => byId.get(id) ?? urls[k]);
+      }
+    }
+  } catch (e: any) { logger.info({ err: e?.message }, 'Showcase pictures not copied to Shopify Files — using the store addresses'); }
+  return urls;
+}
+
 export async function createListing(jobId: string): Promise<string> {
   const s = await getSettings();
   if (!s.shop || !s.locationId) throw new Error('Store / location not set');
   const [job] = await q(`SELECT j.*, i.name, i.brand FROM shopify_listing_jobs j JOIN price_watch_items i ON i.id=j."itemId" WHERE j.id=$1`, jobId);
   if (!job) throw new Error('Listing request not found');
   if (job.shop !== s.shop) throw new Error('Listing was asked for another store');
+  const page = job.page ?? {};
+  const brand = job.brand ?? '';
+  const fk = job.familyKey ?? familyKey(brand, job.name);
+  const ours = await ourProducts(s.shop);
 
-  // Colours: every live ERP product of this model + variant that isn't on the website yet.
-  const colours = await q(`
+  // Every live ERP product of this model: all colours and RAM/storage variants.
+  const all = await q(`
     SELECT p.id, p.model, p.ean, p.brand, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, c.name AS category,
-           ${sellableStockSql('p')}::int AS stock
-    FROM price_watch_group_products g JOIN products p ON p.id=g."productId"
+           ${sellableStockSql('p')}::int AS stock, COALESCE(g."itemId", i.id) AS "itemId",
+           l."variantId" AS "linkedVariant", l."shopifyProductId" AS "linkedProduct"
+    FROM products p
     LEFT JOIN product_categories c ON c.id=p."categoryId"
+    LEFT JOIN price_watch_group_products g ON g."productId"=p.id
+    LEFT JOIN price_watch_items i ON i."productId"=p.id
     LEFT JOIN shopify_links l ON l."productId"=p.id AND l.shop=$2
-    WHERE g."itemId"=$1 AND p."isDeleted"=false AND l."productId" IS NULL
-    ORDER BY p.model`, job.itemId, s.shop);
-  if (!colours.length) {
-    const [single] = await q(`SELECT p.id, p.model, p.ean, p.brand, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, c.name AS category, ${sellableStockSql('p')}::int AS stock
-                              FROM price_watch_items i JOIN products p ON p.id=i."productId" LEFT JOIN product_categories c ON c.id=p."categoryId"
-                              LEFT JOIN shopify_links l ON l."productId"=p.id AND l.shop=$2
-                              WHERE i.id=$1 AND p."isDeleted"=false AND l."productId" IS NULL`, job.itemId, s.shop);
-    if (single) colours.push(single); else throw new Error('No ERP product left to list (all colours already linked or deleted)');
+    WHERE p."isDeleted"=false AND lower(p.brand)=lower($1)
+    ORDER BY p.model`, brand, s.shop);
+  const family = all.filter(p => familyKey(p.brand, p.model) === fk);
+  // Products already on the website in a listing we didn't make stay where they are.
+  const erpRows = family.filter(p => !p.linkedProduct || ours.has(p.linkedProduct));
+  if (!erpRows.length) throw new Error('No ERP product of this model left to list (all are on the website already)');
+  const existingId: string | null = job.shopifyProductId || erpRows.find(p => p.linkedProduct)?.linkedProduct || null;
+
+  // Market Prices reading of the brand's store, used when the store page gave no price for a variant.
+  const snaps = await q(`SELECT DISTINCT ON ("itemId") "itemId", status, price::float AS price, "fetchedAt" FROM price_snapshots
+                         WHERE "itemId" = ANY($1::text[]) AND store=$2 ORDER BY "itemId", "fetchedAt" DESC`, [...new Set(erpRows.map(p => p.itemId).filter(Boolean))], job.store);
+  const snapOf = new Map<string, any>(snaps.map(r => [r.itemId, r]));
+  const plan = planVariants(erpRows.map(p => {
+    const sn = snapOf.get(p.itemId);
+    return { id: p.id, model: p.model, ean: p.ean, mrp: p.mrp, cost: p.cost, stock: p.stock,
+      marketPrice: sn ? { price: sn.price, status: sn.status, ageHours: (Date.now() - new Date(sn.fetchedAt).getTime()) / 3_600_000 } : null,
+      existingVariantId: p.linkedProduct && ours.has(p.linkedProduct) ? p.linkedVariant : null };
+  }), Array.isArray(page.variants) ? page.variants : [{ colour: '', ram: null, storage: null, price: null, mrp: null, inStock: null, images: page.images ?? [] }], s.maxAgeHours);
+  if (plan.ok === false) throw new Error(`Not created — ${plan.reason}`);
+  const variants = plan.variants;
+
+  const title = familyName(erpRows[0].model) || page.family || job.name;
+  const category = erpRows[0].category ?? null;
+  // Specifications: from whichever product of the model has them (in-stock ones first).
+  const specRows = await q(`SELECT key, specs FROM spec_entries WHERE key = ANY($1::text[]) AND specs <> '{}'::jsonb`, [...erpRows].sort((a, b) => b.stock - a.stock).map(p => specKey(p.brand, p.model)));
+  const spec = specRows[0] ?? null;
+  const multiMem = new Set(variants.map(v => v.mem)).size > 1;
+  const options = [
+    ...(multiMem ? [{ name: 'Storage', values: [...new Set(variants.map(v => v.mem))].map(name => ({ name })) }] : []),
+    { name: 'Colour', values: [...new Set(variants.map(v => v.colour))].map(name => ({ name })) },
+  ];
+
+  // Photos: each variant shows its own first photo; the rest of every variant's photos follow in the gallery.
+  const variantImages = new Set(variants.map(v => v.image).filter(Boolean) as string[]);
+  // (photos of store variants left out for having no price are not used)
+  const gallery = [...new Set((page.variants ?? []).filter((v: any) => v.price > 0).flatMap((v: any) => v.images ?? []))].filter((u: any) => !variantImages.has(u)).slice(0, 25) as string[];
+  const showcase = await showcaseUrls(s.shop, page.showcase ?? [], title);
+
+  // Never a second listing with the same address: a product we didn't create there is left alone.
+  const handle = handleOf(title);
+  let targetId = existingId;
+  if (!targetId) {
+    const h: any = await gql(s.shop, `query($h: String!) { productByIdentifier(identifier: { handle: $h }) { id tags } }`, { h: handle });
+    const found = h.productByIdentifier;
+    if (found && !ours.has(found.id) && !(found.tags ?? []).includes('erp-created'))
+      throw new Error(`The website already has a product at /products/${handle} — link these colours to it with Choose…`);
+    targetId = found?.id ?? null;
   }
 
-  // Price: the brand's store, same for every colour, checked against the strictest MRP / cost.
-  const [snap] = await q(`SELECT status, price::float AS price, "fetchedAt" FROM price_snapshots WHERE "itemId"=$1 AND store=$2 ORDER BY "fetchedAt" DESC LIMIT 1`, job.itemId, job.store);
-  const mrps = colours.map(c => c.mrp).filter((n: number) => n > 0);
-  const costs = colours.map(c => c.cost).filter((n: number) => n > 0);
-  const pr = newListingPrice({
-    price: snap?.price ?? null, status: snap?.status ?? null,
-    ageHours: snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : null, maxAgeHours: s.maxAgeHours,
-    mrp: mrps.length ? Math.min(...mrps) : null, cost: costs.length ? Math.max(...costs) : null,
-  });
-  if (pr.ok === false) throw new Error(`Not created — ${pr.reason}`);
-
-  const page = job.page ?? {};
-  const [spec] = await q(`SELECT specs FROM spec_entries WHERE key=$1`, specKey(colours[0].brand, colours[0].model));
-  const values = optionValues(colours.map(c => c.model));
-  const mrp = mrps.length ? Math.min(...mrps) : null;
-  const tag = `erp:${job.itemId}`;
-
-  // Never two listings for one entry: a product carrying our tag is updated, not duplicated.
-  const found: any = await gql(s.shop, `query($q: String!) { products(first: 1, query: $q) { nodes { id } } }`, { q: `tag:'${tag}'` });
-  const existingId: string | null = job.shopifyProductId || found.products.nodes[0]?.id || null;
-
-  const input = {
-    title: job.name, vendor: job.brand ?? colours[0].brand, productType: colours[0].category ?? undefined,
-    descriptionHtml: descriptionHtml(page.highlights ?? [], spec?.specs ?? null, page.description ?? ''),
-    status: 'ACTIVE', tags: [tag, 'erp-created'],
-    productOptions: [{ name: 'Colour', values: values.map(v => ({ name: v })) }],
-    files: (page.images ?? []).map((u: string, i: number) => ({ originalSource: u, contentType: 'IMAGE', alt: `${job.name}${i ? ` ${i + 1}` : ''}` })),
-    variants: colours.map((c, i) => ({
-      optionValues: [{ optionName: 'Colour', name: values[i] }],
-      price: pr.price.toFixed(2),
-      compareAtPrice: mrp && Math.round(c.mrp || mrp) > pr.price ? Math.round(c.mrp || mrp).toFixed(2) : null,
-      sku: c.model,
-      ...(validBarcode(c.ean) ? { barcodes: [{ value: String(c.ean).trim() }] } : {}),
+  const input: any = {
+    title, handle, vendor: brand, productType: category ?? undefined,
+    category: (await categoryId(s.shop, category)) ?? undefined,
+    descriptionHtml: descriptionHtml(page.highlights ?? [], spec?.specs ?? null, page.description ?? '') +
+      (showcase.length ? `<h3>Showcase</h3>${showcase.map(u => `<p><img src="${u.replace(/"/g, '%22')}" alt="${title.replace(/[<>"&]/g, '')}" style="width:100%;height:auto" loading="lazy"></p>`).join('')}` : ''),
+    status: 'ACTIVE',
+    tags: [...tagsFor(brand, category, title, variants), 'erp-created'],
+    productOptions: options,
+    files: gallery.map((u, i) => ({ originalSource: u, contentType: 'IMAGE', alt: `${title} ${i + 1}` })),
+    variants: variants.map(v => ({
+      ...(v.existingVariantId ? { id: v.existingVariantId } : {}),
+      optionValues: [...(multiMem ? [{ optionName: 'Storage', name: v.mem }] : []), { optionName: 'Colour', name: v.colour }],
+      price: v.price.toFixed(2),
+      compareAtPrice: v.compareAt ? v.compareAt.toFixed(2) : null,
+      ...(v.sku ? { sku: v.sku } : {}),
+      ...(v.barcode ? { barcodes: [{ value: v.barcode }] } : {}),
+      ...(v.image ? { file: { originalSource: v.image, contentType: 'IMAGE', alt: `${title} ${v.colour} ${v.mem}` } } : {}),
       inventoryPolicy: 'DENY',
       inventoryItem: { tracked: true },
-      inventoryQuantities: [{ locationId: s.locationId, name: 'available', quantity: Math.max(0, Number(c.stock) || 0) }],
+      inventoryQuantities: [{ locationId: s.locationId, name: 'available', quantity: v.qty }],
     })),
   };
+  if (targetId) input.redirectNewHandle = true;
   const d: any = await gql(s.shop, `mutation($input: ProductSetInput!, $identifier: ProductSetIdentifiers) {
     productSet(input: $input, identifier: $identifier, synchronous: true) {
-      product { id handle variants(first: 100) { nodes { id sku inventoryItem { id } } } }
+      product { id handle variants(first: 250) { nodes { id sku inventoryItem { id } selectedOptions { name value } } } }
       userErrors { field message code }
-    } }`, { input, identifier: existingId ? { id: existingId } : null });
+    } }`, { input, identifier: targetId ? { id: targetId } : null });
   const errs = d.productSet.userErrors as any[];
   if (errs.length) throw new Error('Shopify refused the listing: ' + errs.map(e => e.message).join('; '));
   const product = d.productSet.product;
   await x(`UPDATE shopify_listing_jobs SET "shopifyProductId"=$2, "updatedAt"=now() WHERE id=$1`, jobId, product.id);
 
-  // Visible everywhere the store sells (Online Store, POS, Google…), like the existing products.
+  // Visible on every sales channel the store uses (Online Store, POS, Google…), like the existing products.
   const pubs = await publications(s.shop);
   if (pubs.length) {
     const pd: any = await gql(s.shop, `mutation($id: ID!, $input: [PublicationInput!]!) { publishablePublish(id: $id, input: $input) { userErrors { field message } } }`,
@@ -226,22 +351,25 @@ export async function createListing(jobId: string): Promise<string> {
     if (pe.length) logger.warn({ product: product.id, pe }, 'Shopify listing created but not published everywhere');
   }
 
-  // Link every colour so the sync keeps stock and price right from now on.
-  const bySku = new Map<string, any>(product.variants.nodes.map((v: any) => [v.sku, v]));
+  // Link every ERP product to its variant so the sync keeps stock and price right from now on.
+  const keyOf = (opts: { name: string; value: string }[]) => opts.map(o => `${o.name}=${o.value}`.toLowerCase()).sort().join('|');
+  const byKey = new Map<string, any>(product.variants.nodes.map((v: any) => [keyOf(v.selectedOptions), v]));
   let linked = 0;
-  for (const [i, c] of colours.entries()) {
-    const v = bySku.get(c.model) ?? product.variants.nodes[i];
-    if (!v) continue;
-    const n = await x(`INSERT INTO shopify_links ("productId", shop, "variantId", "inventoryItemId", "shopifyProductId", "variantName", "linkedBy", "linkedAt")
+  for (const v of variants) {
+    if (!v.erpId) continue;
+    const sv = byKey.get(keyOf([...(multiMem ? [{ name: 'Storage', value: v.mem }] : []), { name: 'Colour', value: v.colour }]));
+    if (!sv) continue;
+    await x(`DELETE FROM shopify_links WHERE "productId"=$1 AND shop=$2`, v.erpId, s.shop);
+    linked += await x(`INSERT INTO shopify_links ("productId", shop, "variantId", "inventoryItemId", "shopifyProductId", "variantName", "linkedBy", "linkedAt")
                        VALUES ($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT DO NOTHING`,
-      c.id, s.shop, v.id, v.inventoryItem.id, product.id, `${job.name} - ${values[i]}`, job.requestedBy);
-    linked += n;
+      v.erpId, s.shop, sv.id, sv.inventoryItem.id, product.id, `${title} - ${multiMem ? v.mem + ' / ' : ''}${v.colour}`, job.requestedBy);
   }
-  await x(`UPDATE shopify_listing_jobs SET status='done', error=NULL, "updatedAt"=now() WHERE id=$1`, jobId);
+  const inStockVariants = variants.filter(v => v.qty > 0).length;
+  await x(`UPDATE shopify_listing_jobs SET status='done', error=$2, "updatedAt"=now() WHERE id=$1`, jobId, plan.notes.length ? plan.notes.slice(0, 5).join(' · ').slice(0, 480) : null);
   await x(`INSERT INTO shopify_sync_log ("runId", kind, "productId", "variantId", name, "oldValue", "newValue", status, reason, dry)
            VALUES ($1,'listing',$2,$3,$4,'',$5,'applied',$6,false)`,
-    crypto.randomUUID(), colours[0].id, product.id, job.name, `₹${pr.price} · ${colours.length} colour(s)`, `new listing from ${job.store} · ${(page.images ?? []).length} photos · ${linked} linked`);
+    crypto.randomUUID(), erpRows[0].id, product.id, title, `${variants.length} variants · ${inStockVariants} in stock`,
+    `${targetId ? 'listing rebuilt' : 'new listing'} from ${job.store} · ${gallery.length + variantImages.size} photos · ${showcase.length} showcase · ${linked} linked`);
   forgetVariantCache(); // the Link page shows the new product on its next load
   return product.id;
 }
-

@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, tidyListing } from './lib.mjs';
+import { debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, tidyListing, variantFromPage, familyTitle } from './lib.mjs';
 
 const API = process.env.API_BASE || 'https://inventory-erp-backend-iplr.onrender.com/api/v1';
 const KEY = process.env.AGENT_KEY;
@@ -1463,72 +1463,136 @@ async function runJobs(context, jobs, mode, budget = null) {
 // come from the ERP, which also builds and publishes the product.
 function listingFromPage(store) {
   const abs = u => { try { return u ? new URL(String(u).trim(), location.href).href : ''; } catch { return ''; } };
-  const out = [];
-  const add = u => { const a = abs(u); if (a && !a.startsWith('data:')) out.push(a); };
   const bestOf = img => {
     const ss = img.getAttribute('srcset') || img.getAttribute('data-srcset') || '';
     const last = ss.split(',').map(x => x.trim().split(/\s+/)[0]).filter(Boolean).pop();
-    return last || img.getAttribute('data-old-hires') || img.getAttribute('data-src') || img.getAttribute('data-zoom-image') || img.getAttribute('src');
+    return img.currentSrc || last || img.getAttribute('data-old-hires') || img.getAttribute('data-src') || img.getAttribute('data-zoom-image') || img.getAttribute('src');
   };
-  // 1. Structured data most stores publish for Google.
+  const pidOf = h => { try { return new URL(h, location.href).searchParams.get('pid') || ''; } catch { return ''; } };
+  const myPid = pidOf(location.href);
+  const pageY = el => Math.round(el.getBoundingClientRect().top + scrollY);
+  // A photo inside a link to ANOTHER product is a recommendation tile ("similar
+  // products"), never this product's photo. On Flipkart those tiles are the
+  // biggest pictures on the page, which is how the first listing got wrong photos.
+  const otherProductLink = img => {
+    const a = img.closest('a[href]');
+    if (!a) return false;
+    const h = a.getAttribute('href') || '';
+    if (store === 'flipkart') return /\/p\//.test(h) && pidOf(h) !== myPid;
+    try { const u = new URL(h, location.href); return u.pathname !== location.pathname && /\/(p|dp|product|products)\//i.test(u.pathname); } catch { return false; }
+  };
   const lds = [...document.querySelectorAll('script[type="application/ld+json"]')].flatMap(s => {
     try { const j = JSON.parse(s.textContent); return Array.isArray(j) ? j : (j['@graph'] || [j]); } catch { return []; }
   });
   const prod = lds.find(o => [].concat(o?.['@type'] || []).join(' ').toLowerCase().includes('product'));
   const main = [].concat(prod?.image || []).map(i => (typeof i === 'string' ? i : i?.url || i?.contentUrl)).filter(Boolean);
-  const og = document.querySelector('meta[property="og:image"]')?.content;
-  // 2. The product's own photo gallery. Amazon has fixed ids; elsewhere the gallery is
-  // found as the box around the main photo, so photos of other (recommended) products
-  // further down the page are never taken.
+  const images = [], showcase = [];
+  const add = (list, u) => { const x = abs(u); if (x && !x.startsWith('data:')) list.push(x); };
+
   if (store === 'amazon') {
     const li = document.querySelector('#landingImage, #imgBlkFront');
-    add(li?.getAttribute('data-old-hires'));
-    try { Object.keys(JSON.parse(li?.getAttribute('data-a-dynamic-image') || '{}')).forEach(add); } catch { /* none */ }
-    document.querySelectorAll('#altImages img, #imageBlock img').forEach(i => add(bestOf(i)));
+    add(images, li?.getAttribute('data-old-hires'));
+    try { Object.keys(JSON.parse(li?.getAttribute('data-a-dynamic-image') || '{}')).forEach(u => add(images, u)); } catch { /* none */ }
+    document.querySelectorAll('#altImages img, #imageBlock img').forEach(i => add(images, bestOf(i)));
+    document.querySelectorAll('#aplus img, #aplus_feature_div img, #productDescription img').forEach(i => add(showcase, bestOf(i)));
+  } else if (store === 'flipkart') {
+    for (const img of document.querySelectorAll('img')) {
+      const src = bestOf(img) || '';
+      if (!/rukminim\d*\.flixcart\.com\/image\//.test(src) || otherProductLink(img)) continue;
+      if (/cms-rpd-img/.test(src)) add(showcase, src);          // "Showcase" / product description pictures
+      else if (/\/(xif0q|kv8fbm80|jfbfde80|k\w{6,8})\//.test(src) && !/cms-brand|promos/.test(src)) add(images, src);
+    }
   } else {
     const file = u => String(u || '').split('?')[0].split('/').pop();
-    const wanted = new Set([...main, og].filter(Boolean).map(file));
-    const imgs = [...document.images];
-    const hero = imgs.find(i => wanted.has(file(bestOf(i)))) || imgs.filter(i => (i.width || 0) * (i.height || 0) > 0).sort((a, b) => b.width * b.height - a.width * a.height)[0];
+    const wanted = new Set(main.map(file));
+    const imgs = [...document.images].filter(i => !otherProductLink(i));
+    const hero = imgs.find(i => wanted.has(file(bestOf(i)))) || imgs.filter(i => (i.width || 0) * (i.height || 0) > 0 && pageY(i) < 1400).sort((a, b) => b.width * b.height - a.width * a.height)[0];
     let box = hero?.parentElement;
     for (let k = 0; box && k < 8 && box.querySelectorAll('img').length < 3; k++) box = box.parentElement;
-    if (box && box.querySelectorAll('img').length <= 30) box.querySelectorAll('img').forEach(i => add(bestOf(i)));
+    if (box && box.querySelectorAll('img').length <= 30) box.querySelectorAll('img').forEach(i => { if (!otherProductLink(i)) add(images, bestOf(i)); });
   }
-  main.forEach(add);
-  add(og);
-  // 3. Highlights / key features as short lines.
+  main.forEach(u => add(images, u));
+  if (store !== 'flipkart') add(images, document.querySelector('meta[property="og:image"]')?.content);
+
+  // Highlights as short lines.
+  const leafs = el => [...el.querySelectorAll('*')].filter(e => e.childElementCount === 0).map(e => (e.innerText || '').trim()).filter(Boolean);
   let hl = [];
   if (store === 'amazon') hl = [...document.querySelectorAll('#feature-bullets li, #feature-bullets-btf li')].map(x => x.innerText);
   if (!hl.length) {
-    const head = [...document.querySelectorAll('h1,h2,h3,h4,div,span,p')].find(d => d.childElementCount <= 1 && /^(highlights|key features|key highlights|features)$/i.test((d.innerText || '').trim()));
+    // The smallest box around the "Highlights" heading that holds at least 3 real lines
+    // ("6000 mAh Battery", "50MP Rear Camera"…); counters like "+14" are not lines.
+    const real = t => t.length >= 5 && t.length <= 120 && /[a-z]/i.test(t) && !/^(product highlights|highlights|key features|key highlights|features|all details|show more|read more)$/i.test(t);
+    const head = [...document.querySelectorAll('h1,h2,h3,h4,div,span,p')].find(d => d.childElementCount === 0 && /^(product highlights|highlights|key features|key highlights|features)$/i.test((d.innerText || '').trim()));
     let box = head?.parentElement;
-    for (let k = 0; box && k < 4 && !box.querySelector('ul li'); k++) box = box.parentElement;
-    hl = box ? [...box.querySelectorAll('ul li')].map(l => l.innerText) : [];
+    for (let k = 0; box && k < 6 && leafs(box).filter(real).length < 3; k++) box = box.parentElement;
+    if (box) hl = box.querySelector('ul li') ? [...box.querySelectorAll('ul li')].map(l => l.innerText) : leafs(box).filter(real);
   }
+
+  // Variant swatches (Flipkart): links to other pids above the ratings line.
+  let swatches = [];
+  if (store === 'flipkart') {
+    const stop = [...document.querySelectorAll('a[href*="ratings-reviews"]')].map(pageY).sort((a, b) => a - b)[0] ?? 900;
+    swatches = [...document.querySelectorAll('a[href*="/p/"][href*="pid="]')]
+      .filter(a => pageY(a) < stop)
+      .map(a => ({ href: abs(a.getAttribute('href')), text: (a.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60), pid: pidOf(a.getAttribute('href')) }));
+  }
+  const h1 = (document.querySelector('h1')?.innerText || '').replace(/\s+/g, ' ').trim();
   return {
-    title: prod?.name || document.querySelector('meta[property="og:title"]')?.content || document.title,
-    images: out,
+    title: prod?.name || h1 || document.querySelector('meta[property="og:title"]')?.content || document.title,
+    docTitle: document.title, h1, pid: myPid, url: location.href,
+    images, showcase, swatches,
     highlights: hl.slice(0, 15),
     description: prod?.description || document.querySelector('meta[name="description"]')?.content || '',
   };
 }
 
-async function readListing(context, job) {
+/** Opens one store page and reads photos, price and (Flipkart) the variant swatches. */
+async function readOnePage(context, url, store, name) {
   const page = await context.newPage();
   try {
-    await open(page, job.url);
-    if (/amazon\./.test(job.url)) await passInterstitial(page, job.url).catch(() => {});
+    await open(page, url);
+    if (/amazon\./.test(url)) await passInterstitial(page, url).catch(() => {});
     const blocked = await isBlocked(page);
-    if (blocked) { await debugDump(page, `listing-${slug(job.name || job.id)}`); return { ok: false, error: `store page blocked (${blocked})` }; }
-    // Galleries often load as the page scrolls.
-    await page.mouse.wheel(0, 600).catch(() => {}); await sleep(900);
-    const raw = await page.evaluate(listingFromPage, job.store);
-    const tidy = tidyListing(raw, job.store);
-    if (!tidy.images.length) await debugDump(page, `listing-nophotos-${slug(job.name || job.id)}`);
-    return { ok: true, ...tidy };
+    if (blocked) { await debugDump(page, `listing-${slug(name || url)}`); return { ok: false, error: `store page blocked (${blocked})` }; }
+    // Galleries and the Showcase load as the page scrolls; "Show more" opens the rest of the Showcase.
+    for (let i = 0; i < 10; i++) { await page.mouse.wheel(0, 900).catch(() => {}); await sleep(350); }
+    await page.evaluate(() => { for (const e of document.querySelectorAll('div,span,button,a')) if (/^(show more|read more|view more)$/i.test((e.innerText || '').trim())) { try { e.click(); } catch { /* ignore */ } } }).catch(() => {});
+    for (let i = 0; i < 8; i++) { await page.mouse.wheel(0, 900).catch(() => {}); await sleep(300); }
+    const raw = await page.evaluate(listingFromPage, store);
+    const priced = await page.evaluate(readPage, store).catch(() => ({}));
+    return { ok: true, raw, price: priced.price || priced.ldPrice || null, mrp: priced.mrp || null, inStock: priced.inStock ?? null };
   } catch (e) {
     return { ok: false, error: String(e?.message || e).split('\n')[0].slice(0, 200) };
   } finally { await page.close().catch(() => {}); }
+}
+
+/**
+ * Reads a listing: the page itself and, on Flipkart, every colour and RAM/storage
+ * variant shown on it (each variant page gives its own photos, price and stock).
+ */
+async function readListing(context, job) {
+  const first = await readOnePage(context, job.url, job.store, job.name);
+  if (!first.ok) return first;
+  const pages = new Map([[first.raw.pid || job.url, first]]);
+  if (job.store === 'flipkart') {
+    const queue = [...first.raw.swatches];
+    const seen = new Set([first.raw.pid]);
+    while (queue.length && pages.size < 40) {
+      const sw = queue.shift();
+      if (!sw.pid || seen.has(sw.pid)) continue;
+      seen.add(sw.pid);
+      await sleep(600);
+      const r = await readOnePage(context, sw.href, job.store, job.name);
+      if (!r.ok) continue;
+      pages.set(sw.pid, r);
+      // A storage variant's page lists its own colours: walk those too.
+      for (const s2 of r.raw.swatches) if (s2.pid && !seen.has(s2.pid)) queue.push(s2);
+    }
+  }
+  const variants = [...pages.values()].map(p => variantFromPage(p.raw, { price: p.price, mrp: p.mrp, inStock: p.inStock }, job.store));
+  const base = tidyListing({ ...first.raw, images: first.raw.images }, job.store);
+  const showcase = tidyListing({ images: [...pages.values()].flatMap(p => p.raw.showcase) }, job.store, 15).images;
+  return { ok: true, title: base.title, family: familyTitle(first.raw.docTitle || first.raw.title), highlights: base.highlights, description: base.description, images: variants[0]?.images ?? base.images, showcase, variants };
 }
 
 /** Reads every waiting listing page and sends it to the ERP. Returns how many were done. */
@@ -1757,7 +1821,7 @@ function report(perStore) {
   }
 }
 
-export { launch, scrapeStore, amazonSoppOffers, readPage, pickMemoryVariant, findViaSitemap, crossCheck, runJobs, breaker, debugDump, pruneDebugFolder };
+export { launch, scrapeStore, amazonSoppOffers, readPage, pickMemoryVariant, findViaSitemap, crossCheck, runJobs, breaker, debugDump, pruneDebugFolder, readListing };
 // Run when started directly (`node index.mjs`), not when imported by tests.
 // fileURLToPath handles Windows paths ("C:\\…") and spaces correctly.
 const isMain = (() => {
