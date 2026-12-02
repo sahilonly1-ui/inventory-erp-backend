@@ -1063,3 +1063,8 @@ export function variantFromPage(raw, price, store) {
   const images = tidyListing({ images: raw?.images || [] }, store, 10).images;
   return { url: raw?.url || '', pid: raw?.pid || '', colour, ram, storage, price: price?.price ?? null, mrp: price?.mrp ?? null, inStock: price?.inStock ?? null, images };
 }
+
+/** Flipkart's URL name for a model: "Ai+ Nova 2 5G" → "ai-nova-2-5g". */
+export function flipkartSlug(title) {
+  return String(title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
