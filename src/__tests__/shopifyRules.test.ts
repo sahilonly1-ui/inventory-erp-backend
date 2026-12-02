@@ -62,5 +62,14 @@ check('similar but not same name is suggested, not exact', suggest({ id: 'p', mo
 check('other brands never suggested', suggest({ id: 'p', model: 'Galaxy S25 256GB Black', sku: 'z', brand: 'Apple' }, variants).length, 0);
 check('same words in a different punctuation still count as exact', suggest({ id: 'p', model: 'Samsung Galaxy S25 256GB Black', sku: 'z', brand: 'Samsung' }, variants).map(s => [s.variantId, isExact(s)])[0], ['v4', true]);
 
+const go3 = [
+  V('red', 'JBL GO3 Portable Bluetooth Speaker (Red)', 'JBL GO3 - Red', 'JBL', ['6925281975691']),
+  V('green', 'JBL GO3 Portable Bluetooth Speaker (Green)', 'JBL GO3 - Green', 'JBL', ['6925281975691']),
+  V('ip', 'iPhone15-128-blk', 'Apple iPhone 15 - 128GB / Black', 'Apple', ['195949035937']),
+];
+check('EAN + matching colour is exact', suggest({ id: 'p', model: 'Apple iPhone 15 (128GB, Black)', sku: 'x', brand: 'Apple', ean: '195949035937' }, go3).filter(isExact).map(s => s.variantId), ['ip']);
+check('EAN on the wrong colour is not exact', suggest({ id: 'p', model: 'JBL Go 3 (Green)', sku: 'x', brand: 'JBL', ean: '6925281975691' }, go3).filter(isExact).map(s => s.variantId), ['green']);
+check('EAN with a different storage is not exact', suggest({ id: 'p', model: 'Apple iPhone 15 (256GB, Black)', sku: 'x', brand: 'Apple', ean: '195949035937' }, go3).filter(isExact).length, 0);
+
 console.log(failures ? `\n${failures} FAILED\n` : '\nAll passed\n');
 process.exit(failures ? 1 : 0);

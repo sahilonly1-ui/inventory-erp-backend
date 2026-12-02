@@ -181,7 +181,9 @@ export async function status() {
 }
 
 // ── Linking ────────────────────────────────────────────────────────────────
-export async function candidates() {
+export async function candidates() { const { variantMap: _m, shop: _s, ...rest } = await buildCandidates(); return rest; }
+
+async function buildCandidates() {
   const s = await requireShop();
   const t0 = Date.now();
   const variants = await loadVariants(s.shop, s.locationId);
@@ -207,7 +209,7 @@ export async function candidates() {
   });
   logger.info({ shopifyMs: t1 - t0, totalMs: Date.now() - t0, products: products.length, variants: vlist.length }, 'Shopify link candidates built');
   const unlinkedVariants = vlist.filter(v => !taken.has(v.variantId)).map(v => ({ variantId: v.variantId, name: v.displayName, sku: v.sku, vendor: v.vendor, status: v.status }));
-  return { products: rows, variants: unlinkedVariants };
+  return { products: rows, variants: unlinkedVariants, variantMap: variants, shop: s.shop };
 }
 
 export async function link(productId: string, variantId: string, userId: string | null) {
@@ -243,20 +245,27 @@ export async function setLinkFlags(productId: string, f: { syncStock?: boolean; 
 
 /** Links every product whose only exact match (same EAN, or same name as the website SKU) is free and unclaimed by anyone else. */
 export async function linkAllExact(userId: string | null) {
-  const { products } = await candidates();
+  const { products, variantMap, shop } = await buildCandidates();
   const claims = new Map<string, string[]>();
   for (const p of products) {
     if (p.linked) continue;
     const ex = p.suggestions.filter(isExact);
-    if (ex.length !== 1) continue;
+    if (ex.length !== 1) continue; // two exact candidates (e.g. same barcode on two colours): admin decides
     claims.set(ex[0].variantId, [...(claims.get(ex[0].variantId) ?? []), p.productId]);
   }
-  let linked = 0; const skipped: string[] = [];
+  let linked = 0, skipped = 0;
+  // Uses the variant data just read from Shopify — no call per product, so hundreds link in seconds.
+  // ON CONFLICT DO NOTHING: a product or variant linked meanwhile (another tab, a second click) is left as it is.
   for (const [variantId, ids] of claims) {
-    if (ids.length !== 1) { skipped.push(...ids); continue; } // two ERP products claim one variant: admin decides
-    try { await link(ids[0], variantId, userId); linked++; } catch { skipped.push(ids[0]); }
+    if (ids.length !== 1) { skipped += ids.length; continue; } // two ERP products claim one variant: admin decides
+    const v = variantMap.get(variantId);
+    if (!v?.inventoryItemId) { skipped++; continue; }
+    const n = await x(`INSERT INTO shopify_links ("productId", shop, "variantId", "inventoryItemId", "shopifyProductId", "variantName", "linkedBy", "linkedAt")
+                       VALUES ($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT DO NOTHING`,
+      ids[0], shop, variantId, v.inventoryItemId, v.shopifyProductId, v.displayName, userId);
+    if (n) linked++; else skipped++;
   }
-  return { linked, skipped: skipped.length };
+  return { linked, skipped };
 }
 
 // ── Price rules ────────────────────────────────────────────────────────────

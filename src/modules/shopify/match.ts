@@ -27,14 +27,21 @@ function jaccard(a: Set<string>, b: Set<string>) {
   return n / (a.size + b.size - n);
 }
 
-interface Prepared { v: VariantLite; sku: string; brand: string; skuTok: Set<string>; nameTok: Set<string>; nums: Set<string>; barcodes: Set<string> }
+interface Prepared { v: VariantLite; sku: string; brand: string; skuTok: Set<string>; nameTok: Set<string>; allTok: Set<string>; nums: Set<string>; barcodes: Set<string> }
+
+/** Words inside the last brackets of an ERP name: "iPhone 15 (128GB, Black)" → 128gb, black. */
+export function bracketTokens(model: string): Set<string> {
+  const m = String(model ?? '').match(/\(([^()]*)\)\s*$/);
+  return m ? tokens(m[1]) : new Set();
+}
+const bracketOk = (want: Set<string>, have: Set<string>) => { for (const t of want) if (!have.has(t)) return false; return true; };
 const prepCache = new WeakMap<VariantLite[], Prepared[]>();
 /** Normalises every variant once; the result is reused for every ERP product. */
 function prepare(variants: VariantLite[]): Prepared[] {
   const hit = prepCache.get(variants);
   if (hit) return hit;
   const out = variants.map(v => ({
-    v, sku: tight(v.sku), brand: tight(v.vendor), skuTok: tokens(v.sku ?? ''), nameTok: tokens(v.displayName),
+    v, sku: tight(v.sku), brand: tight(v.vendor), skuTok: tokens(v.sku ?? ''), nameTok: tokens(v.displayName), allTok: tokens(`${v.sku ?? ''} ${v.displayName}`),
     nums: numberTokens(`${v.sku ?? ''} ${v.displayName}`), barcodes: new Set((v.barcodes ?? []).map(b => String(b).trim())),
   }));
   prepCache.set(variants, out);
@@ -47,9 +54,16 @@ export function suggest(p: ErpLite, variants: VariantLite[], max = 3, skip?: Set
   const ean = String(p.ean ?? '').trim();
   const pModel = tight(p.model), pSku = tight(p.sku);
   const pTok = tokens(p.model), pNums = numberTokens(p.model);
+  const pBracket = bracketTokens(p.model);
   for (const x of prepare(variants)) {
     if (skip?.has(x.v.variantId)) continue;
-    if (ean.length >= 8 && x.barcodes.has(ean)) { out.push({ variantId: x.v.variantId, score: 100, why: 'same barcode (EAN)' }); continue; }
+    if (ean.length >= 8 && x.barcodes.has(ean)) {
+      // A barcode copied onto the wrong colour on Shopify must not link Black to Blue:
+      // the colour/variant in brackets in the ERP name has to appear in the website name too.
+      if (bracketOk(pBracket, x.allTok)) out.push({ variantId: x.v.variantId, score: 100, why: 'same barcode (EAN)' });
+      else out.push({ variantId: x.v.variantId, score: 80, why: 'same barcode but colour/variant differs — check' });
+      continue;
+    }
     if (x.sku && (x.sku === pModel || x.sku === pSku)) { out.push({ variantId: x.v.variantId, score: 99, why: 'same name as website SKU' }); continue; }
     if (pBrand && x.brand && pBrand !== x.brand) continue; // different brand: never suggested
     let numsOk = true;
