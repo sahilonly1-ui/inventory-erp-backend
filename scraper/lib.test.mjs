@@ -547,3 +547,14 @@ console.log('debug folder cleanup ok');
   ok(o.length === 3 && o[0].mode === 'EMI' && o[1].bank === 'HDFC Bank' && o[1].mode === 'Full swipe' && o[1].percent === 10 && o[1].maxDiscount === 1500 && o[2].offerType === 'cashback', 'amazon sheet ' + JSON.stringify(o));
   console.log('amazon sheet ok');
 }
+
+// new listings
+import { upscaleImage, tidyListing } from './lib.mjs';
+assert.equal(upscaleImage('https://rukminim2.flixcart.com/image/128/128/xif0q/mobile/a/b/c/-original-imahabc.jpeg?q=70', 'flipkart'), 'https://rukminim2.flixcart.com/image/832/832/xif0q/mobile/a/b/c/-original-imahabc.jpeg?q=90');
+assert.equal(upscaleImage('https://m.media-amazon.com/images/I/71abcDEF+L._AC_US40_.jpg', 'amazon'), 'https://m.media-amazon.com/images/I/71abcDEF+L._SL1500_.jpg');
+assert.equal(upscaleImage('https://m.media-amazon.com/images/I/71abcDEF+L.jpg', 'amazon'), 'https://m.media-amazon.com/images/I/71abcDEF+L.jpg');
+assert.equal(upscaleImage('data:image/gif;base64,AAA', 'official'), '');
+const tl = tidyListing({ title: ' X ', images: ['https://rukminim2.flixcart.com/image/128/128/a/x.jpeg', 'https://rukminim2.flixcart.com/image/416/416/a/x.jpeg', 'https://cdn.site/logo.png', 'https://cdn.site/p1.webp'], highlights: ['  8 GB RAM ', '8 GB RAM', ''] }, 'flipkart');
+assert.deepEqual(tl.images, ['https://rukminim2.flixcart.com/image/832/832/a/x.jpeg', 'https://cdn.site/p1.webp']);
+assert.deepEqual(tl.highlights, ['8 GB RAM']);
+console.log('listing helpers ok');

@@ -997,3 +997,30 @@ export function vtexPick(products, name, brand, skuId = null, trust = false) {
   const mrp = Number(o.ListPrice) || null;
   return { url: `${best.p.link}?skuId=${it.itemId}`, title: it.nameComplete || it.name || best.p.productName, price, mrp: mrp && price && mrp > price ? mrp : null, inStock: (o.AvailableQuantity || 0) > 0 };
 }
+
+// ── New website listings ────────────────────────────────────────────────────
+/** Full-size version of a store's product photo URL (pages show small thumbnails). */
+export function upscaleImage(url, store) {
+  let u = String(url || '').trim();
+  if (!/^https?:\/\//i.test(u)) return '';
+  if (u.startsWith('http://')) u = 'https://' + u.slice(7);
+  if (/rukminim\d*\.flixcart\.com\/image\/\d+\/\d+\//.test(u)) u = u.replace(/\/image\/\d+\/\d+\//, '/image/832/832/').replace(/\?.*$/, '?q=90');
+  if (/m\.media-amazon\.com\/images\/I\//.test(u) || /images-amazon\.com\/images\/I\//.test(u)) u = u.replace(/\._[^/]*?_\.(jpe?g|png|webp)$/i, '._SL1500_.$1');
+  return u;
+}
+
+/** Cleans what a store page gave for a listing: full-size, unique photos (max 8) and short highlight lines. */
+export function tidyListing(raw, store) {
+  const seen = new Set();
+  const images = [];
+  for (const u of raw?.images || []) {
+    const big = upscaleImage(u, store);
+    if (!big || /sprite|icon|logo|placeholder|pixel|spacer|\.svg(\?|$)|\.gif(\?|$)|data:image/i.test(big)) continue;
+    const key = big.replace(/\?.*$/, '').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key); images.push(big);
+    if (images.length >= 8) break;
+  }
+  const highlights = [...new Set((raw?.highlights || []).map(h => String(h).replace(/\s+/g, ' ').trim()).filter(h => h.length > 2 && h.length < 300))].slice(0, 12);
+  return { title: String(raw?.title || '').trim().slice(0, 300), images, highlights, description: String(raw?.description || '').replace(/\s+/g, ' ').trim().slice(0, 3000) };
+}

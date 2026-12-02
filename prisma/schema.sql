@@ -766,3 +766,22 @@ CREATE TABLE IF NOT EXISTS shopify_price_holds (
   "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE shopify_price_holds ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
+
+-- New website listings built from the store page the brand's price rule points at.
+CREATE TABLE IF NOT EXISTS shopify_listing_jobs (
+  id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  "itemId" TEXT NOT NULL REFERENCES price_watch_items(id) ON DELETE CASCADE,
+  shop TEXT NOT NULL,
+  store TEXT NOT NULL,
+  url TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  page JSONB,
+  "shopifyProductId" TEXT,
+  "requestedBy" TEXT,
+  "leasedAt" TIMESTAMPTZ,
+  "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+  "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS shopify_listing_jobs_item_uq ON shopify_listing_jobs("itemId", shop);

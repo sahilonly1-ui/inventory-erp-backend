@@ -4,9 +4,23 @@ import { ok } from '../../common/apiResponse';
 import { BadRequestError, ForbiddenError, UnauthorizedError } from '../../common/errors';
 import { authenticate } from '../../middlewares/authenticate';
 import { WILDCARD } from '../../constants/permissions';
+import crypto from 'crypto';
 import * as svc from './sync.service';
+import * as listing from './listing.service';
 
 const router = Router();
+
+// ── Scraper bot: reads the store page for a new listing ─────────────────────
+// Same shared secret as the price scraper (PRICE_AGENT_KEY, x-agent-key header).
+const botAuth = (req: Request, _res: Response, next: NextFunction) => {
+  const key = process.env.PRICE_AGENT_KEY || '';
+  const got = String(req.headers['x-agent-key'] ?? '');
+  if (key.length < 20) return next(new ForbiddenError('Bot not configured (PRICE_AGENT_KEY)'));
+  if (got.length !== key.length || !crypto.timingSafeEqual(Buffer.from(got), Buffer.from(key))) return next(new UnauthorizedError('Bad agent key'));
+  next();
+};
+router.get('/bot/listing-jobs', botAuth, asyncHandler(async (req, res) => ok(res, await listing.botJobs(Number(req.query.limit) || 5))));
+router.post('/bot/listing-result/:id', botAuth, asyncHandler(async (req, res) => ok(res, await listing.botResult(req.params.id, req.body ?? {}))));
 
 // Admins only: this changes what customers see and pay on the website.
 const adminOnly = (req: Request, _res: Response, next: NextFunction) => {
@@ -55,6 +69,11 @@ router.post('/run', h(async (req, res) => {
   ok(res, await svc.run({ dry, stock: req.body?.stock, price: req.body?.price, trigger: dry ? 'manual-dry' : 'manual' }));
 }));
 router.get('/log', h(async (req, res) => ok(res, await svc.runLog(req.query.runId ? String(req.query.runId) : undefined, Math.min(2000, Number(req.query.limit) || 500)))));
+
+router.post('/listings', h(async (req, res) => ok(res, await listing.requestListings(Array.isArray(req.body?.productIds) ? req.body.productIds.map(String) : [], req.user?.id ?? null))));
+router.get('/listings', h(async (_req, res) => ok(res, await listing.listJobs())));
+router.post('/listings/:id/retry', h(async (req, res) => ok(res, await listing.retryJob(req.params.id))));
+router.delete('/listings/:id', h(async (req, res) => ok(res, await listing.cancelJob(req.params.id))));
 
 router.get('/holds', h(async (_req, res) => ok(res, await svc.listHolds())));
 router.post('/holds/:productId/approve', h(async (req, res) => ok(res, await svc.approveHold(req.params.productId))));

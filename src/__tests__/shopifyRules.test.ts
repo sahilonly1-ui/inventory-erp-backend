@@ -71,5 +71,24 @@ check('EAN + matching colour is exact', suggest({ id: 'p', model: 'Apple iPhone 
 check('EAN on the wrong colour is not exact', suggest({ id: 'p', model: 'JBL Go 3 (Green)', sku: 'x', brand: 'JBL', ean: '6925281975691' }, go3).filter(isExact).map(s => s.variantId), ['green']);
 check('EAN with a different storage is not exact', suggest({ id: 'p', model: 'Apple iPhone 15 (256GB, Black)', sku: 'x', brand: 'Apple', ean: '195949035937' }, go3).filter(isExact).length, 0);
 
+console.log('\nNew listings:\n');
+const L = require('../modules/shopify/listing.rules');
+check('colour from brackets', L.colourOf('Ai+ Nova 2 5G 6/128GB (Blue)'), 'Blue');
+check('colour skips storage', L.colourOf('Apple iPhone 15 (128GB, Black)'), 'Black');
+check('two bracket parts', L.colourOf('Ai+ Nova 2 Ultra 5G 8/128GB (Without Buds) (Blue)'), 'Without Buds · Blue');
+check('option values unique', L.optionValues(['X (Blue)', 'X (Black)', 'X']), ['Blue', 'Black', 'Standard']);
+check('repeated colour falls back to full name', L.optionValues(['X 4/64 (Blue)', 'X 4/64 (With Buds) (Blue)', 'Y (Blue)']), ['X 4/64 (Blue)', 'With Buds · Blue', 'Y (Blue)']);
+check('identical names numbered', L.optionValues(['Z', 'Z']), ['Z', 'Z (2)']);
+check('valid EAN-13', L.validBarcode('8906202670732'), true);
+check('bad check digit refused', L.validBarcode('8906202670733'), false);
+check('internal code refused', L.validBarcode('ABC123'), false);
+check('price ok', L.newListingPrice({ price: 14999, status: 'ok', ageHours: 2, maxAgeHours: 36, mrp: 17999, cost: 13000 }), { ok: true, price: 14999 });
+check('price above MRP refused', L.newListingPrice({ price: 18999, status: 'ok', ageHours: 2, maxAgeHours: 36, mrp: 17999, cost: 13000 }).ok, false);
+check('price below cost refused', L.newListingPrice({ price: 12000, status: 'ok', ageHours: 2, maxAgeHours: 36, mrp: 17999, cost: 13000 }).ok, false);
+check('old price refused', L.newListingPrice({ price: 14999, status: 'ok', ageHours: 40, maxAgeHours: 36, mrp: null, cost: null }).ok, false);
+check('suspect price refused', L.newListingPrice({ price: 14999, status: 'suspect', ageHours: 1, maxAgeHours: 36, mrp: null, cost: null }).ok, false);
+check('description escapes HTML and skips price rows', L.descriptionHtml(['<b>6 GB</b> RAM'], { Display: '6.7"', Price: '1' }, ''), '<h3>Highlights</h3><ul><li>&lt;b&gt;6 GB&lt;/b&gt; RAM</li></ul><h3>Specifications</h3><table><tr><th>Display</th><td>6.7&quot;</td></tr></table>');
+check('images: https only, no logos, unique', L.cleanImages(['http://a/x.jpg', 'https://a/logo.png', 'https://a/1.jpg', 'https://a/1.jpg?v=2', 'https://a/2.webp']), ['https://a/1.jpg', 'https://a/2.webp']);
+
 console.log(failures ? `\n${failures} FAILED\n` : '\nAll passed\n');
 process.exit(failures ? 1 : 0);

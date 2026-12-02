@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick } from './lib.mjs';
+import { debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, tidyListing } from './lib.mjs';
 
 const API = process.env.API_BASE || 'https://inventory-erp-backend-iplr.onrender.com/api/v1';
 const KEY = process.env.AGENT_KEY;
@@ -1456,13 +1456,108 @@ async function runJobs(context, jobs, mode, budget = null) {
   return { stats, perStore, left: Math.max(0, jobs.length - next) };
 }
 
+// ── New website listings ────────────────────────────────────────────────────
+// The ERP asks for a listing of a product that isn't on itecharena.com yet. The
+// page is the one the brand's price rule points at (e.g. Ai+ → Flipkart). Only
+// the photos, title and highlights are read here; price, MRP, stock and specs
+// come from the ERP, which also builds and publishes the product.
+function listingFromPage(store) {
+  const abs = u => { try { return u ? new URL(String(u).trim(), location.href).href : ''; } catch { return ''; } };
+  const out = [];
+  const add = u => { const a = abs(u); if (a && !a.startsWith('data:')) out.push(a); };
+  const bestOf = img => {
+    const ss = img.getAttribute('srcset') || img.getAttribute('data-srcset') || '';
+    const last = ss.split(',').map(x => x.trim().split(/\s+/)[0]).filter(Boolean).pop();
+    return last || img.getAttribute('data-old-hires') || img.getAttribute('data-src') || img.getAttribute('data-zoom-image') || img.getAttribute('src');
+  };
+  // 1. Structured data most stores publish for Google.
+  const lds = [...document.querySelectorAll('script[type="application/ld+json"]')].flatMap(s => {
+    try { const j = JSON.parse(s.textContent); return Array.isArray(j) ? j : (j['@graph'] || [j]); } catch { return []; }
+  });
+  const prod = lds.find(o => [].concat(o?.['@type'] || []).join(' ').toLowerCase().includes('product'));
+  const main = [].concat(prod?.image || []).map(i => (typeof i === 'string' ? i : i?.url || i?.contentUrl)).filter(Boolean);
+  const og = document.querySelector('meta[property="og:image"]')?.content;
+  // 2. The product's own photo gallery. Amazon has fixed ids; elsewhere the gallery is
+  // found as the box around the main photo, so photos of other (recommended) products
+  // further down the page are never taken.
+  if (store === 'amazon') {
+    const li = document.querySelector('#landingImage, #imgBlkFront');
+    add(li?.getAttribute('data-old-hires'));
+    try { Object.keys(JSON.parse(li?.getAttribute('data-a-dynamic-image') || '{}')).forEach(add); } catch { /* none */ }
+    document.querySelectorAll('#altImages img, #imageBlock img').forEach(i => add(bestOf(i)));
+  } else {
+    const file = u => String(u || '').split('?')[0].split('/').pop();
+    const wanted = new Set([...main, og].filter(Boolean).map(file));
+    const imgs = [...document.images];
+    const hero = imgs.find(i => wanted.has(file(bestOf(i)))) || imgs.filter(i => (i.width || 0) * (i.height || 0) > 0).sort((a, b) => b.width * b.height - a.width * a.height)[0];
+    let box = hero?.parentElement;
+    for (let k = 0; box && k < 8 && box.querySelectorAll('img').length < 3; k++) box = box.parentElement;
+    if (box && box.querySelectorAll('img').length <= 30) box.querySelectorAll('img').forEach(i => add(bestOf(i)));
+  }
+  main.forEach(add);
+  add(og);
+  // 3. Highlights / key features as short lines.
+  let hl = [];
+  if (store === 'amazon') hl = [...document.querySelectorAll('#feature-bullets li, #feature-bullets-btf li')].map(x => x.innerText);
+  if (!hl.length) {
+    const head = [...document.querySelectorAll('h1,h2,h3,h4,div,span,p')].find(d => d.childElementCount <= 1 && /^(highlights|key features|key highlights|features)$/i.test((d.innerText || '').trim()));
+    let box = head?.parentElement;
+    for (let k = 0; box && k < 4 && !box.querySelector('ul li'); k++) box = box.parentElement;
+    hl = box ? [...box.querySelectorAll('ul li')].map(l => l.innerText) : [];
+  }
+  return {
+    title: prod?.name || document.querySelector('meta[property="og:title"]')?.content || document.title,
+    images: out,
+    highlights: hl.slice(0, 15),
+    description: prod?.description || document.querySelector('meta[name="description"]')?.content || '',
+  };
+}
+
+async function readListing(context, job) {
+  const page = await context.newPage();
+  try {
+    await open(page, job.url);
+    if (/amazon\./.test(job.url)) await passInterstitial(page, job.url).catch(() => {});
+    const blocked = await isBlocked(page);
+    if (blocked) { await debugDump(page, `listing-${slug(job.name || job.id)}`); return { ok: false, error: `store page blocked (${blocked})` }; }
+    // Galleries often load as the page scrolls.
+    await page.mouse.wheel(0, 600).catch(() => {}); await sleep(900);
+    const raw = await page.evaluate(listingFromPage, job.store);
+    const tidy = tidyListing(raw, job.store);
+    if (!tidy.images.length) await debugDump(page, `listing-nophotos-${slug(job.name || job.id)}`);
+    return { ok: true, ...tidy };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e).split('\n')[0].slice(0, 200) };
+  } finally { await page.close().catch(() => {}); }
+}
+
+/** Reads every waiting listing page and sends it to the ERP. Returns how many were done. */
+async function runListings(getContext) {
+  let jobs = [];
+  try { jobs = await api('/shopify/bot/listing-jobs?limit=10', {}, 2); } catch (e) { if (!/404/.test(e.message)) console.log(`  (listings: ${e.message})`); return 0; }
+  if (!jobs?.length) return 0;
+  const context = await getContext();
+  console.log(`\n${jobs.length} new website listing(s) to read`);
+  for (const job of jobs) {
+    const r = await withSlot(job.store === 'amazon' ? 'amazon' : job.store, () => readListing(context, job));
+    try {
+      const res = await api(`/shopify/bot/listing-result/${job.id}`, { method: 'POST', body: JSON.stringify(r) });
+      console.log(`• listing ${job.name}: ${r.ok ? `${r.images.length} photo(s)` : r.error} → ${res?.status || 'sent'}${res?.error ? ` (${res.error})` : ''}`);
+    } catch (e) { console.log(`  ! listing ${job.name}: could not send (${e.message})`); }
+  }
+  return jobs.length;
+}
+
 async function main() {
   const t0 = Date.now();
   const qs = `?limit=${LIMIT}${process.env.QUEUED_ONLY === '1' ? '&queued=1' : ''}&worker=cloud`;
+  let launched = null;
+  const getContext = async () => (launched ||= await launch()).context;
+  await runListings(getContext);
   const jobs = await api('/price-watch/bot/jobs' + qs);
   console.log(`${jobs.length} product(s) to check`);
-  if (!jobs.length) return;
-  const { browser, context } = await launch();
+  if (!jobs.length) { if (launched) await launched.browser.close(); return; }
+  const { browser, context } = launched ||= await launch();
   // DEADLINE_MIN stops the run cleanly before GitHub kills the job (a killed run
   // reports nothing). 0 or unset = no limit.
   const budget = makeBudget(Number(process.env.DEADLINE_MIN || 0));
@@ -1530,7 +1625,7 @@ async function watch() {
   const DUE_EVERY = () => Number(shopHours() ? (process.env.DUE_EVERY_SHOP_MIN ?? 60) : (process.env.DUE_EVERY_MIN ?? 15)) * 60_000;
   const DUE_BATCH = () => (shopHours() ? Number(process.env.DUE_BATCH_SHOP ?? 8) : Number(process.env.DUE_BATCH ?? 20));
   try { os.setPriority(0, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* not allowed — carry on */ }
-  let lastUpdateCheck = 0, lowNoted = 0;
+  let lastUpdateCheck = 0, lowNoted = 0, lastListingPoll = 0;
   for (;;) {
     // Every 10 minutes (and while idle), pick up a newer version of the scraper from the ERP.
     if (Date.now() - lastUpdateCheck > 10 * 60_000) {
@@ -1542,6 +1637,11 @@ async function watch() {
       }
     }
     try {
+      if (Date.now() - lastListingPoll > 20_000) {
+        lastListingPoll = Date.now();
+        const n = await runListings(async () => { if (!b || !b.browser.isConnected()) b = await launch(); return b.context; });
+        if (n) idleSince = Date.now();
+      }
       let jobs = await api('/price-watch/bot/jobs?queued=1&limit=12&worker=local', {}, 2);
       let kind = 'requested';
       if (!jobs.length && DUE_EVERY() > 0 && Date.now() - lastDue > DUE_EVERY()) {
