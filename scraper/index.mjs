@@ -1522,7 +1522,10 @@ function listingFromPage(store) {
     // The smallest box around the "Highlights" heading that holds at least 3 real lines
     // ("6000 mAh Battery", "50MP Rear Camera"…); counters like "+14" are not lines.
     const real = t => t.length >= 5 && t.length <= 120 && /[a-z]/i.test(t) && !/^(product highlights|highlights|key features|key highlights|features|all details|show more|read more)$/i.test(t);
-    const head = [...document.querySelectorAll('h1,h2,h3,h4,div,span,p')].find(d => d.childElementCount === 0 && /^(product highlights|highlights|key features|key highlights|features)$/i.test((d.innerText || '').trim()));
+    const leafsAll = [...document.querySelectorAll('h1,h2,h3,h4,div,span,p')].filter(d => d.childElementCount === 0);
+    // "Product highlights" first: on Flipkart "Key Highlights" is a label on the photo gallery.
+    const head = ['product highlights', 'highlights', 'key features', 'features', 'key highlights']
+      .map(w => leafsAll.find(d => (d.innerText || '').trim().toLowerCase() === w)).find(Boolean);
     let box = head?.parentElement;
     for (let k = 0; box && k < 6 && leafs(box).filter(real).length < 3; k++) box = box.parentElement;
     if (box) hl = box.querySelector('ul li') ? [...box.querySelectorAll('ul li')].map(l => l.innerText) : leafs(box).filter(real);
@@ -1546,8 +1549,45 @@ function listingFromPage(store) {
   };
 }
 
+/**
+ * The store's Specifications, by section ("Display Features", "Camera Features"…), as
+ * label/value rows. Flipkart renders them once "All details" is opened.
+ */
+function specsFromPage() {
+  const vis = e => (e.innerText || '').trim();
+  const isHead = t => t.length < 45 && (/(features|details)$/i.test(t) || /^(general|warranty|dimensions|display|camera|battery|connectivity|in the box|product details|technical details)$/i.test(t))
+    && !/^(all details|delivery details|product details and more)$/i.test(t);
+  const heads = [...document.querySelectorAll('div,span,h2,h3,h4,td,th')].filter(e => e.childElementCount === 0 && isHead(vis(e)) && e.getBoundingClientRect().height > 0);
+  const out = [];
+  const seen = new Set();
+  for (const h of heads) {
+    const title = vis(h);
+    if (seen.has(title.toLowerCase())) continue;
+    let box = h.parentElement;
+    for (let k = 0; box && k < 4 && vis(box) === title; k++) box = box.parentElement;
+    if (!box) continue;
+    const rows = [];
+    // Rows are small boxes holding exactly a label and a value.
+    for (const r of box.querySelectorAll('div,tr,li')) {
+      if (r.children.length !== 2) continue;
+      const k = vis(r.children[0]), v = vis(r.children[1]);
+      if (!k || !v || k.includes('\n') || k.length > 60 || v.length > 300 || isHead(k)) continue;
+      if (r.children[0].querySelector('div div div')) continue;
+      rows.push([k, v.replace(/\s*\n\s*/g, ', ')]);
+    }
+    if (!rows.length) {
+      // Fallback: lines after the heading, read as label / value pairs.
+      const lines = vis(box).split('\n').map(x => x.trim()).filter(Boolean).slice(1);
+      if (lines.length >= 2 && lines.length % 2 === 0 && lines.length <= 60) for (let i = 0; i < lines.length; i += 2) rows.push([lines[i], lines[i + 1]]);
+    }
+    const uniq = [...new Map(rows.map(r => [r[0].toLowerCase(), r])).values()];
+    if (uniq.length) { out.push({ group: title, rows: uniq.slice(0, 40) }); seen.add(title.toLowerCase()); }
+  }
+  return out.slice(0, 20);
+}
+
 /** Opens one store page and reads photos, price and (Flipkart) the variant swatches. */
-async function readOnePage(context, url, store, name) {
+async function readOnePage(context, url, store, name, { specs = false } = {}) {
   const page = await context.newPage();
   try {
     await open(page, url);
@@ -1560,6 +1600,14 @@ async function readOnePage(context, url, store, name) {
     for (let i = 0; i < 8; i++) { await page.mouse.wheel(0, 900).catch(() => {}); await sleep(300); }
     const raw = await page.evaluate(listingFromPage, store);
     const priced = await page.evaluate(readPage, store).catch(() => ({}));
+    if (specs) {
+      // Open "All details" → "Specifications" so the sections are on screen, then read them.
+      for (const label of ['All details', 'Specifications']) {
+        await page.evaluate(l => { const e = [...document.querySelectorAll('div,span,a,button')].filter(x => (x.innerText || '').trim() === l).pop(); if (e) { e.scrollIntoView(); e.click(); } }, label).catch(() => {});
+        await sleep(1800);
+      }
+      raw.specs = await page.evaluate(specsFromPage).catch(() => []);
+    }
     return { ok: true, raw, price: priced.price || priced.ldPrice || null, mrp: priced.mrp || null, inStock: priced.inStock ?? null };
   } catch (e) {
     return { ok: false, error: String(e?.message || e).split('\n')[0].slice(0, 200) };
@@ -1571,7 +1619,7 @@ async function readOnePage(context, url, store, name) {
  * variant shown on it (each variant page gives its own photos, price and stock).
  */
 async function readListing(context, job) {
-  const first = await readOnePage(context, job.url, job.store, job.name);
+  const first = await readOnePage(context, job.url, job.store, job.name, { specs: true });
   if (!first.ok) return first;
   const pages = new Map([[first.raw.pid || job.url, first]]);
   if (job.store === 'flipkart') {
@@ -1592,7 +1640,7 @@ async function readListing(context, job) {
   const variants = [...pages.values()].map(p => variantFromPage(p.raw, { price: p.price, mrp: p.mrp, inStock: p.inStock }, job.store));
   const base = tidyListing({ ...first.raw, images: first.raw.images }, job.store);
   const showcase = tidyListing({ images: [...pages.values()].flatMap(p => p.raw.showcase) }, job.store, 15).images;
-  return { ok: true, title: base.title, family: familyTitle(first.raw.docTitle || first.raw.title), highlights: base.highlights, description: base.description, images: variants[0]?.images ?? base.images, showcase, variants };
+  return { ok: true, title: base.title, family: familyTitle(first.raw.docTitle || first.raw.title), highlights: base.highlights, description: base.description, images: variants[0]?.images ?? base.images, showcase, variants, specs: first.raw.specs || [] };
 }
 
 /** Reads every waiting listing page and sends it to the ERP. Returns how many were done. */

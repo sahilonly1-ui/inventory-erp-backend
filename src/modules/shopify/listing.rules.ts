@@ -61,6 +61,44 @@ export function descriptionHtml(highlights: string[], specs: Record<string, unkn
   return html;
 }
 
+export interface SpecGroup { group: string; rows: [string, string][] }
+
+/** Store specifications as sent by the scraper, cleaned: short text only, no prices, sensible sizes. */
+export function cleanSpecs(raw: unknown): SpecGroup[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SpecGroup[] = [];
+  for (const g of raw.slice(0, 25)) {
+    const group = clean(String((g as any)?.group ?? '')).slice(0, 60) || 'General';
+    const rows = (Array.isArray((g as any)?.rows) ? (g as any).rows : [])
+      .map((r: any) => [clean(String(r?.[0] ?? '')).slice(0, 80), clean(String(r?.[1] ?? '')).slice(0, 300)] as [string, string])
+      .filter(([k, v]: [string, string]) => k && v && k !== v && !/₹|price|offer|emi\b/i.test(`${k} ${v}`))
+      .slice(0, 40);
+    if (rows.length) out.push({ group, rows });
+  }
+  return out;
+}
+
+/** Rows that belong to one variant only (colour, RAM, storage) — wrong on a page listing several. */
+const MEM_ROW = /^(ram|rom|internal storage|storage|memory|expandable storage capacity)$/i;
+const COLOUR_ROW = /^(colou?r|browse type|model (number|name)|model id)$/i;
+
+/**
+ * Description from the store page: Key Features, then the store's own Specifications
+ * by section. The ERP Specifications sheet is used only when the store gave none.
+ */
+export function listingDescription(i: { highlights: string[]; storeSpecs: SpecGroup[]; erpSpecs: Record<string, unknown> | null; labels?: Record<string, string>; fallback: string; manyVariants: boolean; manyColours?: boolean }): string {
+  // "4 GB RAM | 64 GB ROM" describes one variant only — left out when there are several.
+  const hl = i.highlights.map(h => clean(h)).filter(h => h.length > 2 && h.length < 300 && !(i.manyVariants && /\b(RAM|ROM)\b/i.test(h))).slice(0, 12);
+  const groups = i.storeSpecs.map(g => ({ group: g.group, rows: g.rows.filter(([k]) => !(i.manyVariants && MEM_ROW.test(k)) && !(i.manyColours && COLOUR_ROW.test(k))) })).filter(g => g.rows.length);
+  if (!groups.length) {
+    const base = descriptionHtml(hl, i.erpSpecs, i.fallback, { manyVariants: i.manyVariants, labels: i.labels });
+    return base.replace('<h3>Highlights</h3>', '<h3>Key Features</h3>');
+  }
+  let html = hl.length ? `<h3>Key Features</h3><ul>${hl.map(h => `<li>${esc(h)}</li>`).join('')}</ul>` : '';
+  html += `<h3>Specifications</h3>` + groups.map(g => `<h4>${esc(g.group)}</h4><table>${g.rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join('')}</table>`).join('');
+  return html;
+}
+
 /** Image URLs worth sending to Shopify: https, de-duplicated, no tracking pixels or icons. */
 export function cleanImages(urls: unknown[], max = 8): string[] {
   const out: string[] = [];

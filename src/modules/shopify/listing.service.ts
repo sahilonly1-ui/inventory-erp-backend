@@ -21,7 +21,7 @@ import { dispatchScraper } from '../pricewatch/pricewatch.service';
 import { gql } from './client';
 import { getSettings, forgetVariantCache } from './sync.service';
 import { brandKey } from './rules';
-import { cleanImages, descriptionHtml, familyKey, familyName, handleOf, planVariants, tagsFor, taxonomyTerm, PageVariant } from './listing.rules';
+import { cleanImages, cleanSpecs, listingDescription, familyKey, familyName, handleOf, planVariants, tagsFor, taxonomyTerm, PageVariant } from './listing.rules';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
 const x = (sql: string, ...p: unknown[]) => prisma.$executeRawUnsafe(sql, ...p);
@@ -174,7 +174,8 @@ export async function botResult(id: string, r: PageResult) {
     family: String(r.family ?? '').slice(0, 200),
     images: variants.flatMap(v => v.images).slice(0, 40),
     variants,
-    showcase: cleanImages(Array.isArray(r.showcase) ? r.showcase : [], 12),
+    showcase: cleanImages(Array.isArray(r.showcase) ? r.showcase : [], 15),
+    specs: cleanSpecs((r as any).specs),
     highlights: (Array.isArray(r.highlights) ? r.highlights : []).map(h => String(h).slice(0, 300)).slice(0, 20),
     description: String(r.description ?? '').slice(0, 4000),
   };
@@ -320,7 +321,11 @@ export async function createListing(jobId: string): Promise<string> {
   const input: any = {
     title, handle, vendor: brand, productType: category ?? undefined,
     category: (await categoryId(s.shop, category)) ?? undefined,
-    descriptionHtml: descriptionHtml(page.highlights ?? [], spec?.specs ?? null, page.description ?? '', { manyVariants: multiMem, labels: Object.fromEntries((builtInTemplate(category ?? '') ?? GENERIC).map(f => [f.key, f.label])) }) +
+    descriptionHtml: listingDescription({
+      highlights: page.highlights ?? [], storeSpecs: cleanSpecs(page.specs), erpSpecs: spec?.specs ?? null,
+      labels: Object.fromEntries((builtInTemplate(category ?? '') ?? GENERIC).map(f => [f.key, f.label])),
+      fallback: page.description ?? '', manyVariants: multiMem, manyColours: new Set(variants.map(v => v.colour)).size > 1,
+    }) +
       (showcase.length ? `<h3>Showcase</h3>${showcase.map(u => `<p><img src="${u.replace(/"/g, '%22')}" alt="${title.replace(/[<>"&]/g, '')}" style="width:100%;height:auto" loading="lazy"></p>`).join('')}` : ''),
     status: 'ACTIVE',
     tags: [...tagsFor(brand, category, title, variants), 'erp-created'],

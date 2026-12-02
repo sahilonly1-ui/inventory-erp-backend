@@ -41,6 +41,7 @@ const pv = (colour: string, ram: number, storage: number, price: number | null) 
 const PAGE = {
   ok: true, title: 'Ai+ Nova 2 5G (Black, 64 GB)', family: 'Ai+ Nova 2 5G', highlights: ['6000 mAh Battery'],
   showcase: ['https://rukminim2.flixcart.com/image/1620/910/cms-rpd-img/a_5G.jpg'],
+  specs: [{ group: 'Display Features', rows: [['Display Size', '17.13 cm (6.745 inch)']] }],
   variants: [pv('Black', 4, 64, 13999), pv('Blue', 4, 64, 13999), pv('Black', 6, 128, 14999), pv('Blue', 6, 128, 14999), pv('Pink', 6, 128, null)],
 };
 
@@ -93,7 +94,7 @@ const PAGE = {
   check('each variant gets its own photo', inp.variants.map((v: any) => v.file?.originalSource.split('/').pop()), ['Black-4-64-1.jpeg', 'Blue-4-64-1.jpeg', 'Black-6-128-1.jpeg', 'Blue-6-128-1.jpeg']);
   check('every variant photo is also in the product files (Shopify requires it), none twice', [inp.files.length, new Set(inp.files.map((f: any) => f.originalSource)).size, inp.variants.every((v: any) => inp.files.some((f: any) => f.originalSource === v.file.originalSource))], [8, 8, true]);
   check('Showcase pictures copied to Shopify and in the description', /<h3>Showcase<\/h3><p><img src="https:\/\/cdn\.shopify\.com\/0\.jpg"/.test(inp.descriptionHtml), true);
-  check('description has highlights and ERP specs', /6000 mAh/.test(inp.descriptionHtml) && /6\.7 inch/.test(inp.descriptionHtml), true);
+  check('description: store Key Features and store Specifications (not the ERP sheet)', [/Key Features/.test(inp.descriptionHtml), /6000 mAh/.test(inp.descriptionHtml), /Display Features/.test(inp.descriptionHtml), /6\.7 inch/.test(inp.descriptionHtml)], [true, true, true, false]);
   check('published to every sales channel', calls.find(c => c.query.includes('publishablePublish')).variables.input.length, 2);
   const links = (await db(`SELECT "productId", "variantName" FROM shopify_links ORDER BY "productId"`)).rows;
   check('every ERP product of the model linked', links.map((l: any) => [l.productId, l.variantName]), [['black', 'Ai+ Nova 2 5G - 6 GB RAM + 128 GB / Black'], ['black64', 'Ai+ Nova 2 5G - 4 GB RAM + 64 GB / Black'], ['blue', 'Ai+ Nova 2 5G - 6 GB RAM + 128 GB / Blue']]);
