@@ -1638,8 +1638,9 @@ async function readListing(context, job) {
       if (!sw.pid || seen.has(sw.pid)) continue;
       seen.add(sw.pid);
       await sleep(600);
-      const r = await readOnePage(context, sw.href, job.store, job.name);
-      if (!r.ok) continue;
+      let r = await readOnePage(context, sw.href, job.store, job.name);
+      if (!r.ok) { await sleep(2500); r = await readOnePage(context, sw.href, job.store, job.name); } // one more try: a variant must not go missing
+      if (!r.ok) { console.log(`    variant page could not be read: ${sw.href}`); continue; }
       const t = familyTitle(r.raw.docTitle || r.raw.title);
       if (t.toLowerCase() !== famTitle.toLowerCase()) { rejected.push(t); continue; }
       pages.set(sw.pid, r);
