@@ -183,26 +183,29 @@ export async function status() {
 // ── Linking ────────────────────────────────────────────────────────────────
 export async function candidates() {
   const s = await requireShop();
+  const t0 = Date.now();
   const variants = await loadVariants(s.shop, s.locationId);
+  const t1 = Date.now();
   const vlist = [...variants.values()];
   const products = await q(`
-    SELECT p.id, p.model, p.sku, p.brand, p.ean, c.name AS category, ${sellableStockSql('p')}::int AS stock,
+    SELECT p.id, p.model, p.sku, p.brand, p.ean, p."isDeleted" AS deleted, c.name AS category, ${sellableStockSql('p')}::int AS stock,
            l."variantId" AS "linkedVariantId", l."syncStock", l."syncPrice"
     FROM products p
     LEFT JOIN product_categories c ON c.id=p."categoryId"
     LEFT JOIN shopify_links l ON l."productId"=p.id AND l.shop=$1
-    WHERE p."isDeleted"=false
+    WHERE p."isDeleted"=false OR l."productId" IS NOT NULL
     ORDER BY p.brand, p.model`, s.shop);
-  const taken = new Set(products.filter(p => p.linkedVariantId).map(p => p.linkedVariantId));
+  const taken = new Set<string>(products.filter(p => p.linkedVariantId).map(p => String(p.linkedVariantId)));
   const rows = products.map(p => {
     const linked = p.linkedVariantId ? variants.get(p.linkedVariantId) : null;
-    const sug = p.linkedVariantId ? [] : suggest(p, vlist.filter(v => !taken.has(v.variantId)));
+    const sug = p.linkedVariantId ? [] : suggest(p, vlist, 3, taken);
     return {
-      productId: p.id, model: p.model, brand: p.brand, ean: p.ean, category: p.category, stock: p.stock,
+      productId: p.id, model: p.deleted ? `${p.model} (deleted in ERP)` : p.model, brand: p.brand, ean: p.ean, category: p.category, stock: p.deleted ? 0 : p.stock,
       linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
       suggestions: sug.map(g => ({ ...g, name: variants.get(g.variantId)!.displayName, sku: variants.get(g.variantId)!.sku, status: variants.get(g.variantId)!.status })),
     };
   });
+  logger.info({ shopifyMs: t1 - t0, totalMs: Date.now() - t0, products: products.length, variants: vlist.length }, 'Shopify link candidates built');
   const unlinkedVariants = vlist.filter(v => !taken.has(v.variantId)).map(v => ({ variantId: v.variantId, name: v.displayName, sku: v.sku, vendor: v.vendor, status: v.status }));
   return { products: rows, variants: unlinkedVariants };
 }

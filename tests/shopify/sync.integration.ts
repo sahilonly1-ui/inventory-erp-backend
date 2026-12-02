@@ -124,6 +124,17 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   try { await svc.saveSettings({ shop: 'other.myshopify.com' }); } catch (e: any) { err = e.message; }
   check('cannot point the sync at a store that has not installed the app', /not installed/.test(err), true);
 
+  console.log('\nLink list:\n');
+  shop.variants = [V(1, 2, 19500), V(2, 0, 999, 'JBL'), V(3, 0, 9000), { ...V(4, 0, 500), sku: 'Galaxy New' }];
+  await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('D','D','D','Galaxy New','Samsung',1,2)`);
+  const cands = await svc.candidates();
+  const d = cands.products.find((p: any) => p.productId === 'D');
+  check('unlinked product gets the exact website match', [d.suggestions[0]?.variantId, d.suggestions[0]?.score], ['gid://shopify/ProductVariant/4', 99]);
+  check('linked products show their link, a deleted one stays listed so it can be unlinked', [!!cands.products.find((p: any) => p.productId === 'A').linked, cands.products.find((p: any) => p.productId === 'C')?.stock], [true, 0]);
+  check('only free variants offered for manual linking', cands.variants.map((v: any) => v.variantId), ['gid://shopify/ProductVariant/4']);
+  const ex = await svc.linkAllExact(null);
+  check('link all exact links it', ex.linked, 1);
+
   console.log('\nSwitched off:\n');
   await svc.saveSettings({ mode: 'off' });
   calls.length = 0;

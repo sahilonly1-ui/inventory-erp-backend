@@ -27,23 +27,36 @@ function jaccard(a: Set<string>, b: Set<string>) {
   return n / (a.size + b.size - n);
 }
 
-export function suggest(p: ErpLite, variants: VariantLite[], max = 3): Suggestion[] {
+interface Prepared { v: VariantLite; sku: string; brand: string; skuTok: Set<string>; nameTok: Set<string>; nums: Set<string>; barcodes: Set<string> }
+const prepCache = new WeakMap<VariantLite[], Prepared[]>();
+/** Normalises every variant once; the result is reused for every ERP product. */
+function prepare(variants: VariantLite[]): Prepared[] {
+  const hit = prepCache.get(variants);
+  if (hit) return hit;
+  const out = variants.map(v => ({
+    v, sku: tight(v.sku), brand: tight(v.vendor), skuTok: tokens(v.sku ?? ''), nameTok: tokens(v.displayName),
+    nums: numberTokens(`${v.sku ?? ''} ${v.displayName}`), barcodes: new Set((v.barcodes ?? []).map(b => String(b).trim())),
+  }));
+  prepCache.set(variants, out);
+  return out;
+}
+
+export function suggest(p: ErpLite, variants: VariantLite[], max = 3, skip?: Set<string>): Suggestion[] {
   const out: Suggestion[] = [];
   const pBrand = tight(p.brand);
   const ean = String(p.ean ?? '').trim();
-  for (const v of variants) {
-    if (ean.length >= 8 && (v.barcodes ?? []).some(b => String(b).trim() === ean)) { out.push({ variantId: v.variantId, score: 100, why: 'same barcode (EAN)' }); continue; }
-    const vSku = tight(v.sku);
-    if (vSku && (vSku === tight(p.model) || vSku === tight(p.sku))) { out.push({ variantId: v.variantId, score: 99, why: 'same name as website SKU' }); continue; }
-    const vBrand = tight(v.vendor);
-    if (pBrand && vBrand && pBrand !== vBrand) continue; // different brand: never suggested
-    const text = `${v.sku ?? ''} ${v.displayName}`;
-    const pn = numberTokens(p.model), vn = numberTokens(text);
+  const pModel = tight(p.model), pSku = tight(p.sku);
+  const pTok = tokens(p.model), pNums = numberTokens(p.model);
+  for (const x of prepare(variants)) {
+    if (skip?.has(x.v.variantId)) continue;
+    if (ean.length >= 8 && x.barcodes.has(ean)) { out.push({ variantId: x.v.variantId, score: 100, why: 'same barcode (EAN)' }); continue; }
+    if (x.sku && (x.sku === pModel || x.sku === pSku)) { out.push({ variantId: x.v.variantId, score: 99, why: 'same name as website SKU' }); continue; }
+    if (pBrand && x.brand && pBrand !== x.brand) continue; // different brand: never suggested
     let numsOk = true;
-    for (const t of pn) if (!vn.has(t)) { numsOk = false; break; }
-    const sim = Math.max(jaccard(tokens(p.model), tokens(v.sku ?? '')), jaccard(tokens(p.model), tokens(v.displayName)));
+    for (const t of pNums) if (!x.nums.has(t)) { numsOk = false; break; }
+    const sim = Math.max(jaccard(pTok, x.skuTok), jaccard(pTok, x.nameTok));
     const score = Math.round(sim * (numsOk ? 90 : 45));
-    if (score >= 35) out.push({ variantId: v.variantId, score, why: numsOk ? 'similar name' : 'similar name, numbers differ' });
+    if (score >= 35) out.push({ variantId: x.v.variantId, score, why: numsOk ? 'similar name' : 'similar name, numbers differ' });
   }
   return out.sort((a, b) => b.score - a.score).slice(0, max);
 }
