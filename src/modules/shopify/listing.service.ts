@@ -21,7 +21,7 @@ import { dispatchScraper } from '../pricewatch/pricewatch.service';
 import { gql } from './client';
 import { getSettings, forgetVariantCache } from './sync.service';
 import { brandKey } from './rules';
-import { cleanImages, cleanSpecs, listingDescription, familyKey, familyName, handleOf, planVariants, tagsFor, taxonomyTerm, PageVariant } from './listing.rules';
+import { cleanImages, cleanSpecs, listingDescription, showcaseHtml, familyKey, familyName, handleOf, planVariants, tagsFor, taxonomyTerm, PageVariant } from './listing.rules';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
 const x = (sql: string, ...p: unknown[]) => prisma.$executeRawUnsafe(sql, ...p);
@@ -326,7 +326,7 @@ export async function createListing(jobId: string): Promise<string> {
       labels: Object.fromEntries((builtInTemplate(category ?? '') ?? GENERIC).map(f => [f.key, f.label])),
       fallback: page.description ?? '', manyVariants: multiMem, manyColours: new Set(variants.map(v => v.colour)).size > 1,
     }) +
-      (showcase.length ? `<h3>Showcase</h3>${showcase.map(u => `<p><img src="${u.replace(/"/g, '%22')}" alt="${title.replace(/[<>"&]/g, '')}" style="width:100%;height:auto" loading="lazy"></p>`).join('')}` : ''),
+      showcaseHtml(showcase, title),
     status: 'ACTIVE',
     tags: [...tagsFor(brand, category, title, variants), 'erp-created'],
     productOptions: options,

@@ -93,7 +93,7 @@ const PAGE = {
     ['4 GB RAM + 64 GB / Black', '13999.00', '15999.00', 0], ['4 GB RAM + 64 GB / Blue', '13999.00', '15999.00', 0], ['6 GB RAM + 128 GB / Black', '14999.00', '17999.00', 3], ['6 GB RAM + 128 GB / Blue', '14999.00', '17999.00', 1]]);
   check('each variant gets its own photo', inp.variants.map((v: any) => v.file?.originalSource.split('/').pop()), ['Black-4-64-1.jpeg', 'Blue-4-64-1.jpeg', 'Black-6-128-1.jpeg', 'Blue-6-128-1.jpeg']);
   check('every variant photo is also in the product files (Shopify requires it), none twice', [inp.files.length, new Set(inp.files.map((f: any) => f.originalSource)).size, inp.variants.every((v: any) => inp.files.some((f: any) => f.originalSource === v.file.originalSource))], [8, 8, true]);
-  check('Showcase pictures copied to Shopify and in the description', /<h3>Showcase<\/h3><p><img src="https:\/\/cdn\.shopify\.com\/0\.jpg"/.test(inp.descriptionHtml), true);
+  check('Showcase pictures copied to Shopify and in the description', />Showcase<\/h3><div[^>]*><img src="https:\/\/cdn\.shopify\.com\/0\.jpg"/.test(inp.descriptionHtml), true);
   check('description: store Key Features and store Specifications (not the ERP sheet)', [/Key Features/.test(inp.descriptionHtml), /6000 mAh/.test(inp.descriptionHtml), /Display Features/.test(inp.descriptionHtml), /6\.7 inch/.test(inp.descriptionHtml)], [true, true, true, false]);
   check('published to every sales channel', calls.find(c => c.query.includes('publishablePublish')).variables.input.length, 2);
   const links = (await db(`SELECT "productId", "variantName" FROM shopify_links ORDER BY "productId"`)).rows;

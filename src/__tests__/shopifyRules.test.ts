@@ -122,8 +122,9 @@ check('RAM/storage row left out when several variants', /RAM/.test(L.description
 const storeSpecs = L.cleanSpecs([{ group: 'Display Features', rows: [['Display Size', '17.13 cm (6.745 inch)'], ['Price', '₹13,999']] }, { group: 'Memory & Storage Features', rows: [['Internal Storage', '64 GB'], ['RAM', '4 GB'], ['Expandable Storage', '1 TB']] }, { group: 'General', rows: [['Color', 'Black'], ['Model Name', 'Nova 2 5G']] }]);
 check('store specs cleaned (no prices)', storeSpecs[0].rows, [['Display Size', '17.13 cm (6.745 inch)']]);
 const dsc = L.listingDescription({ highlights: ['6000 mAh Battery'], storeSpecs, erpSpecs: { os: 'Android' }, fallback: '', manyVariants: true, manyColours: true });
-check('description: Key Features + store specs by section', [/<h3>Key Features<\/h3>/.test(dsc), /<h4>Display Features<\/h4>/.test(dsc), /Android/.test(dsc)], [true, true, false]);
+check('description: Key Features + store specs by section', [/>Key Features<\/h3>/.test(dsc), />Display Features<\/p>/.test(dsc), /Android/.test(dsc)], [true, true, false]);
 check('variant-only rows left out when the listing has several', [/Internal Storage|<th>RAM<\/th>|<th>Color<\/th>/.test(dsc), /Expandable Storage/.test(dsc)], [false, true]);
+check('spec cards: label/value rows in a table, styled inline', [/<table style="[^"]*border-collapse/.test(dsc), /<th scope="row" style="[^"]*">Display Size<\/th><td style="[^"]*">17\.13 cm/.test(dsc)], [true, true]);
 check('RAM/ROM highlight left out when several variants', /64 GB ROM/.test(L.listingDescription({ highlights: ['4 GB RAM | 64 GB ROM', '6000 mAh Battery'], storeSpecs, erpSpecs: null, fallback: '', manyVariants: true })), false);
 check('ERP specs used only when the store has none', /Android/.test(L.listingDescription({ highlights: [], storeSpecs: [], erpSpecs: { os: 'Android' }, fallback: '', manyVariants: false })), true);
 check('tags', L.tagsFor('Ai+', 'Smartphone', 'Ai+ Nova 2 5G', [{ mem: '6 GB RAM + 128 GB', colour: 'Blue' }]), ['Ai+', 'Smartphone', 'Ai+ Nova 2 5G', '5G', '6 GB RAM', '128 GB', 'Blue']);

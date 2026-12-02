@@ -86,17 +86,54 @@ const COLOUR_ROW = /^(colou?r|browse type|model (number|name)|model id)$/i;
  * Description from the store page: Key Features, then the store's own Specifications
  * by section. The ERP Specifications sheet is used only when the store gave none.
  */
+// Inline styles only: theme CSS can't flatten them, and they work in every theme and email.
+const ST = {
+  h: 'margin:28px 0 12px;font-size:19px;font-weight:700;letter-spacing:.2px',
+  chips: 'display:flex;flex-wrap:wrap;gap:10px;margin:0 0 8px;padding:0;list-style:none',
+  chip: 'flex:1 1 220px;display:flex;align-items:center;gap:10px;margin:0;padding:12px 14px;border:1px solid #e5e7eb;border-radius:12px;background:#f8fafc;font-size:14px;line-height:1.35',
+  tick: 'flex:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;background:#111827;color:#fff;font-size:12px;font-weight:700',
+  grid: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;align-items:start',
+  card: 'border:1px solid #e5e7eb;border-radius:12px;overflow:hidden;background:#fff',
+  cardHead: 'margin:0;padding:10px 14px;background:#111827;color:#fff;font-size:14px;font-weight:700;letter-spacing:.3px',
+  table: 'width:100%;border-collapse:collapse;margin:0;font-size:13.5px;table-layout:fixed',
+  th: 'width:42%;padding:9px 14px;text-align:left;vertical-align:top;font-weight:600;color:#4b5563;border-top:1px solid #f1f5f9;word-wrap:break-word',
+  td: 'padding:9px 14px;text-align:left;vertical-align:top;color:#111827;border-top:1px solid #f1f5f9;word-wrap:break-word',
+  zebra: 'background:#f9fafb',
+};
+
+/** Key Features as boxes with a tick. */
+export function featuresHtml(lines: string[]): string {
+  if (!lines.length) return '';
+  return `<h3 style="${ST.h}">Key Features</h3><ul style="${ST.chips}">${lines.map(h => `<li style="${ST.chip}"><span style="${ST.tick}">✓</span><span>${esc(h)}</span></li>`).join('')}</ul>`;
+}
+
+/** Specifications as a grid of cards: dark section title, then label | value rows. */
+export function specsHtml(groups: SpecGroup[]): string {
+  if (!groups.length) return '';
+  const card = (g: SpecGroup) => `<div style="${ST.card}"><p style="${ST.cardHead}">${esc(g.group)}</p><table style="${ST.table}"><tbody>${
+    g.rows.map(([k, v], n) => `<tr${n % 2 ? ` style="${ST.zebra}"` : ''}><th scope="row" style="${ST.th}">${esc(k)}</th><td style="${ST.td}">${esc(v)}</td></tr>`).join('')}</tbody></table></div>`;
+  return `<h3 style="${ST.h}">Specifications</h3><div style="${ST.grid}">${groups.map(card).join('')}</div>`;
+}
+
+export function showcaseHtml(urls: string[], title: string): string {
+  if (!urls.length) return '';
+  const alt = title.replace(/[<>"&]/g, '');
+  return `<h3 style="${ST.h}">Showcase</h3><div style="display:flex;flex-direction:column;gap:10px">${urls.map(u => `<img src="${u.replace(/"/g, '%22')}" alt="${alt}" style="display:block;width:100%;height:auto;border-radius:12px" loading="lazy">`).join('')}</div>`;
+}
+
 export function listingDescription(i: { highlights: string[]; storeSpecs: SpecGroup[]; erpSpecs: Record<string, unknown> | null; labels?: Record<string, string>; fallback: string; manyVariants: boolean; manyColours?: boolean }): string {
   // "4 GB RAM | 64 GB ROM" describes one variant only — left out when there are several.
   const hl = i.highlights.map(h => clean(h)).filter(h => h.length > 2 && h.length < 300 && !(i.manyVariants && /\b(RAM|ROM)\b/i.test(h))).slice(0, 12);
-  const groups = i.storeSpecs.map(g => ({ group: g.group, rows: g.rows.filter(([k]) => !(i.manyVariants && MEM_ROW.test(k)) && !(i.manyColours && COLOUR_ROW.test(k))) })).filter(g => g.rows.length);
+  let groups = i.storeSpecs.map(g => ({ group: g.group, rows: g.rows.filter(([k]) => !(i.manyVariants && MEM_ROW.test(k)) && !(i.manyColours && COLOUR_ROW.test(k))) })).filter(g => g.rows.length);
   if (!groups.length) {
-    const base = descriptionHtml(hl, i.erpSpecs, i.fallback, { manyVariants: i.manyVariants, labels: i.labels });
-    return base.replace('<h3>Highlights</h3>', '<h3>Key Features</h3>');
+    // The ERP Specifications sheet, as one card, when the store gave none.
+    const rows = Object.entries(i.erpSpecs ?? {}).filter(([k, v]) => clean(k) && clean(String(v ?? '')) && !/^(price|mrp|our price)$/i.test(k)
+      && !(i.manyVariants && /^(ram|storage|ramstorage|ram_storage|memory|internal ?storage|rom)$/i.test(k)))
+      .slice(0, 40).map(([k, v]) => [i.labels?.[k] ?? specLabel(k), clean(String(v))] as [string, string]);
+    groups = rows.length ? [{ group: 'Specifications', rows }] : [];
   }
-  let html = hl.length ? `<h3>Key Features</h3><ul>${hl.map(h => `<li>${esc(h)}</li>`).join('')}</ul>` : '';
-  html += `<h3>Specifications</h3>` + groups.map(g => `<h4>${esc(g.group)}</h4><table>${g.rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join('')}</table>`).join('');
-  return html;
+  const html = featuresHtml(hl) + specsHtml(groups);
+  return html || (clean(i.fallback) ? `<p>${esc(clean(i.fallback).slice(0, 1500))}</p>` : '');
 }
 
 /** Image URLs worth sending to Shopify: https, de-duplicated, no tracking pixels or icons. */
