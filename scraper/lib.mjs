@@ -1004,7 +1004,9 @@ export function upscaleImage(url, store) {
   let u = String(url || '').trim();
   if (!/^https?:\/\//i.test(u)) return '';
   if (u.startsWith('http://')) u = 'https://' + u.slice(7);
-  if (/rukminim\d*\.flixcart\.com\/image\/\d+\/\d+\//.test(u) && !/cms-rpd-img/.test(u)) u = u.replace(/\/image\/\d+\/\d+\//, '/image/832/832/').replace(/\?.*$/, '?q=90');
+  // Showcase banners keep their wide shape; product photos are square.
+  if (/rukminim\d*\.flixcart\.com\/image\/\d+\/\d+\/cms-rpd-img\//.test(u)) return u.replace(/\/image\/\d+\/\d+\//, '/image/1620/910/').replace(/\?.*$/, '?q=90');
+  if (/rukminim\d*\.flixcart\.com\/image\/\d+\/\d+\//.test(u)) u = u.replace(/\/image\/\d+\/\d+\//, '/image/832/832/').replace(/\?.*$/, '?q=90');
   if (/m\.media-amazon\.com\/images\/I\//.test(u) || /images-amazon\.com\/images\/I\//.test(u)) u = u.replace(/\._[^/]*?_\.(jpe?g|png|webp)$/i, '._SL1500_.$1');
   return u;
 }
@@ -1016,12 +1018,13 @@ export function tidyListing(raw, store, max = 8) {
   for (const u of raw?.images || []) {
     const big = upscaleImage(u, store);
     if (!big || /sprite|icon|logo|placeholder|pixel|spacer|\.svg(\?|$)|\.gif(\?|$)|data:image/i.test(big)) continue;
-    const key = big.replace(/\?.*$/, '').toLowerCase();
+    // Same picture from another server (rukminim1/2) or size counts once.
+    const key = big.replace(/\?.*$/, '').replace(/^https:\/\/rukminim\d*\./, 'https://rukminim.').replace(/\/image\/\d+\/\d+\//, '/image/').toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key); images.push(big);
     if (images.length >= max) break;
   }
-  const highlights = [...new Set((raw?.highlights || []).map(h => String(h).replace(/\s+/g, ' ').trim()).filter(h => h.length > 2 && h.length < 300))].slice(0, 12);
+  const highlights = [...new Set((raw?.highlights || []).map(h => String(h).replace(/\s+/g, ' ').trim()).filter(h => h.length >= 5 && h.length < 300 && /[a-z]/i.test(h)))].slice(0, 12);
   return { title: String(raw?.title || '').trim().slice(0, 300), images, highlights, description: String(raw?.description || '').replace(/\s+/g, ' ').trim().slice(0, 3000) };
 }
 
