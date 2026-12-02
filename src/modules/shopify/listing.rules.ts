@@ -159,12 +159,20 @@ export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours
     });
     if (!pv) notes.push(`${e.model} is not on the store page — listed from the ERP`);
   }
+  // MRP for colours the ERP doesn't have: the Product Master MRP of the same RAM/storage
+  // (every colour of a variant has one MRP); the store's own MRP only when the ERP has none.
+  const erpMrpOf = (ram: number | null, storage: number | null) => {
+    const m = erp.filter(e => { const x = memOf(e.model); return x.storage === storage && (x.ram === ram || x.ram == null || ram == null); })
+      .map(e => Number(e.mrp)).filter(n => n > 0);
+    return m.length ? Math.max(...m) : null;
+  };
   page.forEach((p, i) => {
     if (used.has(i)) return;
     if (!(p.price && p.price > 0)) { notes.push(`${p.colour || '?'} ${memLabel(p.ram, p.storage)}: no price on the store — left out`); return; }
+    const mrp = erpMrpOf(p.ram, p.storage) ?? (p.mrp && p.mrp > 0 ? p.mrp : null);
     out.push({
       erpId: null, mem: memLabel(p.ram, p.storage), colour: p.colour || 'Standard', price: Math.round(p.price),
-      compareAt: p.mrp && Math.round(p.mrp) > Math.round(p.price) ? Math.round(p.mrp) : null,
+      compareAt: mrp && Math.round(mrp) > Math.round(p.price) ? Math.round(mrp) : null,
       qty: 0, sku: null, barcode: null, image: p.images?.[0] ?? null, existingVariantId: null,
     });
   });

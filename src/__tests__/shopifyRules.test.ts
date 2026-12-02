@@ -115,6 +115,8 @@ check('plan: all variants, smallest first, others with 0 stock', plan.ok && plan
 check('plan: variant without a price left out with a note', plan.ok && plan.notes.some((n: string) => /Pink/.test(n)), true);
 check('plan: unsafe ERP price stops the listing', L.planVariants([{ ...erp[0], mrp: 14000 }], page, 36).ok, false);
 check('plan: ERP product not on the page still listed (Market Prices price)', (() => { const r = L.planVariants([{ id: 'e2', model: 'Ai+ Nova 2 5G 8/256GB (Gold)', ean: null, mrp: 20000, cost: 15000, stock: 2, marketPrice: { price: 17999, status: 'ok', ageHours: 3 } }], page, 36); const g = r.ok && r.variants.find((v: any) => v.erpId === 'e2'); return !!g && g.colour === 'Gold' && g.price === 17999 && g.qty === 2; })(), true);
+check('MRP for a colour not in the ERP comes from the Product Master of the same RAM/storage', plan.ok && plan.variants.map((v: any) => [v.colour, v.mem, v.compareAt]), [['Black', '4 GB RAM + 64 GB', null], ['Blue', '4 GB RAM + 64 GB', null], ['Blue', '6 GB RAM + 128 GB', 17999]]);
+check('… so Pink 6/128 (not in ERP) shows the ERP MRP', (() => { const r = L.planVariants(erp, [...page.slice(0, 3), pv('Pink', 6, 128, 14999)], 36); return r.ok && r.variants.find((v: any) => v.colour === 'Pink')?.compareAt; })(), 17999);
 check('tags', L.tagsFor('Ai+', 'Smartphone', 'Ai+ Nova 2 5G', [{ mem: '6 GB RAM + 128 GB', colour: 'Blue' }]), ['Ai+', 'Smartphone', 'Ai+ Nova 2 5G', '5G', '6 GB RAM', '128 GB', 'Blue']);
 check('images: same picture from rukminim1/2 or other size counted once', L.cleanImages(['https://rukminim1.flixcart.com/image/832/832/a/x.jpg', 'https://rukminim2.flixcart.com/image/416/416/a/x.jpg']).length, 1);
 

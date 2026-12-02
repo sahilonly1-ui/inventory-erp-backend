@@ -88,8 +88,8 @@ const PAGE = {
   check('real tags (no internal ids)', inp.tags, ['Ai+', 'Smartphone', 'Ai+ Nova 2 5G', '5G', '4 GB RAM', '64 GB', 'Black', 'Blue', '6 GB RAM', '128 GB', 'erp-created']);
   check('options: Storage and Colour', inp.productOptions.map((o: any) => [o.name, o.values.map((v: any) => v.name)]), [['Storage', ['4 GB RAM + 64 GB', '6 GB RAM + 128 GB']], ['Colour', ['Black', 'Blue']]]);
   const vs = inp.variants.map((v: any) => [v.optionValues.map((o: any) => o.name).join(' / '), v.price, v.compareAtPrice, v.inventoryQuantities[0].quantity]);
-  check('every store variant listed; ERP ones carry stock, MRP; others 0 stock', vs, [
-    ['4 GB RAM + 64 GB / Black', '13999.00', '15999.00', 0], ['4 GB RAM + 64 GB / Blue', '13999.00', null, 0], ['6 GB RAM + 128 GB / Black', '14999.00', '17999.00', 3], ['6 GB RAM + 128 GB / Blue', '14999.00', '17999.00', 1]]);
+  check('every store variant listed; ERP ones carry stock; MRP from Product Master for every colour; others 0 stock', vs, [
+    ['4 GB RAM + 64 GB / Black', '13999.00', '15999.00', 0], ['4 GB RAM + 64 GB / Blue', '13999.00', '15999.00', 0], ['6 GB RAM + 128 GB / Black', '14999.00', '17999.00', 3], ['6 GB RAM + 128 GB / Blue', '14999.00', '17999.00', 1]]);
   check('each variant gets its own photo', inp.variants.map((v: any) => v.file?.originalSource.split('/').pop()), ['Black-4-64-1.jpeg', 'Blue-4-64-1.jpeg', 'Black-6-128-1.jpeg', 'Blue-6-128-1.jpeg']);
   check('gallery has the other photos, none twice', [inp.files.length, inp.files.some((f: any) => /-1\.jpeg$/.test(f.originalSource))], [4, false]);
   check('Showcase pictures copied to Shopify and in the description', /<h3>Showcase<\/h3><p><img src="https:\/\/cdn\.shopify\.com\/0\.jpg"/.test(inp.descriptionHtml), true);

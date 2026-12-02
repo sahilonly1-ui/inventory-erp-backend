@@ -215,28 +215,33 @@ async function categoryId(shop: string, erpCategory: string | null): Promise<str
 }
 
 /**
- * Showcase pictures for the description. Copied into Shopify Files when the app may
- * (write_files), so the page doesn't depend on the store's servers; otherwise the
- * store's picture addresses are used as they are.
+ * Showcase pictures for the description, copied into Shopify Files (write_files) so the
+ * website never loads pictures from the store's site. A picture Shopify couldn't take
+ * in is left out rather than linked to the store.
  */
 async function showcaseUrls(shop: string, urls: string[], title: string): Promise<string[]> {
   if (!urls.length) return [];
   try {
     const d: any = await gql(shop, `mutation($files: [FileCreateInput!]!) { fileCreate(files: $files) { files { id } userErrors { message } } }`,
       { files: urls.map((u, i) => ({ originalSource: u, contentType: 'IMAGE', alt: `${title} ${i + 1}` })) });
+    const errs = d.fileCreate.userErrors ?? [];
+    if (errs.length) logger.warn({ errs }, 'Some Showcase pictures were refused by Shopify Files');
     const ids: string[] = (d.fileCreate.files ?? []).map((f: any) => f.id);
-    if (!ids.length) return urls;
-    for (let i = 0; i < 12; i++) {
-      await new Promise(r => setTimeout(r, 2500));
+    if (!ids.length) return [];
+    let ready = new Map<string, string>();
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 3000));
       const n: any = await gql(shop, `query($ids: [ID!]!) { nodes(ids: $ids) { ... on MediaImage { id fileStatus image { url } } } }`, { ids });
-      const done = (n.nodes ?? []).filter((x: any) => x?.fileStatus === 'READY' && x.image?.url);
-      if (done.length === ids.length || i === 11) {
-        const byId = new Map<string, string>(done.map((x: any) => [x.id, x.image.url]));
-        return ids.map((id, k) => byId.get(id) ?? urls[k]);
-      }
+      const nodes = (n.nodes ?? []).filter(Boolean);
+      ready = new Map<string, string>(nodes.filter((x: any) => x.fileStatus === 'READY' && x.image?.url).map((x: any) => [x.id, x.image.url]));
+      if (nodes.every((x: any) => x.fileStatus === 'READY' || x.fileStatus === 'FAILED')) break;
     }
-  } catch (e: any) { logger.info({ err: e?.message }, 'Showcase pictures not copied to Shopify Files — using the store addresses'); }
-  return urls;
+    return ids.map(id => ready.get(id)).filter(Boolean) as string[];
+  } catch (e: any) {
+    // No write_files yet: leave the Showcase out (the gallery photos are copied by Shopify anyway).
+    logger.warn({ err: e?.message }, 'Showcase pictures could not be copied to Shopify Files — left out');
+    return [];
+  }
 }
 
 export async function createListing(jobId: string): Promise<string> {
