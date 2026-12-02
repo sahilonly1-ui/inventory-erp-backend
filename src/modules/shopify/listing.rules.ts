@@ -40,12 +40,23 @@ export function validBarcode(code: string | null | undefined): boolean {
 const esc = (s: string) => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
 
 /** Product description: the page's highlights, then the ERP Specifications table. */
-export function descriptionHtml(highlights: string[], specs: Record<string, unknown> | null, fallback: string): string {
+/** Specification field names as people read them: "ramStorage" → "RAM & Storage", "os" → "OS". */
+export function specLabel(k: string): string {
+  const known: Record<string, string> = { os: 'OS', ramstorage: 'RAM & Storage', ram: 'RAM', cpu: 'Processor', gpu: 'GPU', sim: 'SIM', nfc: 'NFC', anc: 'ANC', ip: 'IP Rating', ipRating: 'IP Rating', usb: 'USB' };
+  const hit = known[k] ?? known[k.toLowerCase()];
+  if (hit) return hit;
+  const words = clean(k.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' '));
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+export function descriptionHtml(highlights: string[], specs: Record<string, unknown> | null, fallback: string, opts: { manyVariants?: boolean; labels?: Record<string, string> } = {}): string {
   const hl = highlights.map(h => clean(h)).filter(h => h.length > 2 && h.length < 300).slice(0, 12);
-  const rows = Object.entries(specs ?? {}).filter(([k, v]) => clean(k) && clean(String(v ?? '')) && !/^(price|mrp|our price)$/i.test(k)).slice(0, 40);
+  // With several RAM/storage variants on one page, one variant's "4GB RAM, 64GB" row would mislead.
+  const rows = Object.entries(specs ?? {}).filter(([k, v]) => clean(k) && clean(String(v ?? '')) && !/^(price|mrp|our price)$/i.test(k)
+    && !(opts.manyVariants && /^(ram|storage|ramstorage|ram_storage|memory|internal ?storage|rom)$/i.test(k))).slice(0, 40);
   let html = '';
   if (hl.length) html += `<h3>Highlights</h3><ul>${hl.map(h => `<li>${esc(h)}</li>`).join('')}</ul>`;
-  if (rows.length) html += `<h3>Specifications</h3><table>${rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(String(v))}</td></tr>`).join('')}</table>`;
+  if (rows.length) html += `<h3>Specifications</h3><table>${rows.map(([k, v]) => `<tr><th>${esc(opts.labels?.[k] ?? specLabel(k))}</th><td>${esc(String(v))}</td></tr>`).join('')}</table>`;
   if (!html && clean(fallback)) html = `<p>${esc(clean(fallback).slice(0, 1500))}</p>`;
   return html;
 }

@@ -16,6 +16,7 @@ import { prisma } from '../../config/prisma';
 import { logger } from '../../config/logger';
 import { sellableStockSql } from '../../common/sellableStock';
 import { specKey } from '../specs/specs.service';
+import { builtInTemplate, GENERIC } from '../specs/specs.templates';
 import { dispatchScraper } from '../pricewatch/pricewatch.service';
 import { gql } from './client';
 import { getSettings, forgetVariantCache } from './sync.service';
@@ -319,7 +320,7 @@ export async function createListing(jobId: string): Promise<string> {
   const input: any = {
     title, handle, vendor: brand, productType: category ?? undefined,
     category: (await categoryId(s.shop, category)) ?? undefined,
-    descriptionHtml: descriptionHtml(page.highlights ?? [], spec?.specs ?? null, page.description ?? '') +
+    descriptionHtml: descriptionHtml(page.highlights ?? [], spec?.specs ?? null, page.description ?? '', { manyVariants: multiMem, labels: Object.fromEntries((builtInTemplate(category ?? '') ?? GENERIC).map(f => [f.key, f.label])) }) +
       (showcase.length ? `<h3>Showcase</h3>${showcase.map(u => `<p><img src="${u.replace(/"/g, '%22')}" alt="${title.replace(/[<>"&]/g, '')}" style="width:100%;height:auto" loading="lazy"></p>`).join('')}` : ''),
     status: 'ACTIVE',
     tags: [...tagsFor(brand, category, title, variants), 'erp-created'],
