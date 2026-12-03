@@ -870,23 +870,9 @@ function readPage(store) {
       if (m) res.mrp = m.v;
     }
   }
-  // Flipkart's new layout: the MRP is a struck-through number ("17,499", no ₹) right beside the
-  // big selling price. The same "↓14%  17,499" also appears on the RAM/storage swatches higher
-  // up — those belong to OTHER variants, so only a struck number on the price's own line counts.
-  if (res.price && !res.mrp && store === 'flipkart') {
-    const leaves = [...document.querySelectorAll('body *')].filter(e => e.childElementCount === 0);
-    const priceEl = leaves.filter(e => num(txt(e).replace(/^₹/, '')) === res.price && /^₹\s?[\d,]+$/.test(txt(e)))
-      .map(e => ({ e, r: e.getBoundingClientRect(), size: parseFloat(getComputedStyle(e).fontSize) || 0 }))
-      .filter(x => x.r.width && x.r.top + scrollY < 1600).sort((p, q) => q.size - p.size)[0];
-    if (priceEl) {
-      const mid = priceEl.r.top + priceEl.r.height / 2;
-      const struck = leaves.map(e => ({ e, r: e.getBoundingClientRect(), t: txt(e), cs: getComputedStyle(e) }))
-        .filter(x => x.r.width && /^₹?\s?[\d,]{3,9}$/.test(x.t) && /line-through/.test(x.cs.textDecorationLine || x.cs.textDecoration)
-          && Math.abs(x.r.top + x.r.height / 2 - mid) <= priceEl.r.height && x.r.left > priceEl.r.left - 10 && x.r.left - priceEl.r.right < 260)
-        .map(x => num(x.t.replace(/^₹/, ''))).filter(v => v > res.price && v < res.price * 3);
-      if (struck.length) res.mrp = Math.min(...struck);
-    }
-  }
+  // Flipkart's MRP is not read from the page: the "↓14%  17,499" pairs near the price belong to
+  // the OTHER RAM/storage swatches, and reading them gave wrong MRPs (₹1,59,999 on a ₹13,999 phone).
+  // New listings take the MRP from the Product Master instead.
   // "₹4,602.86/mo with low-cost EMI … or ₹55,999" (Google Store): the full price follows "or".
   if (!res.price && store === 'official') {
     const m = (document.body?.innerText || '').match(/\/mo\.?[^₹]{0,120}?\bor\s*₹\s?([\d,]+(?:\.\d{1,2})?)/i);
