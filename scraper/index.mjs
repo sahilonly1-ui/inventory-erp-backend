@@ -1969,7 +1969,7 @@ function report(perStore) {
   }
 }
 
-export { launch, scrapeStore, amazonSoppOffers, readPage, pickMemoryVariant, findViaSitemap, crossCheck, runJobs, breaker, debugDump, pruneDebugFolder, readListing };
+export { open as openPage, launch, scrapeStore, amazonSoppOffers, readPage, pickMemoryVariant, findViaSitemap, crossCheck, runJobs, breaker, debugDump, pruneDebugFolder, readListing };
 // Run when started directly (`node index.mjs`), not when imported by tests.
 // fileURLToPath handles Windows paths ("C:\\…") and spaces correctly.
 const isMain = (() => {
