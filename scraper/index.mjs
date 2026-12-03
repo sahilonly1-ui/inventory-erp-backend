@@ -54,7 +54,8 @@ const memoryLow = () => freeMb() < MIN_FREE_MB;
 // whole scraper if nothing has moved for WATCHDOG_MIN minutes.
 const STORE_TIMEOUT = Number(process.env.STORE_TIMEOUT_MIN ?? 4) * 60_000;
 const WATCHDOG = Number(process.env.WATCHDOG_MIN ?? 20) * 60_000;
-const LISTING_TIMEOUT = Number(process.env.LISTING_TIMEOUT_MIN ?? 6) * 60_000;
+// A whole model (up to 30 colour/storage pages, each with its full photo gallery) takes 3–8 minutes.
+const LISTING_TIMEOUT = Number(process.env.LISTING_TIMEOUT_MIN ?? 15) * 60_000;
 let lastBeat = Date.now();
 const beat = () => { lastBeat = Date.now(); };
 
@@ -1569,7 +1570,21 @@ function listingFromPage(store) {
     const stop = [...document.querySelectorAll('a[href*="ratings-reviews"]')].map(pageY).sort((a, b) => a - b)[0] ?? 900;
     swatches = [...document.querySelectorAll('a[href*="/p/"][href*="pid="]')]
       .filter(a => pageY(a) < stop)
-      .map(a => ({ href: abs(a.getAttribute('href')), text: (a.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60), pid: pidOf(a.getAttribute('href')) }));
+      .map(a => {
+        const text = (a.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        // A RAM/storage tile: "128 GB + 4 GB ↓14% 17,499 ₹14,999" — its own price and MRP,
+        // the MRP accepted only when it agrees with the discount shown on the same tile.
+        const mem = text.match(/(\d+)\s*(GB|TB)\s*\+\s*(\d+)\s*GB/i);
+        const price = Number((text.match(/₹\s?([\d,]+)/) || [])[1]?.replace(/,/g, '')) || null;
+        const disc = text.match(/(\d{1,2})\s?%\s*([\d,]{3,9})(?![\d,])/);
+        let mrp = null;
+        if (mem && price && disc) {
+          const m = Number(disc[2].replace(/,/g, '')), pct = Number(disc[1]);
+          if (m > price && Math.abs(price / (1 - pct / 100) - m) / m <= 0.02) mrp = m;
+        }
+        return { href: abs(a.getAttribute('href')), text: text.slice(0, 60), pid: pidOf(a.getAttribute('href')),
+          storage: mem ? Number(mem[1]) * (/tb/i.test(mem[2]) ? 1024 : 1) : null, ram: mem ? Number(mem[3]) : null, price, mrp };
+      });
   }
   const h1 = (document.querySelector('h1')?.innerText || '').replace(/\s+/g, ' ').trim();
   return {
@@ -1687,7 +1702,7 @@ async function showcaseImages(page) {
 }
 
 /** Opens one store page and reads photos, price and (Flipkart) the variant swatches. */
-async function readOnePage(context, url, store, name, { specs = false } = {}) {
+async function readOnePage(context, url, store, name, { specs = false, galleries = null } = {}) {
   const page = await context.newPage();
   try {
     await open(page, url);
@@ -1695,7 +1710,13 @@ async function readOnePage(context, url, store, name, { specs = false } = {}) {
     const blocked = await isBlocked(page);
     if (blocked) { await debugDump(page, `listing-${slug(name || url)}`); return { ok: false, error: `store page blocked (${blocked})` }; }
     // Flipkart shows 5 photos and "+14": every photo is only in the full-screen gallery.
-    const gallery = store === 'flipkart' ? await flipkartGallery(page, url).catch(() => []) : [];
+    // Every RAM/storage of one colour has the same photos: open the gallery once per colour.
+    let gallery = [];
+    if (store === 'flipkart') {
+      const colour = await page.evaluate(() => ((document.querySelector('h1')?.innerText || '').match(/\(([^,()]+),/) || [])[1]?.trim().toLowerCase() || '').catch(() => '');
+      if (colour && galleries?.has(colour)) gallery = galleries.get(colour);
+      else { gallery = await flipkartGallery(page, url).catch(() => []); if (colour && gallery.length && galleries) galleries.set(colour, gallery); }
+    }
     // Galleries and the Showcase load as the page scrolls; "Show more" opens the rest of the Showcase.
     for (let i = 0; i < 10; i++) { await page.mouse.wheel(0, 900).catch(() => {}); await sleep(350); }
     await page.evaluate(() => { for (const e of document.querySelectorAll('div,span,button,a')) if (/^(show more|read more|view more)$/i.test((e.innerText || '').trim())) { try { e.click(); } catch { /* ignore */ } } }).catch(() => {});
@@ -1725,7 +1746,9 @@ async function readOnePage(context, url, store, name, { specs = false } = {}) {
  * variant shown on it (each variant page gives its own photos, price and stock).
  */
 async function readListing(context, job) {
-  const first = await readOnePage(context, job.url, job.store, job.name, { specs: true });
+  const galleries = new Map();
+  const first = await readOnePage(context, job.url, job.store, job.name, { specs: true, galleries });
+  beat();
   if (!first.ok) return first;
   const pages = new Map([[first.raw.pid || job.url, first]]);
   const famTitle = familyTitle(first.raw.docTitle || first.raw.title);
@@ -1744,8 +1767,9 @@ async function readListing(context, job) {
       if (!sw.pid || seen.has(sw.pid)) continue;
       seen.add(sw.pid);
       await sleep(600);
-      let r = await readOnePage(context, sw.href, job.store, job.name);
-      if (!r.ok) { await sleep(2500); r = await readOnePage(context, sw.href, job.store, job.name); } // one more try: a variant must not go missing
+      let r = await readOnePage(context, sw.href, job.store, job.name, { galleries });
+      if (!r.ok) { await sleep(2500); r = await readOnePage(context, sw.href, job.store, job.name, { galleries }); } // one more try: a variant must not go missing
+      beat();
       if (!r.ok) { console.log(`    variant page could not be read: ${sw.href}`); continue; }
       const t = familyTitle(r.raw.docTitle || r.raw.title);
       if (t.toLowerCase() !== famTitle.toLowerCase()) { rejected.push(t); continue; }
@@ -1755,7 +1779,15 @@ async function readListing(context, job) {
     }
     if (rejected.length) console.log(`    skipped ${rejected.length} page(s) of other models: ${[...new Set(rejected)].slice(0, 4).join(', ')}`);
   }
-  const variants = [...pages.values()].map(p => ({ ...variantFromPage(p.raw, { price: p.price, mrp: p.mrp, inStock: p.inStock }, job.store), family: familyTitle(p.raw.docTitle || p.raw.title) }));
+  // MRP of each RAM/storage from the tiles (the variant page itself doesn't show its MRP).
+  const tileMrp = new Map();
+  for (const p of pages.values()) for (const sw of p.raw.swatches || []) if (sw.mrp && sw.storage) tileMrp.set(`${sw.storage}/${sw.ram}`, sw.mrp);
+  const variants = [...pages.values()].map(p => {
+    // Flipkart: only the tile MRP (the page's own "MRP" reading picked up other numbers, e.g. ₹1,04,999 on a ₹13,999 phone).
+    const v = variantFromPage(p.raw, { price: p.price, mrp: job.store === 'flipkart' ? null : p.mrp, inStock: p.inStock }, job.store);
+    if (!v.mrp && v.storage) v.mrp = tileMrp.get(`${v.storage}/${v.ram}`) ?? null;
+    return { ...v, family: familyTitle(p.raw.docTitle || p.raw.title) };
+  });
   const base = tidyListing({ ...first.raw, images: first.raw.images }, job.store);
   const showcase = tidyListing({ images: [...pages.values()].flatMap(p => p.raw.showcase) }, job.store, 30).images;
   return { ok: true, title: base.title, family: familyTitle(first.raw.docTitle || first.raw.title), highlights: base.highlights, description: base.description, images: variants[0]?.images ?? base.images, showcase, variants, specs: first.raw.specs || [] };
