@@ -1605,6 +1605,8 @@ function specsFromPage() {
  * full-screen gallery (/full-image-view) with all of them; the page shows only 5.
  */
 async function flipkartGallery(page, url) {
+  await page.waitForSelector('img[src*="/xif0q/"], img[srcset*="/xif0q/"]', { timeout: 10000 }).catch(() => {});
+  await sleep(1500);
   const clicked = await page.evaluate(() => {
     const img = [...document.images].filter(i => /\/xif0q\//.test(i.currentSrc || i.src) && !i.closest('a[href*="/p/"]'))
       .sort((a, b) => b.width * b.height - a.width * a.height)[0];
@@ -1622,6 +1624,7 @@ async function flipkartGallery(page, url) {
     await sleep(2500);
   }
   if (!/\/p\//.test(page.url())) { await open(page, url); await sleep(2000); }
+  console.log(`    gallery: ${photos.length} photo(s)${clicked ? '' : ' (main photo not found)'}`);
   return photos;
 }
 
