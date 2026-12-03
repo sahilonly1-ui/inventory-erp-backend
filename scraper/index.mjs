@@ -47,6 +47,30 @@ const MIN_FREE_MB = Number(process.env.MIN_FREE_MB ?? 1200);
 const freeMb = () => Math.round(os.freemem() / 1048576);
 const memoryLow = () => freeMb() < MIN_FREE_MB;
 
+// ── Watchdog ────────────────────────────────────────────────────────────────
+// A shop page can hang the browser in a way no timeout inside Playwright catches
+// (seen twice on the showroom PC: the scraper stopped mid-batch and never came back).
+// So: every store gets a hard time limit, and in watch mode a watchdog restarts the
+// whole scraper if nothing has moved for WATCHDOG_MIN minutes.
+const STORE_TIMEOUT = Number(process.env.STORE_TIMEOUT_MIN ?? 4) * 60_000;
+const WATCHDOG = Number(process.env.WATCHDOG_MIN ?? 20) * 60_000;
+let lastBeat = Date.now();
+const beat = () => { lastBeat = Date.now(); };
+
+/** scrapeStore with a hard time limit: a store that hangs is closed and left for the next run. */
+async function scrapeStoreTimed(context, job, s) {
+  const hold = {};
+  let timer;
+  const timedOut = new Promise(res => {
+    timer = setTimeout(() => {
+      hold.page?.close().catch(() => {});
+      res({ store: s.store, status: 'error', skipped: true, note: `Timed out after ${Math.round(STORE_TIMEOUT / 60_000)} min — left for the next run` });
+    }, STORE_TIMEOUT);
+  });
+  try { return await Promise.race([scrapeStore(context, job, { ...s, _hold: hold }), timedOut]); }
+  finally { clearTimeout(timer); beat(); }
+}
+
 /** Runs fn over items with at most `limit` running at once, keeping the order of results. */
 async function mapLimit(items, limit, fn) {
   const out = new Array(items.length);
@@ -1055,6 +1079,7 @@ async function scrapeStore(context, job, s) {
   // Pages the admin removed as wrong for this product are never picked again.
   if (Array.isArray(s.rejected) && s.rejected.length && !s._rejSeeded) s = { ...s, _rejSeeded: true, _bads: [...(s._bads || []), ...s.rejected] };
   const page = await context.newPage();
+  if (s._hold) s._hold.page = page;
   const tag = `${s.store}-${slug(job.name)}`;
   try {
     let url = s.url;
@@ -1437,7 +1462,7 @@ async function runJobs(context, jobs, mode, budget = null) {
       const job = jobs[next++];
       const t = Date.now();
       const stores = job.stores.filter(s => !ONLY.length || ONLY.includes(s.store));
-      const results = crossCheck(await mapLimit(stores, STORE_CONCURRENCY, s => scrapeStore(context, job, s)));
+      const results = crossCheck(await mapLimit(stores, STORE_CONCURRENCY, s => scrapeStoreTimed(context, job, s)));
       results.forEach(r => {
         const st = r.skipped ? 'skipped' : r.status;
         if (!r.skipped) breaker.record(r.store, r.status);
@@ -1743,7 +1768,9 @@ async function runListings(getContext) {
   const context = await getContext();
   console.log(`\n${jobs.length} new website listing(s) to read`);
   for (const job of jobs) {
+    beat();
     const r = await withSlot(job.store === 'amazon' ? 'amazon' : job.store, () => readListing(context, job));
+    beat();
     try {
       const res = await api(`/shopify/bot/listing-result/${job.id}`, { method: 'POST', body: JSON.stringify(r) });
       console.log(`• listing ${job.name}: ${r.ok ? `${r.images.length} photo(s)` : r.error} → ${res?.status || 'sent'}${res?.error ? ` (${res.error})` : ''}`);
@@ -1821,6 +1848,16 @@ async function watch() {
   };
   process.on('uncaughtException', recover);
   process.on('unhandledRejection', recover);
+  // Watchdog: nothing has moved for WATCHDOG_MIN minutes — something is stuck for good.
+  // Close Chrome and restart the scraper (the PC's background loop starts it again).
+  setInterval(async () => {
+    if (Date.now() - lastBeat < WATCHDOG) return;
+    console.log(`\n! Scraper stuck for ${Math.round((Date.now() - lastBeat) / 60_000)} min — restarting it`);
+    lastBeat = Date.now();
+    const old = b; b = null;
+    await Promise.race([old?.browser.close().catch(() => {}), sleep(15_000)]);
+    await restartSelf();
+  }, 60_000);
   // While the PC is on, it also keeps every product fresh on schedule: when nothing was
   // asked for, every 15 minutes it takes the products that are due (a home connection
   // gets Amazon and Flipkart pages far more reliably than the cloud). The cloud runs
@@ -1831,6 +1868,7 @@ async function watch() {
   try { os.setPriority(0, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* not allowed — carry on */ }
   let lastUpdateCheck = 0, lowNoted = 0, lastListingPoll = 0;
   for (;;) {
+    beat();
     // Every 10 minutes (and while idle), pick up a newer version of the scraper from the ERP.
     if (Date.now() - lastUpdateCheck > 10 * 60_000) {
       lastUpdateCheck = Date.now();
