@@ -38,6 +38,12 @@ router.get('/bot/scraper-file/:name', botAuth, asyncHandler(async (req, res) => 
   ok(res, { name, content: fs.readFileSync(require('path').join(scraperDir(), name), 'utf8') });
 }));
 
+// The showroom PC says "still here" while it is busy with long work (e.g. reading
+// website listings) so the ERP does not show it as offline in the meantime.
+router.post('/bot/ping', botAuth, asyncHandler(async (req, res) => {
+  if (req.query.worker === 'local') svc.markLocalWorker();
+  ok(res, { ok: true });
+}));
 router.get('/bot/jobs', botAuth, asyncHandler(async (req, res) => {
   if (req.query.worker === 'local') svc.markLocalWorker();
   ok(res, await svc.agentJobs({ limit: Number(req.query.limit) || 100, maxLimit: 300, requestedOnly: req.query.queued === '1' }));

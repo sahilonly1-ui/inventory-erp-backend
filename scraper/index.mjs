@@ -54,6 +54,7 @@ const memoryLow = () => freeMb() < MIN_FREE_MB;
 // whole scraper if nothing has moved for WATCHDOG_MIN minutes.
 const STORE_TIMEOUT = Number(process.env.STORE_TIMEOUT_MIN ?? 4) * 60_000;
 const WATCHDOG = Number(process.env.WATCHDOG_MIN ?? 20) * 60_000;
+const LISTING_TIMEOUT = Number(process.env.LISTING_TIMEOUT_MIN ?? 6) * 60_000;
 let lastBeat = Date.now();
 const beat = () => { lastBeat = Date.now(); };
 
@@ -1769,8 +1770,20 @@ async function runListings(getContext) {
   console.log(`\n${jobs.length} new website listing(s) to read`);
   for (const job of jobs) {
     beat();
-    const r = await withSlot(job.store === 'amazon' ? 'amazon' : job.store, () => readListing(context, job));
+    // Hard limit per listing: a page that hangs is closed and the listing is retried later
+    // (the ERP gives each listing 4 tries), instead of the whole scraper stopping.
+    const before = new Set(context.pages());
+    let timer;
+    const r = await Promise.race([
+      withSlot(job.store === 'amazon' ? 'amazon' : job.store, () => readListing(context, job)),
+      new Promise(res => { timer = setTimeout(() => res({ ok: false, timedOut: true, error: `timed out after ${Math.round(LISTING_TIMEOUT / 60_000)} min` }), LISTING_TIMEOUT); }),
+    ]).finally(() => clearTimeout(timer));
     beat();
+    if (r?.timedOut) {
+      for (const p of context.pages()) if (!before.has(p)) await p.close().catch(() => {});
+      console.log(`  ! listing ${job.name}: ${r.error} — will be tried again`);
+      continue;   // nothing sent: the lease runs out and the ERP hands it out again
+    }
     try {
       const res = await api(`/shopify/bot/listing-result/${job.id}`, { method: 'POST', body: JSON.stringify(r) });
       console.log(`• listing ${job.name}: ${r.ok ? `${r.images.length} photo(s)` : r.error} → ${res?.status || 'sent'}${res?.error ? ` (${res.error})` : ''}`);
@@ -1848,6 +1861,9 @@ async function watch() {
   };
   process.on('uncaughtException', recover);
   process.on('unhandledRejection', recover);
+  // "Still here" to the ERP every 30 s, so a long job (a big batch, website listings)
+  // does not make the scraper look offline.
+  setInterval(() => { api('/price-watch/bot/ping?worker=local', { method: 'POST', body: '{}' }, 0).catch(() => {}); }, 30_000);
   // Watchdog: nothing has moved for WATCHDOG_MIN minutes — something is stuck for good.
   // Close Chrome and restart the scraper (the PC's background loop starts it again).
   setInterval(async () => {
