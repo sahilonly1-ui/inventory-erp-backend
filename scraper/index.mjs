@@ -47,6 +47,32 @@ const MIN_FREE_MB = Number(process.env.MIN_FREE_MB ?? 1200);
 const freeMb = () => Math.round(os.freemem() / 1048576);
 const memoryLow = () => freeMb() < MIN_FREE_MB;
 
+// ── Watchdog ────────────────────────────────────────────────────────────────
+// A shop page can hang the browser in a way no timeout inside Playwright catches
+// (seen twice on the showroom PC: the scraper stopped mid-batch and never came back).
+// So: every store gets a hard time limit, and in watch mode a watchdog restarts the
+// whole scraper if nothing has moved for WATCHDOG_MIN minutes.
+const STORE_TIMEOUT = Number(process.env.STORE_TIMEOUT_MIN ?? 4) * 60_000;
+const WATCHDOG = Number(process.env.WATCHDOG_MIN ?? 20) * 60_000;
+// A whole model (up to 30 colour/storage pages, each with its full photo gallery) takes 3–8 minutes.
+const LISTING_TIMEOUT = Number(process.env.LISTING_TIMEOUT_MIN ?? 15) * 60_000;
+let lastBeat = Date.now();
+const beat = () => { lastBeat = Date.now(); };
+
+/** scrapeStore with a hard time limit: a store that hangs is closed and left for the next run. */
+async function scrapeStoreTimed(context, job, s) {
+  const hold = {};
+  let timer;
+  const timedOut = new Promise(res => {
+    timer = setTimeout(() => {
+      hold.page?.close().catch(() => {});
+      res({ store: s.store, status: 'error', skipped: true, note: `Timed out after ${Math.round(STORE_TIMEOUT / 60_000)} min — left for the next run` });
+    }, STORE_TIMEOUT);
+  });
+  try { return await Promise.race([scrapeStore(context, job, { ...s, _hold: hold }), timedOut]); }
+  finally { clearTimeout(timer); beat(); }
+}
+
 /** Runs fn over items with at most `limit` running at once, keeping the order of results. */
 async function mapLimit(items, limit, fn) {
   const out = new Array(items.length);
@@ -1055,6 +1081,7 @@ async function scrapeStore(context, job, s) {
   // Pages the admin removed as wrong for this product are never picked again.
   if (Array.isArray(s.rejected) && s.rejected.length && !s._rejSeeded) s = { ...s, _rejSeeded: true, _bads: [...(s._bads || []), ...s.rejected] };
   const page = await context.newPage();
+  if (s._hold) s._hold.page = page;
   const tag = `${s.store}-${slug(job.name)}`;
   try {
     let url = s.url;
@@ -1437,7 +1464,7 @@ async function runJobs(context, jobs, mode, budget = null) {
       const job = jobs[next++];
       const t = Date.now();
       const stores = job.stores.filter(s => !ONLY.length || ONLY.includes(s.store));
-      const results = crossCheck(await mapLimit(stores, STORE_CONCURRENCY, s => scrapeStore(context, job, s)));
+      const results = crossCheck(await mapLimit(stores, STORE_CONCURRENCY, s => scrapeStoreTimed(context, job, s)));
       results.forEach(r => {
         const st = r.skipped ? 'skipped' : r.status;
         if (!r.skipped) breaker.record(r.store, r.status);
@@ -1543,7 +1570,21 @@ function listingFromPage(store) {
     const stop = [...document.querySelectorAll('a[href*="ratings-reviews"]')].map(pageY).sort((a, b) => a - b)[0] ?? 900;
     swatches = [...document.querySelectorAll('a[href*="/p/"][href*="pid="]')]
       .filter(a => pageY(a) < stop)
-      .map(a => ({ href: abs(a.getAttribute('href')), text: (a.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 60), pid: pidOf(a.getAttribute('href')) }));
+      .map(a => {
+        const text = (a.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+        // A RAM/storage tile: "128 GB + 4 GB ↓14% 17,499 ₹14,999" — its own price and MRP,
+        // the MRP accepted only when it agrees with the discount shown on the same tile.
+        const mem = text.match(/(\d+)\s*(GB|TB)\s*\+\s*(\d+)\s*GB/i);
+        const price = Number((text.match(/₹\s?([\d,]+)/) || [])[1]?.replace(/,/g, '')) || null;
+        const disc = text.match(/(\d{1,2})\s?%\s*([\d,]{3,9})(?![\d,])/);
+        let mrp = null;
+        if (mem && price && disc) {
+          const m = Number(disc[2].replace(/,/g, '')), pct = Number(disc[1]);
+          if (m > price && Math.abs(price / (1 - pct / 100) - m) / m <= 0.02) mrp = m;
+        }
+        return { href: abs(a.getAttribute('href')), text: text.slice(0, 60), pid: pidOf(a.getAttribute('href')),
+          storage: mem ? Number(mem[1]) * (/tb/i.test(mem[2]) ? 1024 : 1) : null, ram: mem ? Number(mem[3]) : null, price, mrp };
+      });
   }
   const h1 = (document.querySelector('h1')?.innerText || '').replace(/\s+/g, ' ').trim();
   return {
@@ -1661,7 +1702,7 @@ async function showcaseImages(page) {
 }
 
 /** Opens one store page and reads photos, price and (Flipkart) the variant swatches. */
-async function readOnePage(context, url, store, name, { specs = false } = {}) {
+async function readOnePage(context, url, store, name, { specs = false, galleries = null } = {}) {
   const page = await context.newPage();
   try {
     await open(page, url);
@@ -1669,7 +1710,13 @@ async function readOnePage(context, url, store, name, { specs = false } = {}) {
     const blocked = await isBlocked(page);
     if (blocked) { await debugDump(page, `listing-${slug(name || url)}`); return { ok: false, error: `store page blocked (${blocked})` }; }
     // Flipkart shows 5 photos and "+14": every photo is only in the full-screen gallery.
-    const gallery = store === 'flipkart' ? await flipkartGallery(page, url).catch(() => []) : [];
+    // Every RAM/storage of one colour has the same photos: open the gallery once per colour.
+    let gallery = [];
+    if (store === 'flipkart') {
+      const colour = await page.evaluate(() => ((document.querySelector('h1')?.innerText || '').match(/\(([^,()]+),/) || [])[1]?.trim().toLowerCase() || '').catch(() => '');
+      if (colour && galleries?.has(colour)) gallery = galleries.get(colour);
+      else { gallery = await flipkartGallery(page, url).catch(() => []); if (colour && gallery.length && galleries) galleries.set(colour, gallery); }
+    }
     // Galleries and the Showcase load as the page scrolls; "Show more" opens the rest of the Showcase.
     for (let i = 0; i < 10; i++) { await page.mouse.wheel(0, 900).catch(() => {}); await sleep(350); }
     await page.evaluate(() => { for (const e of document.querySelectorAll('div,span,button,a')) if (/^(show more|read more|view more)$/i.test((e.innerText || '').trim())) { try { e.click(); } catch { /* ignore */ } } }).catch(() => {});
@@ -1699,7 +1746,9 @@ async function readOnePage(context, url, store, name, { specs = false } = {}) {
  * variant shown on it (each variant page gives its own photos, price and stock).
  */
 async function readListing(context, job) {
-  const first = await readOnePage(context, job.url, job.store, job.name, { specs: true });
+  const galleries = new Map();
+  const first = await readOnePage(context, job.url, job.store, job.name, { specs: true, galleries });
+  beat();
   if (!first.ok) return first;
   const pages = new Map([[first.raw.pid || job.url, first]]);
   const famTitle = familyTitle(first.raw.docTitle || first.raw.title);
@@ -1718,8 +1767,9 @@ async function readListing(context, job) {
       if (!sw.pid || seen.has(sw.pid)) continue;
       seen.add(sw.pid);
       await sleep(600);
-      let r = await readOnePage(context, sw.href, job.store, job.name);
-      if (!r.ok) { await sleep(2500); r = await readOnePage(context, sw.href, job.store, job.name); } // one more try: a variant must not go missing
+      let r = await readOnePage(context, sw.href, job.store, job.name, { galleries });
+      if (!r.ok) { await sleep(2500); r = await readOnePage(context, sw.href, job.store, job.name, { galleries }); } // one more try: a variant must not go missing
+      beat();
       if (!r.ok) { console.log(`    variant page could not be read: ${sw.href}`); continue; }
       const t = familyTitle(r.raw.docTitle || r.raw.title);
       if (t.toLowerCase() !== famTitle.toLowerCase()) { rejected.push(t); continue; }
@@ -1729,7 +1779,14 @@ async function readListing(context, job) {
     }
     if (rejected.length) console.log(`    skipped ${rejected.length} page(s) of other models: ${[...new Set(rejected)].slice(0, 4).join(', ')}`);
   }
-  const variants = [...pages.values()].map(p => ({ ...variantFromPage(p.raw, { price: p.price, mrp: p.mrp, inStock: p.inStock }, job.store), family: familyTitle(p.raw.docTitle || p.raw.title) }));
+  // MRP of each RAM/storage from the tiles (the variant page itself doesn't show its MRP).
+  const tileMrp = new Map();
+  for (const p of pages.values()) for (const sw of p.raw.swatches || []) if (sw.mrp && sw.storage) tileMrp.set(`${sw.storage}/${sw.ram}`, sw.mrp);
+  const variants = [...pages.values()].map(p => {
+    const v = variantFromPage(p.raw, { price: p.price, mrp: p.mrp, inStock: p.inStock }, job.store);
+    if (!v.mrp && v.storage) v.mrp = tileMrp.get(`${v.storage}/${v.ram}`) ?? null;
+    return { ...v, family: familyTitle(p.raw.docTitle || p.raw.title) };
+  });
   const base = tidyListing({ ...first.raw, images: first.raw.images }, job.store);
   const showcase = tidyListing({ images: [...pages.values()].flatMap(p => p.raw.showcase) }, job.store, 30).images;
   return { ok: true, title: base.title, family: familyTitle(first.raw.docTitle || first.raw.title), highlights: base.highlights, description: base.description, images: variants[0]?.images ?? base.images, showcase, variants, specs: first.raw.specs || [] };
@@ -1743,7 +1800,21 @@ async function runListings(getContext) {
   const context = await getContext();
   console.log(`\n${jobs.length} new website listing(s) to read`);
   for (const job of jobs) {
-    const r = await withSlot(job.store === 'amazon' ? 'amazon' : job.store, () => readListing(context, job));
+    beat();
+    // Hard limit per listing: a page that hangs is closed and the listing is retried later
+    // (the ERP gives each listing 4 tries), instead of the whole scraper stopping.
+    const before = new Set(context.pages());
+    let timer;
+    const r = await Promise.race([
+      withSlot(job.store === 'amazon' ? 'amazon' : job.store, () => readListing(context, job)),
+      new Promise(res => { timer = setTimeout(() => res({ ok: false, timedOut: true, error: `timed out after ${Math.round(LISTING_TIMEOUT / 60_000)} min` }), LISTING_TIMEOUT); }),
+    ]).finally(() => clearTimeout(timer));
+    beat();
+    if (r?.timedOut) {
+      for (const p of context.pages()) if (!before.has(p)) await p.close().catch(() => {});
+      console.log(`  ! listing ${job.name}: ${r.error} — will be tried again`);
+      continue;   // nothing sent: the lease runs out and the ERP hands it out again
+    }
     try {
       const res = await api(`/shopify/bot/listing-result/${job.id}`, { method: 'POST', body: JSON.stringify(r) });
       console.log(`• listing ${job.name}: ${r.ok ? `${r.images.length} photo(s)` : r.error} → ${res?.status || 'sent'}${res?.error ? ` (${res.error})` : ''}`);
@@ -1821,6 +1892,19 @@ async function watch() {
   };
   process.on('uncaughtException', recover);
   process.on('unhandledRejection', recover);
+  // "Still here" to the ERP every 30 s, so a long job (a big batch, website listings)
+  // does not make the scraper look offline.
+  setInterval(() => { api('/price-watch/bot/ping?worker=local', { method: 'POST', body: '{}' }, 0).catch(() => {}); }, 30_000);
+  // Watchdog: nothing has moved for WATCHDOG_MIN minutes — something is stuck for good.
+  // Close Chrome and restart the scraper (the PC's background loop starts it again).
+  setInterval(async () => {
+    if (Date.now() - lastBeat < WATCHDOG) return;
+    console.log(`\n! Scraper stuck for ${Math.round((Date.now() - lastBeat) / 60_000)} min — restarting it`);
+    lastBeat = Date.now();
+    const old = b; b = null;
+    await Promise.race([old?.browser.close().catch(() => {}), sleep(15_000)]);
+    await restartSelf();
+  }, 60_000);
   // While the PC is on, it also keeps every product fresh on schedule: when nothing was
   // asked for, every 15 minutes it takes the products that are due (a home connection
   // gets Amazon and Flipkart pages far more reliably than the cloud). The cloud runs
@@ -1831,6 +1915,7 @@ async function watch() {
   try { os.setPriority(0, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch { /* not allowed — carry on */ }
   let lastUpdateCheck = 0, lowNoted = 0, lastListingPoll = 0;
   for (;;) {
+    beat();
     // Every 10 minutes (and while idle), pick up a newer version of the scraper from the ERP.
     if (Date.now() - lastUpdateCheck > 10 * 60_000) {
       lastUpdateCheck = Date.now();
