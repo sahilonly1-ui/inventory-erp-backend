@@ -21,7 +21,7 @@ import { dispatchScraper } from '../pricewatch/pricewatch.service';
 import { gql } from './client';
 import { getSettings, forgetVariantCache } from './sync.service';
 import { brandKey } from './rules';
-import { specsMetafields, categoryMetafields, seoDescription, type CategoryEntries } from './listing.meta';
+import { specsMetafields, categoryWants, seoDescription, type CategoryEntries, type CategoryWant, type MetaInput } from './listing.meta';
 import { cleanImages, cleanSpecs, listingDescription, showcaseHtml, familyKey, familyName, handleOf, planVariants, tagsFor, taxonomyTerm, PageVariant, memOf, type PlannedVariant } from './listing.rules';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
@@ -160,7 +160,7 @@ export async function botResult(id: string, r: PageResult) {
   const variants: PageVariant[] = rawVariants.slice(0, 60).map(v => ({
     url: String(v?.url ?? '').slice(0, 500), colour: String(v?.colour ?? '').replace(/\s+/g, ' ').trim().slice(0, 40),
     ram: numOrNull(v?.ram), storage: numOrNull(v?.storage), price: numOrNull(v?.price), mrp: numOrNull(v?.mrp),
-    inStock: typeof v?.inStock === 'boolean' ? v.inStock : null, images: cleanImages(Array.isArray(v?.images) ? v.images : [], 10),
+    inStock: typeof v?.inStock === 'boolean' ? v.inStock : null, images: cleanImages(Array.isArray(v?.images) ? v.images : [], 30),
   }));
   // Only the model this listing is for: a page of another model (a "similar products"
   // link the scraper should never have followed) is dropped here as well.
@@ -186,9 +186,9 @@ export async function botResult(id: string, r: PageResult) {
   const page = {
     title: String(r.title ?? '').slice(0, 300),
     family: String(r.family ?? '').slice(0, 200),
-    images: variants.flatMap(v => v.images).slice(0, 40),
+    images: variants.flatMap(v => v.images).slice(0, 200),
     variants,
-    showcase: cleanImages(Array.isArray(r.showcase) ? r.showcase : [], 15),
+    showcase: cleanImages(Array.isArray(r.showcase) ? r.showcase : [], 30),
     specs: cleanSpecs((r as any).specs),
     highlights: (Array.isArray(r.highlights) ? r.highlights : []).map(h => String(h).slice(0, 300)).slice(0, 20),
     description: String(r.description ?? '').slice(0, 4000),
@@ -261,30 +261,95 @@ async function showcaseUrls(shop: string, urls: string[], title: string): Promis
 }
 
 // Category entries the store already has (Colour "Black", OS "Android"…), read once per hour.
-const CATEGORY_TYPES = ['shopify--color-pattern', 'shopify--operating-system', 'shopify--data-network', 'shopify--sim-card-capability',
-  'shopify--cosmetic-condition', 'shopify--connectivity-technology', 'shopify--power-source', 'shopify--charging-interface-type', 'shopify--ingress-protection-ip-rating'];
+const CATEGORY_KEYS = ['color-pattern', 'operating-system', 'data-network', 'sim-card-capability', 'cosmetic-condition', 'connectivity-technology',
+  'power-source', 'charging-interface-type', 'ingress-protection-ip-rating', 'battery-technology', 'removable-storage-formats-supported'];
 let entriesCache: { at: number; shop: string; v: CategoryEntries } | null = null;
 async function categoryEntries(shop: string): Promise<CategoryEntries> {
   if (entriesCache && entriesCache.shop === shop && Date.now() - entriesCache.at < 3_600_000) return entriesCache.v;
   const v: CategoryEntries = {};
-  try {
-    for (const type of CATEGORY_TYPES) {
-      v[type] = [];
-      let after: string | null = null;
-      for (let page = 0; page < 10; page++) {
-        const d: any = await gql(shop, `query($t: String!, $a: String) { metaobjects(type: $t, first: 250, after: $a) { nodes { id displayName } pageInfo { hasNextPage endCursor } } }`, { t: type, a: after });
-        v[type].push(...d.metaobjects.nodes.map((n: any) => ({ id: n.id, label: String(n.displayName ?? '').trim() })));
-        if (!d.metaobjects.pageInfo.hasNextPage) break;
-        after = d.metaobjects.pageInfo.endCursor;
-      }
+  for (const key of CATEGORY_KEYS) {
+    const type = `shopify--${key}`;
+    v[type] = [];
+    let after: string | null = null;
+    for (let page = 0; page < 10; page++) {
+      const d: any = await gql(shop, `query($t: String!, $a: String) { metaobjects(type: $t, first: 250, after: $a) { nodes { id displayName } pageInfo { hasNextPage endCursor } } }`, { t: type, a: after });
+      v[type].push(...d.metaobjects.nodes.map((n: any) => ({ id: n.id, label: String(n.displayName ?? '').trim() })));
+      if (!d.metaobjects.pageInfo.hasNextPage) break;
+      after = d.metaobjects.pageInfo.endCursor;
     }
-  } catch (e: any) { logger.warn({ err: e?.message }, 'Shopify category entries not read — category fields left empty'); return {}; }
+  }
   entriesCache = { at: Date.now(), shop, v };
   return v;
 }
 
+/** Shopify's standard values for the product's category ("Color" → Black, Blue, Green…). */
+const taxCache = new Map<string, Map<string, { id: string; name: string }[]>>();
+async function taxonomyValues(shop: string, categoryGid: string | null) {
+  if (!categoryGid) return new Map<string, { id: string; name: string }[]>();
+  if (taxCache.has(categoryGid)) return taxCache.get(categoryGid)!;
+  const out = new Map<string, { id: string; name: string }[]>();
+  const d: any = await gql(shop, `query($id: ID!) { node(id: $id) { ... on TaxonomyCategory { attributes(first: 60) { nodes { ... on TaxonomyChoiceListAttribute { name values(first: 250) { nodes { id name } } } } } } } }`, { id: categoryGid });
+  for (const a of d.node?.attributes?.nodes ?? []) if (a?.name) out.set(String(a.name).toLowerCase(), a.values.nodes);
+  taxCache.set(categoryGid, out);
+  return out;
+}
+const slugOf = (t: string) => t.toLowerCase().replace(/\+/g, ' plus ').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+const attrFor: Record<string, string> = { 'color-pattern': 'color', 'connectivity-technology': 'connectivity technology', 'power-source': 'power source',
+  'charging-interface-type': 'charging interface type', 'ingress-protection-ip-rating': 'ingress protection (ip) rating' };
+
+/**
+ * Shopify category fields (Colour, OS, Network, SIM…), pointing at the store's entries.
+ * A missing entry with a Shopify standard value (a new colour like "Green") is created
+ * the way Shopify admin creates it. Needs read/write_metaobjects; without them the
+ * fields are left empty and the job says so.
+ */
+async function categoryFields(shop: string, categoryGid: string | null, wants: CategoryWant[], notes: string[]): Promise<MetaInput[]> {
+  let entries: CategoryEntries;
+  try { entries = await categoryEntries(shop); } catch (e: any) {
+    notes.push('Shopify category fields (Colour, OS, Network…) not filled — add read_metaobjects, write_metaobjects to the app and Re-install');
+    logger.warn({ err: e?.message }, 'Shopify category entries not readable');
+    return [];
+  }
+  let tax = new Map<string, { id: string; name: string }[]>();
+  try { tax = await taxonomyValues(shop, categoryGid); } catch (e: any) { logger.warn({ err: e?.message }, 'Shopify taxonomy values not read'); }
+  const out: MetaInput[] = [];
+  const missed: string[] = [];
+  for (const w of wants) {
+    const type = `shopify--${w.key}`;
+    const list = (entries[type] ??= []);
+    const ids: string[] = [];
+    for (const v of w.values) {
+      let hit = list.find(e => e.label.toLowerCase() === v.label.toLowerCase());
+      if (!hit) {
+        const values = tax.get(attrFor[w.key] ?? '') ?? [];
+        const std = values.find(t => t.name.toLowerCase() === (v.base ?? v.label).toLowerCase());
+        if (std) {
+          const fields = w.key === 'color-pattern'
+            ? [{ key: 'label', value: v.label }, ...(v.hex ? [{ key: 'color', value: v.hex }] : []), { key: 'color_taxonomy_reference', value: JSON.stringify([std.id]) },
+               ...((tax.get('pattern') ?? []).find(t => t.name === 'Solid') ? [{ key: 'pattern_taxonomy_reference', value: (tax.get('pattern') ?? []).find(t => t.name === 'Solid')!.id }] : [])]
+            : [{ key: 'label', value: v.label }, { key: 'taxonomy_reference', value: std.id }];
+          try {
+            const r: any = await gql(shop, `mutation($h: MetaobjectHandleInput!, $m: MetaobjectUpsertInput!) { metaobjectUpsert(handle: $h, metaobject: $m) { metaobject { id displayName } userErrors { field message } } }`,
+              { h: { type, handle: slugOf(v.label) }, m: { fields } });
+            const mo = r.metaobjectUpsert.metaobject;
+            if (mo) { hit = { id: mo.id, label: String(mo.displayName ?? v.label) }; list.push(hit); }
+            else logger.warn({ type, label: v.label, errs: r.metaobjectUpsert.userErrors }, 'Shopify category entry not created');
+          } catch (e: any) { logger.warn({ type, label: v.label, err: e?.message }, 'Shopify category entry not created'); }
+        }
+        // A shade the store has no entry for and can't create: use its base colour's entry.
+        if (!hit && v.base) hit = list.find(e => e.label.toLowerCase() === v.base!.toLowerCase());
+      }
+      if (hit) ids.push(hit.id); else missed.push(`${w.key} ${v.label}`);
+    }
+    const uniq = [...new Set(ids)];
+    if (uniq.length) out.push({ namespace: 'shopify', key: w.key, type: 'list.metaobject_reference', value: JSON.stringify(uniq) });
+  }
+  if (missed.length) notes.push(`category values not set: ${missed.slice(0, 6).join(', ')}`);
+  return out;
+}
+
 /** Every product metafield a listing can fill with certainty (filters, category fields). */
-async function listingMetafields(shop: string, i: { category: string | null; title: string; page: any; spec: Record<string, any> | null; variants: PlannedVariant[] }) {
+async function listingMetafields(shop: string, i: { category: string | null; categoryGid: string | null; title: string; page: any; spec: Record<string, any> | null; variants: PlannedVariant[]; notes: string[] }) {
   const labelOf: Record<string, string> = Object.fromEntries((builtInTemplate(i.category ?? '') ?? GENERIC).map(f => [f.key, f.label]));
   const rows: [string, string][] = [
     ...cleanSpecs(i.page.specs).flatMap(g => g.rows),
@@ -294,7 +359,7 @@ async function listingMetafields(shop: string, i: { category: string | null; tit
   const mems = i.variants.map(v => memOf(v.mem));
   return [
     ...specsMetafields({ category: i.category, rows, title: i.title, highlights: i.page.highlights ?? [], mems }),
-    ...categoryMetafields({ category: i.category, rows, title: i.title, colours: [...new Set(i.variants.map(v => v.colour))], entries: await categoryEntries(shop) }),
+    ...await categoryFields(shop, i.categoryGid, categoryWants({ category: i.category, rows, title: i.title, colours: [...new Set(i.variants.map(v => v.colour))] }), i.notes),
   ];
 }
 
@@ -353,9 +418,13 @@ export async function createListing(jobId: string): Promise<string> {
   ];
 
   // Photos: each variant shows its own first photo; the rest of every variant's photos follow in the gallery.
+  // Every photo the store has for each colour (Flipkart: all of the full-screen gallery), grouped colour by colour
+  // in the listing's variant order, the same picture counted once. Store variants left out (no price) give none.
   const variantImages = new Set(variants.map(v => v.image).filter(Boolean) as string[]);
-  // (photos of store variants left out for having no price are not used)
-  const gallery = [...new Set((page.variants ?? []).filter((v: any) => v.price > 0).flatMap((v: any) => v.images ?? []))].filter((u: any) => !variantImages.has(u)).slice(0, 25) as string[];
+  const priced = (page.variants ?? []).filter((v: any) => v.price > 0);
+  const photosOf = (img: string | null) => (img ? priced.find((p: any) => p.images?.[0] === img)?.images ?? [img] : []) as string[];
+  const allPhotos = cleanImages([...variants.flatMap(v => photosOf(v.image)), ...priced.flatMap((p: any) => p.images ?? [])], 200);
+  const gallery = allPhotos.filter(u => !variantImages.has(u));
   const showcase = await showcaseUrls(s.shop, page.showcase ?? [], title);
 
   // Never a second listing with the same address: a product we didn't create there is left alone.
@@ -370,10 +439,11 @@ export async function createListing(jobId: string): Promise<string> {
   }
 
   // The same file object goes in the product's files and on its variant, as Shopify's example does.
-  const fileFor = new Map<string, any>([...variantImages, ...gallery].map((u, i) => [u, { originalSource: u, contentType: 'IMAGE', alt: `${title} ${i + 1}` }]));
+  const categoryGid = (await categoryId(s.shop, category)) ?? null;
+  const fileFor = new Map<string, any>([...new Set([...allPhotos, ...variantImages])].map((u, i) => [u, { originalSource: u, contentType: 'IMAGE', alt: `${title} ${i + 1}` }]));
   const input: any = {
     title, handle, vendor: brand, productType: category ?? undefined,
-    category: (await categoryId(s.shop, category)) ?? undefined,
+    category: categoryGid ?? undefined,
     descriptionHtml: listingDescription({
       highlights: page.highlights ?? [], storeSpecs: cleanSpecs(page.specs), erpSpecs: spec?.specs ?? null,
       labels: Object.fromEntries((builtInTemplate(category ?? '') ?? GENERIC).map(f => [f.key, f.label])),
@@ -382,7 +452,7 @@ export async function createListing(jobId: string): Promise<string> {
       showcaseHtml(showcase, title),
     status: 'ACTIVE',
     seo: { title: title.slice(0, 70), description: seoDescription(title, page.highlights ?? []) },
-    metafields: await listingMetafields(s.shop, { category, title, page, spec: spec?.specs ?? null, variants }),
+    metafields: await listingMetafields(s.shop, { category, categoryGid, title, page, spec: spec?.specs ?? null, variants, notes: plan.notes }),
     tags: [...tagsFor(brand, category, title, variants), 'erp-created'],
     productOptions: options,
     // Shopify needs every variant's photo in the product's files too (it is stored once).

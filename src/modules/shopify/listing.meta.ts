@@ -121,45 +121,63 @@ export function specsMetafields(i: { category: string | null; rows: Row[]; title
 
 /** Store category entries by label (shopify--color-pattern "Black" → its id). */
 export type CategoryEntries = Record<string, { id: string; label: string }[]>;
+/** One Shopify category field to fill: entry labels (a colour also carries its base colour). */
+export interface CategoryWant { key: string; values: { label: string; base?: string; hex?: string }[] }
 
-/** shopify.* category fields, only with entries the store already has (nothing is created). */
-export function categoryMetafields(i: { category: string | null; rows: Row[]; title: string; colours: string[]; entries: CategoryEntries }): MetaInput[] {
+const BASE_COLOURS: [string, string][] = [['Black', '#000000'], ['White', '#FFFFFF'], ['Blue', '#1E5BD8'], ['Green', '#2E8B57'], ['Red', '#D32F2F'], ['Pink', '#F48FB1'],
+  ['Purple', '#7E57C2'], ['Gray', '#808080'], ['Silver', '#C0C0C0'], ['Gold', '#D4AF37'], ['Orange', '#F57C00'], ['Yellow', '#FBC02D'], ['Brown', '#795548'],
+  ['Beige', '#E8DCC4'], ['Navy', '#1A237E'], ['Rose gold', '#B76E79']];
+const SHADES: [RegExp, string][] = [[/\b(grey|gray|graphite|titanium|charcoal|slate|ash)\b/i, 'Gray'], [/\b(teal|aqua|cyan|turquoise|mint|sea|ocean|sky|ice)\b/i, 'Blue'],
+  [/\b(lavender|violet|lilac|magenta)\b/i, 'Purple'], [/\b(cream|ivory|pearl|snow|frost)\b/i, 'White'], [/\b(sage|olive|emerald|jade|lime|forest)\b/i, 'Green'],
+  [/\b(midnight|onyx|obsidian|jet|carbon|night|space)\b/i, 'Black'], [/\b(champagne|sand|desert)\b/i, 'Beige'], [/\b(coral|peach)\b/i, 'Orange'], [/\b(crimson|ruby|wine|maroon)\b/i, 'Red'], [/\brose\b/i, 'Pink']];
+/** Base colour of a marketing colour name: "Midnight Black" → Black, "Mist Blue" → Blue, "Lavender" → Purple. */
+export function baseColour(name: string): { base: string; hex: string } | null {
+  const n = String(name ?? '').replace(/grey/i, 'Gray');
+  const direct = BASE_COLOURS.filter(([b]) => new RegExp(`\\b${b}\\b`, 'i').test(n));
+  const hit = direct.length ? direct[direct.length - 1] : (() => { const s = SHADES.find(([re]) => re.test(n)); return s ? BASE_COLOURS.find(([b]) => b === s[1]) ?? null : null; })();
+  return hit ? { base: hit[0], hex: hit[1] } : null;
+}
+
+/** Shopify category fields a listing should carry, as entry labels (resolved / created by the service). */
+export function categoryWants(i: { category: string | null; rows: Row[]; title: string; colours: string[] }): CategoryWant[] {
   const f = finder(i.rows);
   const all = i.rows.map(([k, v]) => `${k} ${v}`).join(' | ') + ' | ' + i.title;
-  const out: MetaInput[] = [];
-  const pick = (type: string, labels: string[]) => {
-    const list = i.entries[type] ?? [];
-    const ids = [...new Set(labels.map(l => list.find(e => e.label.toLowerCase() === l.toLowerCase())?.id).filter(Boolean) as string[])];
-    return ids;
+  const out: CategoryWant[] = [];
+  const put = (key: string, labels: (string | null | undefined | false)[]) => {
+    const v = [...new Set(labels.filter(Boolean) as string[])];
+    if (v.length) out.push({ key, values: v.map(label => ({ label })) });
   };
-  const put = (key: string, type: string, labels: string[]) => {
-    const ids = pick(type, labels);
-    if (ids.length) out.push({ namespace: 'shopify', key, type: 'list.metaobject_reference', value: JSON.stringify(ids) });
-  };
-  // Colours: the exact store name if it exists, else its plain colour word ("Midnight Black" → Black).
-  const BASE = ['Black', 'White', 'Blue', 'Green', 'Red', 'Pink', 'Purple', 'Grey', 'Silver', 'Gold', 'Orange', 'Yellow', 'Brown', 'Beige', 'Teal', 'Lavender'];
-  const colourLabels = i.colours.flatMap(c => {
-    const exact = (i.entries['shopify--color-pattern'] ?? []).find(e => e.label.toLowerCase() === c.toLowerCase());
-    if (exact) return [exact.label];
-    const base = BASE.find(b => new RegExp(`\\b${b}\\b`, 'i').test(c.replace(/gray/i, 'Grey')));
-    return base ? [base] : [];
-  });
-  put('color-pattern', 'shopify--color-pattern', colourLabels);
-  put('cosmetic-condition', 'shopify--cosmetic-condition', ['New']);
+  const colours = [...new Set(i.colours.map(clean).filter(c => c && c !== 'Standard'))]
+    .map(c => ({ label: c, b: baseColour(c) })).filter(c => c.b).map(c => ({ label: c.label, base: c.b!.base, hex: c.b!.hex }));
+  if (colours.length) out.push({ key: 'color-pattern', values: colours });
+  put('cosmetic-condition', ['New']);
   if (isPhone(i.category)) {
     const os = f(/^operating system$/i, /^os$/i) ?? '';
-    put('operating-system', 'shopify--operating-system', [/ios/i.test(os) ? 'iOS' : /android/i.test(os) ? 'Android' : '']);
+    put('operating-system', [/\bios\b/i.test(os) ? 'iOS' : /android/i.test(os) ? 'Android' : null]);
     const net = (f(/supported networks/i) ?? '') + ' ' + (f(/network type/i) ?? '') + ' ' + i.title;
-    put('data-network', 'shopify--data-network', [/\b5G\b/.test(net) ? '5G' : '', /\b4G\b|volte/i.test(net) ? '4G' : '', /\bLTE\b/i.test(net) ? 'LTE' : '']);
-    if (/dual/i.test(f(/^sim type$/i) ?? '')) put('sim-card-capability', 'shopify--sim-card-capability', ['Dual']);
-    put('power-source', 'shopify--power-source', ['Rechargeable']);
+    put('data-network', [/\b5G\b/.test(net) && '5G', /\b4G\b|volte/i.test(net) && '4G', /\bLTE\b|volte/i.test(net) && 'LTE', /\b3G\b/.test(net) && '3G']);
+    const sim = f(/^sim type$/i) ?? '';
+    put('sim-card-capability', [/dual/i.test(sim) ? 'Dual' : /single/i.test(sim) ? 'Single' : null]);
+    put('power-source', ['Rechargeable']);
+    const bt = f(/^battery type$/i) ?? '';
+    put('battery-technology', [/poly/i.test(bt) ? 'Lithium-ion polymer (LiPo)' : /ion|li-?ion|lithium/i.test(bt) ? 'Lithium-ion (Li-ion)' : null]);
+    const exp = f(/^expandable storage$/i, /memory card slot type/i, /memory card supported/i);
+    put('removable-storage-formats-supported', [exp && !/^no|not supported/i.test(exp) ? 'microSD' : null]);
   }
-  const conn = [/bluetooth/i.test(all) ? 'Bluetooth' : '', /\bwi-?fi\b/i.test(all) ? 'Wi-Fi' : '', /\bnfc\b/i.test(all) ? 'NFC' : '', /\busb\b|type[- ]?c/i.test(all) ? 'USB' : ''];
-  put('connectivity-technology', 'shopify--connectivity-technology', conn);
-  if (/type[- ]?c/i.test(all)) put('charging-interface-type', 'shopify--charging-interface-type', ['USB type-C']);
-  const ip = all.match(/\bIP(X?\d{1,2})\b/i);
-  if (ip) put('ingress-protection-ip-rating', 'shopify--ingress-protection-ip-rating', [`IP${ip[1].toUpperCase()}`]);
+  put('connectivity-technology', [/bluetooth/i.test(all) && 'Bluetooth', /\bwi-?fi\b/i.test(all) && 'Wi-Fi', /\bnfc\b/i.test(all) && 'NFC', /\busb\b|type[- ]?c/i.test(all) && 'USB', /\bgps\b/i.test(all) && 'GPS']);
+  if (/type[- ]?c/i.test(all)) put('charging-interface-type', ['USB type-C']);
+  const ip = all.match(/\bIP(X?\d{1,2}K?)\b/i);
+  if (ip) put('ingress-protection-ip-rating', [`IP${ip[1].toUpperCase()}`]);
   return out;
+}
+
+/** Turns wants into metafields with entries the store already has (used when entries can't be created). */
+export function categoryMetafields(i: { category: string | null; rows: Row[]; title: string; colours: string[]; entries: CategoryEntries }): MetaInput[] {
+  return categoryWants(i).flatMap(w => {
+    const list = i.entries[`shopify--${w.key}`] ?? [];
+    const ids = [...new Set(w.values.map(v => (list.find(e => e.label.toLowerCase() === v.label.toLowerCase()) ?? (v.base ? list.find(e => e.label.toLowerCase() === v.base!.toLowerCase()) : undefined))?.id).filter(Boolean) as string[])];
+    return ids.length ? [{ namespace: 'shopify', key: w.key, type: 'list.metaobject_reference', value: JSON.stringify(ids) }] : [];
+  });
 }
 
 /** SEO description from the key features (≤160 characters, whole phrases). */

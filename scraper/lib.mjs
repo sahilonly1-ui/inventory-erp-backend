@@ -1060,7 +1060,7 @@ export function variantFromPage(raw, price, store) {
       colour = rest.split('-').filter(Boolean).map(w => w[0].toUpperCase() + w.slice(1)).join(' ');
     } catch { /* none */ }
   }
-  const images = tidyListing({ images: raw?.images || [] }, store, 10).images;
+  const images = tidyListing({ images: raw?.images || [] }, store, 30).images;
   return { url: raw?.url || '', pid: raw?.pid || '', colour, ram, storage, price: price?.price ?? null, mrp: price?.mrp ?? null, inStock: price?.inStock ?? null, images };
 }
 

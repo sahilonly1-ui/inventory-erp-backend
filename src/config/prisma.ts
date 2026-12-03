@@ -39,6 +39,10 @@ export const prisma: PrismaClient = new Proxy(base, {
 
 export const inTransaction = () => txContext.getStore() !== undefined;
 
+/** Runs fn with no transaction attached: for timers and background work started inside one
+ * (they would otherwise keep using a transaction that has already been committed). */
+export const outsideTransaction = <T>(fn: () => T): T => txContext.exit(fn);
+
 export async function inOneTransaction<T>(fn: () => Promise<T>, opts: { timeout?: number; maxWait?: number } = {}): Promise<T> {
   if (txContext.getStore()) return fn();
   return base.$transaction(async (tx) => txContext.run(tx, fn), { timeout: opts.timeout ?? 180_000, maxWait: opts.maxWait ?? 20_000 });

@@ -14,7 +14,7 @@
  *    stops the others.
  */
 import crypto from 'crypto';
-import { prisma } from '../../config/prisma';
+import { prisma, outsideTransaction } from '../../config/prisma';
 import { logger } from '../../config/logger';
 import { sellableStockSql } from '../../common/sellableStock';
 import { STORE_KEYS } from '../pricewatch/stores';
@@ -591,7 +591,9 @@ let dirtyTimer: NodeJS.Timeout | null = null;
 
 function schedulePush() {
   if (dirtyTimer) return;
-  dirtyTimer = setTimeout(async () => {
+  // Often called from inside a Stock In/Out transaction: the timer must not inherit it
+  // ("Transaction already closed" — the instant sync then failed and waited for the 3-minute run).
+  dirtyTimer = outsideTransaction(() => setTimeout(async () => {
     dirtyTimer = null;
     const all = dirtyAll; const ids = [...dirty];
     dirtyAll = false; dirty.clear();
@@ -600,7 +602,7 @@ function schedulePush() {
       if (s.mode !== 'live' || !s.stock || !s.shop || !s.locationId) return;
       await run({ dry: false, stock: true, price: false, productIds: all ? undefined : ids, trigger: 'stock-change' });
     } catch (e: any) { logger.error({ err: e?.message }, 'Shopify instant stock sync failed'); }
-  }, 15_000);
+  }, 15_000));
 }
 
 /** A stock movement in the ERP: push that product to Shopify within ~15 seconds. */

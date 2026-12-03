@@ -15,9 +15,12 @@ export const SHOPIFY_SCOPES = [
   'read_inventory', 'write_inventory', 'read_locations',
   'read_orders', 'read_publications', 'write_publications',
   'write_files', // optional: copies Showcase pictures into Shopify Files
+  'read_metaobjects', 'write_metaobjects', // optional: fills Shopify category fields (Colour, OS, Network…) of new listings
 ].join(',');
-/** Scopes the sync cannot work without (write_files only improves new listings). */
-export const REQUIRED_SCOPES = SHOPIFY_SCOPES.split(',').filter(s => s !== 'write_files');
+/** Scopes that only improve new listings; the sync works without them. */
+export const OPTIONAL_SCOPES = ['write_files', 'read_metaobjects', 'write_metaobjects'];
+/** Scopes the sync cannot work without. */
+export const REQUIRED_SCOPES = SHOPIFY_SCOPES.split(',').filter(s => !OPTIONAL_SCOPES.includes(s));
 const REDIRECT_URI = process.env.SHOPIFY_REDIRECT_URI || 'https://inventory-erp-backend-iplr.onrender.com/auth/callback';
 const secret = () => process.env.SHOPIFY_API_SECRET ?? '';
 

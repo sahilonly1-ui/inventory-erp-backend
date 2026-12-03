@@ -870,17 +870,9 @@ function readPage(store) {
       if (m) res.mrp = m.v;
     }
   }
-  // Flipkart's new layout shows the MRP as a plain number beside the discount: "↓14%  17,499  ₹14,999"
-  // (no ₹ sign, no strike-through). Accepted only when it agrees with the discount shown.
-  if (res.price && !res.mrp && store === 'flipkart') {
-    const body = (document.body?.innerText || '').slice(0, 6000);
-    for (const m of body.matchAll(/(?:↓\s?)?(\d{1,2})\s?%\s*(?:off)?\s*\n?\s*₹?\s?([\d,]{3,9})(?![\d,])/gi)) {
-      const pct = Number(m[1]), mrp = num(m[2]);
-      if (!(pct > 0 && mrp > res.price)) continue;
-      const expected = res.price / (1 - pct / 100);
-      if (Math.abs(expected - mrp) / mrp <= 0.02) { res.mrp = mrp; break; }
-    }
-  }
+  // Flipkart's MRP is not read from the page: the "↓14%  17,499" pairs near the price belong to
+  // the OTHER RAM/storage swatches, and reading them gave wrong MRPs (₹1,59,999 on a ₹13,999 phone).
+  // New listings take the MRP from the Product Master instead.
   // "₹4,602.86/mo with low-cost EMI … or ₹55,999" (Google Store): the full price follows "or".
   if (!res.price && store === 'official') {
     const m = (document.body?.innerText || '').match(/\/mo\.?[^₹]{0,120}?\bor\s*₹\s?([\d,]+(?:\.\d{1,2})?)/i);
@@ -1504,8 +1496,11 @@ function listingFromPage(store) {
     const li = document.querySelector('#landingImage, #imgBlkFront');
     add(images, li?.getAttribute('data-old-hires'));
     try { Object.keys(JSON.parse(li?.getAttribute('data-a-dynamic-image') || '{}')).forEach(u => add(images, u)); } catch { /* none */ }
+    // Every photo of the selected colour, full size (the page shows thumbnails of only some).
+    const m = document.documentElement.innerHTML.match(/'colorImages':\s*\{\s*'initial':\s*(\[[\s\S]*?\])\s*\}/);
+    if (m) { try { JSON.parse(m[1]).forEach(x => add(images, x.hiRes || x.large)); } catch { /* page changed */ } }
     document.querySelectorAll('#altImages img, #imageBlock img').forEach(i => add(images, bestOf(i)));
-    document.querySelectorAll('#aplus img, #aplus_feature_div img, #productDescription img').forEach(i => add(showcase, bestOf(i)));
+    document.querySelectorAll('#aplus img, #aplus_feature_div img, #aplusBrandStory_feature_div img, #productDescription img').forEach(i => add(showcase, i.getAttribute('data-src') || bestOf(i)));
   } else if (store === 'flipkart') {
     for (const img of document.querySelectorAll('img')) {
       const src = bestOf(img) || '';
@@ -1597,6 +1592,74 @@ function specsFromPage() {
   return out.slice(0, 20);
 }
 
+/**
+ * Every photo of the product on Flipkart: clicking the main photo opens the
+ * full-screen gallery (/full-image-view) with all of them; the page shows only 5.
+ */
+async function flipkartGallery(page, url) {
+  await page.waitForSelector('img[src*="/xif0q/"], img[srcset*="/xif0q/"]', { timeout: 10000 }).catch(() => {});
+  await sleep(1500);
+  const clicked = await page.evaluate(() => {
+    const img = [...document.images].filter(i => /\/xif0q\//.test(i.currentSrc || i.src) && !i.closest('a[href*="/p/"]'))
+      .sort((a, b) => b.width * b.height - a.width * a.height)[0];
+    if (!img) return false;
+    img.click(); return true;
+  });
+  if (!clicked) return [];
+  await page.waitForURL(/full-image-view/, { timeout: 8000 }).catch(() => {});
+  await sleep(1500);
+  let photos = [];
+  if (/full-image-view/.test(page.url())) {
+    photos = await page.evaluate(() => [...new Set([...document.images].map(i => i.currentSrc || i.src || '')
+      .filter(s => /rukminim\d*\.flixcart\.com\/image\/\d+\/\d+\/xif0q\//.test(s) && !/cms-|promos/.test(s)))]);
+    await page.goBack({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+    await sleep(2500);
+  }
+  if (!/\/p\//.test(page.url())) { await open(page, url); await sleep(2000); }
+  console.log(`    gallery: ${photos.length} photo(s)${clicked ? '' : ' (main photo not found)'}`);
+  return photos;
+}
+
+/**
+ * Opens the "Showcase" tab when the product has one and steps through its carousel
+ * (one picture is shown at a time; the next arrow sits at its right edge).
+ * Returns every Showcase picture seen.
+ */
+async function openShowcase(page) {
+  const ok = await page.evaluate(() => {
+    const e = [...document.querySelectorAll('div,span,a,button')].filter(x => x.childElementCount === 0 && (x.innerText || '').trim() === 'Showcase').pop();
+    if (!e) return false;
+    e.scrollIntoView(); (e.closest('a,button,[role=button]') || e).click(); return true;
+  });
+  if (!ok) return [];
+  await sleep(2500);
+  const seen = new Set(await showcaseImages(page).catch(() => []));
+  for (let k = 0, idle = 0; k < 30 && idle < 3; k++) {
+    const moved = await page.evaluate(() => {
+      const img = [...document.images].find(i => /cms-rpd/.test(i.currentSrc || i.src || i.srcset));
+      if (!img) return false;
+      const r = img.getBoundingClientRect();
+      const next = [...document.querySelectorAll('div,button,span')].filter(e => {
+        const b = e.getBoundingClientRect();
+        return b.width > 10 && b.width < 60 && b.height > 10 && b.height < 60 && b.top > r.top - 40 && b.bottom < r.bottom + 60 && b.left > r.right - 120;
+      }).pop();
+      if (!next) return false;
+      next.click(); return true;
+    }).catch(() => false);
+    if (!moved) break;
+    await sleep(900);
+    const before = seen.size;
+    for (const u of await showcaseImages(page).catch(() => [])) seen.add(u);
+    idle = seen.size === before ? idle + 1 : 0;
+  }
+  return [...seen];
+}
+
+/** Showcase pictures anywhere in the page's code (some are not on screen yet). */
+async function showcaseImages(page) {
+  return page.evaluate(() => [...new Set((document.documentElement.innerHTML.match(/https?:\/\/rukminim\d*\.flixcart\.com\/image\/\d+\/\d+\/cms-rpd-img\/[^"'\s\\)?]+/g) || []))]);
+}
+
 /** Opens one store page and reads photos, price and (Flipkart) the variant swatches. */
 async function readOnePage(context, url, store, name, { specs = false } = {}) {
   const page = await context.newPage();
@@ -1605,11 +1668,17 @@ async function readOnePage(context, url, store, name, { specs = false } = {}) {
     if (/amazon\./.test(url)) await passInterstitial(page, url).catch(() => {});
     const blocked = await isBlocked(page);
     if (blocked) { await debugDump(page, `listing-${slug(name || url)}`); return { ok: false, error: `store page blocked (${blocked})` }; }
+    // Flipkart shows 5 photos and "+14": every photo is only in the full-screen gallery.
+    const gallery = store === 'flipkart' ? await flipkartGallery(page, url).catch(() => []) : [];
     // Galleries and the Showcase load as the page scrolls; "Show more" opens the rest of the Showcase.
     for (let i = 0; i < 10; i++) { await page.mouse.wheel(0, 900).catch(() => {}); await sleep(350); }
     await page.evaluate(() => { for (const e of document.querySelectorAll('div,span,button,a')) if (/^(show more|read more|view more)$/i.test((e.innerText || '').trim())) { try { e.click(); } catch { /* ignore */ } } }).catch(() => {});
     for (let i = 0; i < 8; i++) { await page.mouse.wheel(0, 900).catch(() => {}); await sleep(300); }
+    // The Showcase tab (Flipkart) holds the brand's description pictures.
+    const showcaseSeen = store === 'flipkart' && specs ? await openShowcase(page).catch(() => []) : [];   // same Showcase on every variant: read it once
     const raw = await page.evaluate(listingFromPage, store);
+    if (gallery.length >= raw.images.length) raw.images = gallery;
+    if (store === 'flipkart') raw.showcase = [...new Set([...raw.showcase, ...showcaseSeen, ...(await showcaseImages(page).catch(() => []))])];
     const priced = await page.evaluate(readPage, store).catch(() => ({}));
     if (specs) {
       // Open "All details" → "Specifications" so the sections are on screen, then read them.
@@ -1662,7 +1731,7 @@ async function readListing(context, job) {
   }
   const variants = [...pages.values()].map(p => ({ ...variantFromPage(p.raw, { price: p.price, mrp: p.mrp, inStock: p.inStock }, job.store), family: familyTitle(p.raw.docTitle || p.raw.title) }));
   const base = tidyListing({ ...first.raw, images: first.raw.images }, job.store);
-  const showcase = tidyListing({ images: [...pages.values()].flatMap(p => p.raw.showcase) }, job.store, 15).images;
+  const showcase = tidyListing({ images: [...pages.values()].flatMap(p => p.raw.showcase) }, job.store, 30).images;
   return { ok: true, title: base.title, family: familyTitle(first.raw.docTitle || first.raw.title), highlights: base.highlights, description: base.description, images: variants[0]?.images ?? base.images, showcase, variants, specs: first.raw.specs || [] };
 }
 
@@ -1892,7 +1961,7 @@ function report(perStore) {
   }
 }
 
-export { launch, scrapeStore, amazonSoppOffers, readPage, pickMemoryVariant, findViaSitemap, crossCheck, runJobs, breaker, debugDump, pruneDebugFolder, readListing };
+export { open as openPage, launch, scrapeStore, amazonSoppOffers, readPage, pickMemoryVariant, findViaSitemap, crossCheck, runJobs, breaker, debugDump, pruneDebugFolder, readListing };
 // Run when started directly (`node index.mjs`), not when imported by tests.
 // fileURLToPath handles Windows paths ("C:\\…") and spaces correctly.
 const isMain = (() => {

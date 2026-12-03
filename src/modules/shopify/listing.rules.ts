@@ -238,6 +238,8 @@ export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours
   };
   // Compare-at = MRP, shown on every variant (equal to the price when there's no discount).
   const mrpFor = (mrp: number | null, price: number) => (mrp && Math.round(mrp) >= price ? Math.round(mrp) : null);
+  // A store-page MRP is only believed when it looks like one (at most 60% above the price).
+  const pageMrp = (p: PageVariant | null) => (p?.mrp && p.price && p.mrp >= p.price && p.mrp <= p.price * 1.6 ? p.mrp : null);
   for (const e of erp) {
     const em = memOf(e.model), ec = colourOf(e.model);
     let best = -1, bestScore = 0;
@@ -252,7 +254,7 @@ export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours
     if (pv) used.add(best);
     const pagePrice = pv?.price && pv.price > 0 ? { price: pv.price, status: 'ok', ageHours: 0 } : null;
     const src = pagePrice ?? e.marketPrice ?? null;
-    const mrp = (e.mrp && e.mrp > 0 ? e.mrp : null) ?? erpMrpOf(em.ram, em.storage) ?? (pv?.mrp && pv.mrp > 0 ? pv.mrp : null);
+    const mrp = (e.mrp && e.mrp > 0 ? e.mrp : null) ?? erpMrpOf(em.ram, em.storage) ?? pageMrp(pv);
     const pr = newListingPrice({ price: src?.price ?? null, status: src?.status ?? null, ageHours: src?.ageHours ?? null, maxAgeHours, mrp, cost: e.cost });
     if (pr.ok === false) return { ok: false, reason: `${e.model}: ${pr.reason}` };
     out.push({
@@ -266,7 +268,7 @@ export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours
   page.forEach((p, i) => {
     if (used.has(i)) return;
     if (!(p.price && p.price > 0)) { notes.push(`${p.colour || '?'} ${memLabel(p.ram, p.storage)}: no price on the store — left out`); return; }
-    const mrp = erpMrpOf(p.ram, p.storage) ?? (p.mrp && p.mrp > 0 ? p.mrp : null);
+    const mrp = erpMrpOf(p.ram, p.storage) ?? pageMrp(p);
     out.push({
       erpId: null, mem: memLabel(p.ram, p.storage), colour: p.colour || 'Standard', price: Math.round(p.price),
       compareAt: mrpFor(mrp, Math.round(p.price)),
