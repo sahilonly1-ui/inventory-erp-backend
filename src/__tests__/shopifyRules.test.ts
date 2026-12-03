@@ -1,3 +1,4 @@
+import * as M from '../modules/shopify/listing.meta';
 /** Run: npx ts-node --transpile-only src/__tests__/shopifyRules.test.ts */
 import { websiteQuantity, decidePrice, compareAtFor, brandKey, PriceInput } from '../modules/shopify/rules';
 import { suggest, isExact, norm, VariantLite } from '../modules/shopify/match';
@@ -117,6 +118,19 @@ check('plan: unsafe ERP price stops the listing', L.planVariants([{ ...erp[0], m
 check('plan: ERP product not on the page still listed (Market Prices price)', (() => { const r = L.planVariants([{ id: 'e2', model: 'Ai+ Nova 2 5G 8/256GB (Gold)', ean: null, mrp: 20000, cost: 15000, stock: 2, marketPrice: { price: 17999, status: 'ok', ageHours: 3 } }], page, 36); const g = r.ok && r.variants.find((v: any) => v.erpId === 'e2'); return !!g && g.colour === 'Gold' && g.price === 17999 && g.qty === 2; })(), true);
 check('MRP for a colour not in the ERP comes from the Product Master of the same RAM/storage', plan.ok && plan.variants.map((v: any) => [v.colour, v.mem, v.compareAt]), [['Black', '4 GB RAM + 64 GB', null], ['Blue', '4 GB RAM + 64 GB', null], ['Blue', '6 GB RAM + 128 GB', 17999]]);
 check('… so Pink 6/128 (not in ERP) shows the ERP MRP', (() => { const r = L.planVariants(erp, [...page.slice(0, 3), pv('Pink', 6, 128, 14999)], 36); return r.ok && r.variants.find((v: any) => v.colour === 'Pink')?.compareAt; })(), 17999);
+const plan2 = L.planVariants(erp, [...page.slice(0, 3).map((p: any) => ({ ...p, mrp: p.storage === 64 ? 16999 : null })), pv('Pink', 6, 128, 14999)], 36, 'Ai+ Nova 2 5G');
+check('every variant has a SKU in the ERP style (even sold-out ones)', plan2.ok && plan2.variants.map((v: any) => v.sku), ['Ai+ Nova 2 5G 4/64GB (Black)', 'Ai+ Nova 2 5G 4/64GB (Blue)', 'Ai+ Nova 2 5G 6/128GB (Blue)', 'Ai+ Nova 2 5G 6/128GB (Pink)']);
+check('every variant has its MRP as compare-at (store MRP when the ERP has none)', plan2.ok && plan2.variants.map((v: any) => v.compareAt), [16999, 16999, 17999, 17999]);
+check('missing MRP is reported', plan.ok && plan.notes.some((n: string) => /no MRP/.test(n)), true);
+check('SKU without RAM', M.skuFor('Apple iPhone 15', null, 128, 'Black'), 'Apple iPhone 15 (128GB, Black)');
+const metaRows: [string, string][] = [['Display Size', '17.13 cm (6.745 inch)'], ['Display Type', 'HD+ IPS LCD'], ['Operating System', 'Android 15'], ['Processor Brand', 'Unisoc'], ['Primary Camera', '50MP + 0.08MP'], ['Secondary Camera', '8MP'], ['Battery Capacity', '5000 mAh'], ['Network Type', '5G, 4G VoLTE'], ['SIM Type', 'Dual Sim'], ['Expandable Storage', '1 TB'], ['Audio Jack', '3.5 mm']];
+const sm = Object.fromEntries(M.specsMetafields({ category: 'Smartphone', rows: metaRows, title: 'Ai+ Nova 2 5G', highlights: ['IP54 splash proof'], mems: [{ ram: 4, storage: 64 }, { ram: 6, storage: 128 }] }).map((m: any) => [m.key, m.value]));
+check('specs filters filled from store page', [sm.ram, sm.storage, sm.screen_size, sm.display_type, sm.os, sm.processor, sm.rear_camera_setup, sm.rear_camera, sm.front_camera, sm.battery, sm.network, sm.water_resistance, sm.expandable_storage, sm.headphone_jack],
+  ['["4 GB","6 GB"]', '["64 GB","128 GB"]', '6.5 - 6.7 inch', 'LCD', 'Android 15', 'Unisoc', 'Dual Camera', '50 MP', '8 MP', '5000 - 5999 mAh', '5G', 'IP54', 'Yes', 'Yes']);
+const ent = { 'shopify--color-pattern': [{ id: 'c1', label: 'Black' }, { id: 'c2', label: 'Mist Blue' }], 'shopify--operating-system': [{ id: 'o1', label: 'Android' }], 'shopify--data-network': [{ id: 'n5', label: '5G' }, { id: 'n4', label: '4G' }], 'shopify--sim-card-capability': [{ id: 's2', label: 'Dual' }], 'shopify--cosmetic-condition': [{ id: 'new', label: 'New' }] };
+const cm = Object.fromEntries(M.categoryMetafields({ category: 'Smartphone', rows: metaRows, title: 'Ai+ Nova 2 5G', colours: ['Midnight Black', 'Mist Blue', 'Gold'], entries: ent }).map((m: any) => [m.key, JSON.parse(m.value)]));
+check('category fields use only existing store entries', cm, { 'color-pattern': ['c1', 'c2'], 'cosmetic-condition': ['new'], 'operating-system': ['o1'], 'data-network': ['n5', 'n4'], 'sim-card-capability': ['s2'] });
+check('SEO description ≤160', M.seoDescription('Ai+ Nova 2 5G', ['6000 mAh Battery', '50MP Camera', '4 GB RAM | 64 GB ROM']).length <= 160, true);
 check('spec labels readable', [L.specLabel('ramStorage'), L.specLabel('os'), L.specLabel('frontCamera'), L.specLabel('Display')], ['RAM & Storage', 'OS', 'Front Camera', 'Display']);
 check('RAM/storage row left out when several variants', /RAM/.test(L.descriptionHtml([], { ramStorage: '4GB RAM, 64GB', display: '6.7' }, '', { manyVariants: true })), false);
 const storeSpecs = L.cleanSpecs([{ group: 'Display Features', rows: [['Display Size', '17.13 cm (6.745 inch)'], ['Price', '₹13,999']] }, { group: 'Memory & Storage Features', rows: [['Internal Storage', '64 GB'], ['RAM', '4 GB'], ['Expandable Storage', '1 TB']] }, { group: 'General', rows: [['Color', 'Black'], ['Model Name', 'Nova 2 5G']] }]);

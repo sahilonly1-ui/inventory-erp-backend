@@ -870,6 +870,17 @@ function readPage(store) {
       if (m) res.mrp = m.v;
     }
   }
+  // Flipkart's new layout shows the MRP as a plain number beside the discount: "↓14%  17,499  ₹14,999"
+  // (no ₹ sign, no strike-through). Accepted only when it agrees with the discount shown.
+  if (res.price && !res.mrp && store === 'flipkart') {
+    const body = (document.body?.innerText || '').slice(0, 6000);
+    for (const m of body.matchAll(/(?:↓\s?)?(\d{1,2})\s?%\s*(?:off)?\s*\n?\s*₹?\s?([\d,]{3,9})(?![\d,])/gi)) {
+      const pct = Number(m[1]), mrp = num(m[2]);
+      if (!(pct > 0 && mrp > res.price)) continue;
+      const expected = res.price / (1 - pct / 100);
+      if (Math.abs(expected - mrp) / mrp <= 0.02) { res.mrp = mrp; break; }
+    }
+  }
   // "₹4,602.86/mo with low-cost EMI … or ₹55,999" (Google Store): the full price follows "or".
   if (!res.price && store === 'official') {
     const m = (document.body?.innerText || '').match(/\/mo\.?[^₹]{0,120}?\bor\s*₹\s?([\d,]+(?:\.\d{1,2})?)/i);

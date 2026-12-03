@@ -1,6 +1,7 @@
 /**
  * Pure helpers for building a new website listing (tested in src/__tests__/shopifyRules.test.ts).
  */
+import { skuFor } from './listing.meta';
 
 const clean = (s: string) => String(s ?? '').replace(/[ ​-‍﻿]/g, ' ').replace(/\s+/g, ' ').trim();
 
@@ -223,11 +224,20 @@ export interface PlannedVariant { erpId: string | null; mem: string; colour: str
  * price safety checks; the rest are listed at the store's price with 0 stock
  * (shown "sold out"). ERP products the store page doesn't show are still listed.
  */
-export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours: number):
+export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours: number, title = ''):
   { ok: true; variants: PlannedVariant[]; notes: string[] } | { ok: false; reason: string } {
   const notes: string[] = [];
   const used = new Set<number>();
   const out: PlannedVariant[] = [];
+  // MRP for colours the ERP doesn't have: the Product Master MRP of the same RAM/storage
+  // (every colour of a variant has one MRP); the store's own MRP only when the ERP has none.
+  const erpMrpOf = (ram: number | null, storage: number | null) => {
+    const m = erp.filter(e => { const x = memOf(e.model); return x.storage === storage && (x.ram === ram || x.ram == null || ram == null); })
+      .map(e => Number(e.mrp)).filter(n => n > 0);
+    return m.length ? Math.max(...m) : null;
+  };
+  // Compare-at = MRP, shown on every variant (equal to the price when there's no discount).
+  const mrpFor = (mrp: number | null, price: number) => (mrp && Math.round(mrp) >= price ? Math.round(mrp) : null);
   for (const e of erp) {
     const em = memOf(e.model), ec = colourOf(e.model);
     let best = -1, bestScore = 0;
@@ -242,37 +252,39 @@ export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours
     if (pv) used.add(best);
     const pagePrice = pv?.price && pv.price > 0 ? { price: pv.price, status: 'ok', ageHours: 0 } : null;
     const src = pagePrice ?? e.marketPrice ?? null;
-    const pr = newListingPrice({ price: src?.price ?? null, status: src?.status ?? null, ageHours: src?.ageHours ?? null, maxAgeHours, mrp: e.mrp, cost: e.cost });
+    const mrp = (e.mrp && e.mrp > 0 ? e.mrp : null) ?? erpMrpOf(em.ram, em.storage) ?? (pv?.mrp && pv.mrp > 0 ? pv.mrp : null);
+    const pr = newListingPrice({ price: src?.price ?? null, status: src?.status ?? null, ageHours: src?.ageHours ?? null, maxAgeHours, mrp, cost: e.cost });
     if (pr.ok === false) return { ok: false, reason: `${e.model}: ${pr.reason}` };
     out.push({
       erpId: e.id, mem: memLabel(pv?.ram ?? em.ram, pv?.storage ?? em.storage), colour: pv?.colour || ec || 'Standard',
-      price: pr.price, compareAt: e.mrp && Math.round(e.mrp) > pr.price ? Math.round(e.mrp) : null,
+      price: pr.price, compareAt: mrpFor(mrp, pr.price),
       qty: Math.max(0, Math.floor(Number(e.stock) || 0)), sku: e.model, barcode: validBarcode(e.ean) ? String(e.ean).trim() : null,
       image: pv?.images?.[0] ?? null, existingVariantId: e.existingVariantId ?? null,
     });
     if (!pv) notes.push(`${e.model} is not on the store page — listed from the ERP`);
   }
-  // MRP for colours the ERP doesn't have: the Product Master MRP of the same RAM/storage
-  // (every colour of a variant has one MRP); the store's own MRP only when the ERP has none.
-  const erpMrpOf = (ram: number | null, storage: number | null) => {
-    const m = erp.filter(e => { const x = memOf(e.model); return x.storage === storage && (x.ram === ram || x.ram == null || ram == null); })
-      .map(e => Number(e.mrp)).filter(n => n > 0);
-    return m.length ? Math.max(...m) : null;
-  };
   page.forEach((p, i) => {
     if (used.has(i)) return;
     if (!(p.price && p.price > 0)) { notes.push(`${p.colour || '?'} ${memLabel(p.ram, p.storage)}: no price on the store — left out`); return; }
     const mrp = erpMrpOf(p.ram, p.storage) ?? (p.mrp && p.mrp > 0 ? p.mrp : null);
     out.push({
       erpId: null, mem: memLabel(p.ram, p.storage), colour: p.colour || 'Standard', price: Math.round(p.price),
-      compareAt: mrp && Math.round(mrp) > Math.round(p.price) ? Math.round(mrp) : null,
-      qty: 0, sku: null, barcode: null, image: p.images?.[0] ?? null, existingVariantId: null,
+      compareAt: mrpFor(mrp, Math.round(p.price)),
+      qty: 0, sku: skuFor(title, p.ram, p.storage, p.colour || ''), barcode: null, image: p.images?.[0] ?? null, existingVariantId: null,
     });
   });
   // Same colour + RAM/storage twice (e.g. an ERP duplicate): keep the first (ERP ones come first).
   const seen = new Set<string>();
   const variants = out.filter(v => { const k = `${v.mem}|${v.colour}`.toLowerCase(); if (seen.has(k)) { notes.push(`duplicate ${v.colour} ${v.mem} left out`); return false; } seen.add(k); return true; });
   if (!variants.length) return { ok: false, reason: 'nothing to list' };
+  // Every variant gets a SKU (unique); every one gets its MRP as compare-at, else a note.
+  const skus = new Set<string>();
+  for (const v of variants) {
+    let sku = v.sku || skuFor(title || 'Item', null, null, `${v.mem} ${v.colour}`.trim());
+    for (let n = 2; skus.has(sku.toLowerCase()); n++) sku = `${v.sku} #${n}`;
+    v.sku = sku; skus.add(sku.toLowerCase());
+    if (v.compareAt == null) notes.push(`${v.colour} ${v.mem}: no MRP found (Product Master or store) — compare-at price left empty`);
+  }
   // Shown smallest RAM/storage first; colours in the store's order.
   const memNum = (m: string) => { const n = (m.match(/\d+(?:\.\d+)?/g) ?? []).map(Number); return n.length === 2 ? n[1] * 1000 + n[0] : (n[0] ?? 0) * 1000; };
   const colourRank = new Map<string, number>();

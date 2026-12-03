@@ -21,7 +21,8 @@ import { dispatchScraper } from '../pricewatch/pricewatch.service';
 import { gql } from './client';
 import { getSettings, forgetVariantCache } from './sync.service';
 import { brandKey } from './rules';
-import { cleanImages, cleanSpecs, listingDescription, showcaseHtml, familyKey, familyName, handleOf, planVariants, tagsFor, taxonomyTerm, PageVariant } from './listing.rules';
+import { specsMetafields, categoryMetafields, seoDescription, type CategoryEntries } from './listing.meta';
+import { cleanImages, cleanSpecs, listingDescription, showcaseHtml, familyKey, familyName, handleOf, planVariants, tagsFor, taxonomyTerm, PageVariant, memOf, type PlannedVariant } from './listing.rules';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
 const x = (sql: string, ...p: unknown[]) => prisma.$executeRawUnsafe(sql, ...p);
@@ -259,6 +260,44 @@ async function showcaseUrls(shop: string, urls: string[], title: string): Promis
   }
 }
 
+// Category entries the store already has (Colour "Black", OS "Android"…), read once per hour.
+const CATEGORY_TYPES = ['shopify--color-pattern', 'shopify--operating-system', 'shopify--data-network', 'shopify--sim-card-capability',
+  'shopify--cosmetic-condition', 'shopify--connectivity-technology', 'shopify--power-source', 'shopify--charging-interface-type', 'shopify--ingress-protection-ip-rating'];
+let entriesCache: { at: number; shop: string; v: CategoryEntries } | null = null;
+async function categoryEntries(shop: string): Promise<CategoryEntries> {
+  if (entriesCache && entriesCache.shop === shop && Date.now() - entriesCache.at < 3_600_000) return entriesCache.v;
+  const v: CategoryEntries = {};
+  try {
+    for (const type of CATEGORY_TYPES) {
+      v[type] = [];
+      let after: string | null = null;
+      for (let page = 0; page < 10; page++) {
+        const d: any = await gql(shop, `query($t: String!, $a: String) { metaobjects(type: $t, first: 250, after: $a) { nodes { id displayName } pageInfo { hasNextPage endCursor } } }`, { t: type, a: after });
+        v[type].push(...d.metaobjects.nodes.map((n: any) => ({ id: n.id, label: String(n.displayName ?? '').trim() })));
+        if (!d.metaobjects.pageInfo.hasNextPage) break;
+        after = d.metaobjects.pageInfo.endCursor;
+      }
+    }
+  } catch (e: any) { logger.warn({ err: e?.message }, 'Shopify category entries not read — category fields left empty'); return {}; }
+  entriesCache = { at: Date.now(), shop, v };
+  return v;
+}
+
+/** Every product metafield a listing can fill with certainty (filters, category fields). */
+async function listingMetafields(shop: string, i: { category: string | null; title: string; page: any; spec: Record<string, any> | null; variants: PlannedVariant[] }) {
+  const labelOf: Record<string, string> = Object.fromEntries((builtInTemplate(i.category ?? '') ?? GENERIC).map(f => [f.key, f.label]));
+  const rows: [string, string][] = [
+    ...cleanSpecs(i.page.specs).flatMap(g => g.rows),
+    // ERP specifications only fill what the store page doesn't say (labels from the spec template).
+    ...Object.entries(i.spec ?? {}).map(([k, v]) => [labelOf[k] ?? k, String(v ?? '')] as [string, string]),
+  ].filter(([k, v]) => k && v);
+  const mems = i.variants.map(v => memOf(v.mem));
+  return [
+    ...specsMetafields({ category: i.category, rows, title: i.title, highlights: i.page.highlights ?? [], mems }),
+    ...categoryMetafields({ category: i.category, rows, title: i.title, colours: [...new Set(i.variants.map(v => v.colour))], entries: await categoryEntries(shop) }),
+  ];
+}
+
 export async function createListing(jobId: string): Promise<string> {
   const s = await getSettings();
   if (!s.shop || !s.locationId) throw new Error('Store / location not set');
@@ -297,7 +336,8 @@ export async function createListing(jobId: string): Promise<string> {
     return { id: p.id, model: p.model, ean: p.ean, mrp: p.mrp, cost: p.cost, stock: p.stock,
       marketPrice: sn ? { price: sn.price, status: sn.status, ageHours: (Date.now() - new Date(sn.fetchedAt).getTime()) / 3_600_000 } : null,
       existingVariantId: p.linkedProduct && ours.has(p.linkedProduct) ? p.linkedVariant : null };
-  }), Array.isArray(page.variants) ? page.variants : [{ colour: '', ram: null, storage: null, price: null, mrp: null, inStock: null, images: page.images ?? [] }], s.maxAgeHours);
+  }), Array.isArray(page.variants) ? page.variants : [{ colour: '', ram: null, storage: null, price: null, mrp: null, inStock: null, images: page.images ?? [] }], s.maxAgeHours,
+    familyName(erpRows[0].model) || page.family || job.name);
   if (plan.ok === false) throw new Error(`Not created — ${plan.reason}`);
   const variants = plan.variants;
 
@@ -341,6 +381,8 @@ export async function createListing(jobId: string): Promise<string> {
     }) +
       showcaseHtml(showcase, title),
     status: 'ACTIVE',
+    seo: { title: title.slice(0, 70), description: seoDescription(title, page.highlights ?? []) },
+    metafields: await listingMetafields(s.shop, { category, title, page, spec: spec?.specs ?? null, variants }),
     tags: [...tagsFor(brand, category, title, variants), 'erp-created'],
     productOptions: options,
     // Shopify needs every variant's photo in the product's files too (it is stored once).
@@ -353,18 +395,30 @@ export async function createListing(jobId: string): Promise<string> {
       ...(v.sku ? { sku: v.sku } : {}),
       ...(v.barcode ? { barcodes: [{ value: v.barcode }] } : {}),
       ...(v.image ? { file: fileFor.get(v.image) } : {}),
+      // Google Shopping (the store's feed app): every phone here is sold new.
+      metafields: [{ namespace: 'mm-google-shopping', key: 'condition', type: 'single_line_text_field', value: 'new' }],
       inventoryPolicy: 'DENY',
       inventoryItem: { tracked: true },
       inventoryQuantities: [{ locationId: s.locationId, name: 'available', quantity: v.qty }],
     })),
   };
   if (targetId) input.redirectNewHandle = true;
-  const d: any = await gql(s.shop, `mutation($input: ProductSetInput!, $identifier: ProductSetIdentifiers) {
+  const setProduct = (inp: any) => gql(s.shop, `mutation($input: ProductSetInput!, $identifier: ProductSetIdentifiers) {
     productSet(input: $input, identifier: $identifier, synchronous: true) {
       product { id handle variants(first: 250) { nodes { id sku inventoryItem { id } selectedOptions { name value } } } }
       userErrors { field message code }
-    } }`, { input, identifier: targetId ? { id: targetId } : null });
-  const errs = d.productSet.userErrors as any[];
+    } }`, { input: inp, identifier: targetId ? { id: targetId } : null });
+  let d: any = await setProduct(input);
+  let errs = d.productSet.userErrors as any[];
+  // A metafield Shopify won't take (e.g. a category field this category doesn't have) never stops the listing:
+  // try once more without the metafields it named, and say so on the job.
+  if (errs.length && errs.every(e => (e.field ?? []).includes('metafields'))) {
+    const bad = new Set(errs.map(e => Number((e.field ?? [])[(e.field ?? []).indexOf('metafields') + 1])).filter(n => Number.isInteger(n)));
+    plan.notes.push(`metafields left out: ${errs.map(e => e.message).join('; ').slice(0, 160)}`);
+    input.metafields = bad.size ? input.metafields.filter((_: any, i: number) => !bad.has(i)) : input.metafields.filter((m: any) => m.namespace !== 'shopify');
+    d = await setProduct(input);
+    errs = d.productSet.userErrors as any[];
+  }
   if (errs.length) throw new Error('Shopify refused the listing: ' + errs.map(e => e.message).join('; '));
   const product = d.productSet.product;
   await x(`UPDATE shopify_listing_jobs SET "shopifyProductId"=$2, "updatedAt"=now() WHERE id=$1`, jobId, product.id);
