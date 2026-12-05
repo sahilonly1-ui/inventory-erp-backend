@@ -44,6 +44,9 @@ router.post('/imei_filtered', authorize(PERMISSIONS.REPORTS_EXPORT), asyncHandle
     }
   }
   if (status) conditions.push({ status });
+  // Demo Units report: only units still with us — sold (or lost / cancelled) ones are gone.
+  const demoReport = imeiType === 'DEMO';
+  if (demoReport && !status) conditions.push({ status: { notIn: ['SOLD', 'CANCELLED', 'LOST'] } });
   if (swiped === 'true') conditions.push({ swiped: true });
   if (swiped === 'false') conditions.push({ swiped: false });
   if (activated === 'true') conditions.push({ activated: true });
@@ -67,7 +70,7 @@ router.post('/imei_filtered', authorize(PERMISSIONS.REPORTS_EXPORT), asyncHandle
   const rows = await prisma.imeiInventory.findMany({
     where,
     include: {
-      product: { select: { ean: true, model: true, brand: true } },
+      product: { select: { ean: true, model: true, brand: true, category: { select: { name: true } } } },
       warehouse: { select: { name: true } },
       supplier: { select: { name: true } },
     },
@@ -92,6 +95,7 @@ router.post('/imei_filtered', authorize(PERMISSIONS.REPORTS_EXPORT), asyncHandle
     { header: 'Sr. No.',          key: 'serialNo',    width: 22 },
     { header: 'Model',            key: 'model',       width: 36 },
     { header: 'Brand',            key: 'brand',       width: 16 },
+    { header: 'Category',         key: 'category',    width: 18 },
     { header: 'Status',           key: 'status',      width: 14 },
     { header: 'IMEI Type',        key: 'imeiType',    width: 14 },
     { header: 'Swiped',           key: 'swiped',      width: 10 },
@@ -109,8 +113,11 @@ router.post('/imei_filtered', authorize(PERMISSIONS.REPORTS_EXPORT), asyncHandle
       serialNo:    (r as any).serialNo ?? '',
       model:       r.product.model,
       brand:       r.product.brand,
-      status:      r.status,
-      imeiType:    (r as any).imeiType ?? '',
+      category:    (r.product as any).category?.name ?? '',
+      // Demo Units report: a demo unit is still stock, so it reads IN_STOCK, and its type
+      // always reads DEMO — however it was marked (status "Demo" or type "Demo").
+      status:      demoReport && r.status === 'DEMO' ? 'IN_STOCK' : r.status,
+      imeiType:    demoReport ? 'DEMO' : ((r as any).imeiType ?? ''),
       swiped:      (r as any).swiped      ? 'Yes' : 'No',
       swipedAt:    (r as any).swipedAt    ? dmy(new Date((r as any).swipedAt)) : '',
       activated:   (r as any).activated   ? 'Yes' : 'No',
