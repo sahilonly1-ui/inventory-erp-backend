@@ -27,9 +27,20 @@ for (const w of want) {
   const id = url.match(/goods\/(\d+)/)?.[1];
   if (id) {
     const t = await page.evaluate(async id => (await fetch(`https://api.realme.com/in/product/detail?productId=${id}`)).text(), id).catch(e => 'ERR ' + e.message);
-    P({ api: 'detail', t: t.slice(0, 6000) });
+    const d = JSON.parse(t).data || {};
+    P({ api: 'detail', skus: Object.values(d).map(x => ({ sku: x.skuId, name: x.skuName, price: x.price, mrp: x.mrpPrice })) });
+    const st = await page.evaluate(async id => (await fetch(`https://api.realme.com/in/product/spu/status?productId=${id}`)).text(), id).catch(e => 'ERR ' + e.message);
+    let sj = null; try { sj = JSON.parse(st); } catch { P({ statusRaw: st.slice(0, 500) }); }
+    const data = sj?.data || {};
+    P({ statusTopKeys: Object.keys(data).slice(0, 30) });
+    const skuMap = data.skuStatusMap || data.skuMap || data;
+    for (const [k, v] of Object.entries(skuMap).slice(0, 12)) {
+      if (!v || typeof v !== 'object') continue;
+      const flat = {}; for (const [a, b] of Object.entries(v)) flat[a] = typeof b === 'object' && b ? JSON.stringify(b).slice(0, 400) : b;
+      P({ k, flat });
+    }
   }
-  for (const s of seen) {
+  for (const s of []) {
     // only the parts around prices
     const hits = [...s.t.matchAll(/.{0,160}(21999|22999|20999|24499).{0,160}/g)].slice(0, 6).map(m => m[0]);
     P({ u: s.u, hits });
