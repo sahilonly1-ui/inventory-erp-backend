@@ -91,7 +91,7 @@ router.post('/imei_filtered', authorize(PERMISSIONS.REPORTS_EXPORT), asyncHandle
   // All columns requested by the business
   ws.columns = [
     { header: 'EAN',              key: 'ean',         width: 16 },
-    { header: 'IMEI / Serial',    key: 'imei',        width: 22 },
+    { header: 'IMEI',             key: 'imei',        width: 20 },
     { header: 'Sr. No.',          key: 'serialNo',    width: 22 },
     { header: 'Model',            key: 'model',       width: 36 },
     { header: 'Brand',            key: 'brand',       width: 16 },
@@ -106,11 +106,14 @@ router.post('/imei_filtered', authorize(PERMISSIONS.REPORTS_EXPORT), asyncHandle
     { header: 'Stock In Date',    key: 'stockIn',     width: 16 },
     { header: 'Last Updated',     key: 'updated',     width: 16 },
   ];
+  const isImei = (c: string | null | undefined) => /^\d{14,16}$/.test(String(c ?? '').trim());
   for (const r of rows) {
     ws.addRow({
       ean:         r.product.ean,
-      imei:        r.imei1,
-      serialNo:    (r as any).serialNo ?? '',
+      // One code field holds an IMEI for phones and a serial for everything else:
+      // a 14–16 digit number is an IMEI, anything else is a serial number.
+      imei:        isImei(r.imei1) ? r.imei1 : '',
+      serialNo:    (r as any).serialNo || (isImei(r.imei1) ? '' : r.imei1),
       model:       r.product.model,
       brand:       r.product.brand,
       category:    (r.product as any).category?.name ?? '',
