@@ -231,12 +231,27 @@ export const imeiService = {
 
   // Operator status transition (block / damage / open-box / return / restock).
   async changeStatus(imei: string, target: ImeiStatus, reason: string | undefined, actor: Actor, swiped?: boolean) {
+    // "Demo" from the status menu marks the unit as a demo piece that is still ours:
+    // status IN_STOCK with type DEMO — the same as a unit received as Demo at Stock In.
+    // (It used to set status DEMO, which took the unit out of stock and left its type NIL.)
+    const toDemo = String(target) === 'DEMO';
+    if (toDemo) target = 'IN_STOCK' as ImeiStatus;
     const result = await prisma.$transaction(async (tx) => {
       const [row] = await imeiRepository.lockByImei1(tx, [imei]);
       if (!row) throw new NotFoundError(`IMEI ${imei} not found`);
+      // A unit marked Demo the old way (status DEMO) is left exactly as it is.
+      if (toDemo && String(row.status) === 'DEMO') return { imei, from: row.status, to: row.status, stockDelta: 0, productId: row.productId, warehouseId: row.warehouseId, newQuantity: null as number | null };
+      if (toDemo && row.status !== ('SOLD' as ImeiStatus) && String((row as any).imeiType) !== 'DEMO') {
+        await tx.imeiInventory.update({ where: { id: row.id }, data: { imeiType: 'DEMO' as any, updatedBy: actor.id } });
+        await writeAudit(tx, {
+          userId: actor.id, action: 'UPDATE', entityName: 'imei_inventory', entityId: row.id,
+          oldValue: { imeiType: (row as any).imeiType }, newValue: { imeiType: 'DEMO', reason }, ipAddress: actor.ip,
+        });
+        (row as any).imeiType = 'DEMO';
+      }
       // Demo / Open Box units received as such sit at IN_STOCK with imeiType DEMO / OPEN_BOX.
       // Choosing IN STOCK means "make it a regular sellable unit" — clear the type too.
-      const typeReset = String(target) === 'IN_STOCK' && ['DEMO', 'OPEN_BOX'].includes(String((row as any).imeiType));
+      const typeReset = !toDemo && String(target) === 'IN_STOCK' && ['DEMO', 'OPEN_BOX'].includes(String((row as any).imeiType));
       if (row.status === target && !typeReset) return { imei, from: row.status, to: target, stockDelta: 0, productId: row.productId, warehouseId: row.warehouseId, newQuantity: null as number | null };
 
       // A unit already sold to a customer is locked here. This endpoint moves
