@@ -1068,3 +1068,23 @@ export function variantFromPage(raw, price, store) {
 export function flipkartSlug(title) {
   return String(title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
+
+/**
+ * realme: the price a buyer pays right now for one SKU. A running "Limited Offer"
+ * (actLimitOfferConfig with actStatus 1 inside its start/end time) replaces the regular
+ * price; exchange offers need an old phone and are left out. stockStatus "0" = sold out.
+ */
+export function realmeLive(sku, status) {
+  let livePrice = Number(status?.nowPrice || sku.price);
+  let limited = false;
+  let cfg = status?.actLimitOfferConfig;
+  if (typeof cfg === 'string') { try { cfg = JSON.parse(cfg); } catch { cfg = null; } }
+  const now = Number(status?.serverNowTime) || Date.now();
+  const act = Number(cfg?.actPrice);
+  if (cfg && Number(cfg.actStatus) === 1 && act > 0 && act < livePrice
+      && (!cfg.startTime || now >= Number(cfg.startTime)) && (!cfg.endTime || now <= Number(cfg.endTime))) {
+    livePrice = act; limited = true;
+  }
+  const inStock = status?.stockStatus == null ? null : String(status.stockStatus) !== '0';
+  return { livePrice, limited, inStock };
+}

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { titleScore, pickBest, parseOffer, extractOffers, isProductUrl, urlKey, classifyMiss, makeBudget, makeBreaker, debugFilesToDelete } from './lib.mjs';
+import { realmeLive, titleScore, pickBest, parseOffer, extractOffers, isProductUrl, urlKey, classifyMiss, makeBudget, makeBreaker, debugFilesToDelete } from './lib.mjs';
 
 // matching
 assert.equal(titleScore('JBL Party Box 110 Portable Party Speaker (Black) 160W', 'JBL', 'JBL PartyBox 120 Portable Party Speaker'), 0);
@@ -578,3 +578,14 @@ assert.ok('ai-nova-2-5g-black-64-gb'.startsWith(flipkartSlug('Ai+ Nova 2 5G') + 
 assert.ok(!'infinix-hot-70-pro-5g-thermo-orange-128-gb'.startsWith(flipkartSlug('Ai+ Nova 2 5G') + '-'));
 assert.ok(!'ai-nova-2-neo-5g-black-128-gb'.startsWith(flipkartSlug('Ai+ Nova 2 5G') + '-'));
 console.log('same-model links ok');
+
+// realme: a running Limited Offer price replaces the regular price; sold-out SKUs say so.
+{
+  const now = 1796465929890;
+  const cfg = JSON.stringify({ actCode: 'LO1', actStatus: 1, actPrice: 21999, startTime: now - 1000, endTime: now + 1000, offerAmount: 1000 });
+  assert.deepEqual(realmeLive({ price: 22999 }, { nowPrice: 22999, stockStatus: '1', serverNowTime: now, actLimitOfferConfig: cfg }), { livePrice: 21999, limited: true, inStock: true });
+  const ended = JSON.stringify({ actStatus: 1, actPrice: 21999, startTime: now - 9000, endTime: now - 1000 });
+  assert.deepEqual(realmeLive({ price: 22999 }, { nowPrice: 22999, stockStatus: '0', serverNowTime: now, actLimitOfferConfig: ended }), { livePrice: 22999, limited: false, inStock: false });
+  assert.deepEqual(realmeLive({ price: 20999 }, undefined), { livePrice: 20999, limited: false, inStock: null });
+}
+console.log('realme live price ok');
