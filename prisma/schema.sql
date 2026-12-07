@@ -788,3 +788,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS shopify_listing_jobs_item_uq ON shopify_listin
 -- One website listing per model (all colours and RAM/storage variants).
 ALTER TABLE shopify_listing_jobs ADD COLUMN IF NOT EXISTS "familyKey" TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS shopify_listing_jobs_family_uq ON shopify_listing_jobs("familyKey", shop) WHERE "familyKey" IS NOT NULL;
+-- Prices that need an admin's yes before the listing is made (below cost / above MRP), and the ones they accepted
+ALTER TABLE shopify_listing_jobs ADD COLUMN IF NOT EXISTS approval JSONB;
+ALTER TABLE shopify_listing_jobs ADD COLUMN IF NOT EXISTS "allowed" TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE shopify_listing_jobs ADD COLUMN IF NOT EXISTS "approvedBy" TEXT;

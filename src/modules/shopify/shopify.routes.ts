@@ -73,6 +73,7 @@ router.get('/log', h(async (req, res) => ok(res, await svc.runLog(req.query.runI
 router.post('/listings', h(async (req, res) => ok(res, await listing.requestListings(Array.isArray(req.body?.productIds) ? req.body.productIds.map(String) : [], req.user?.id ?? null))));
 router.get('/listings', h(async (_req, res) => ok(res, await listing.listJobs())));
 router.post('/listings/:id/retry', h(async (req, res) => ok(res, await listing.retryJob(req.params.id))));
+router.post('/listings/:id/approve', h(async (req, res) => ok(res, await listing.approveJob(req.params.id, Array.isArray(req.body?.codes) ? req.body.codes.map(String) : [], req.user?.id ?? null))));
 router.delete('/listings/:id', h(async (req, res) => ok(res, await listing.cancelJob(req.params.id))));
 
 router.get('/holds', h(async (_req, res) => ok(res, await svc.listHolds())));

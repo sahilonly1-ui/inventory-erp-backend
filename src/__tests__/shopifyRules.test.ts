@@ -133,6 +133,14 @@ check('category fields use only existing store entries', cm, { 'color-pattern': 
 check('base colours of marketing names', ['Midnight Black', 'Mist Blue', 'Lavender', 'Titanium Grey', 'Sage Green', 'Cosmic Orange'].map(c => M.baseColour(c)?.base), ['Black', 'Blue', 'Purple', 'Gray', 'Green', 'Orange']);
 const wants = Object.fromEntries(M.categoryWants({ category: 'Smartphone', rows: [...metaRows, ['Battery Type', 'Lithium Polymer']], title: 'Ai+ Nova 2 5G', colours: ['Black', 'Sage Green'] }).map((w: any) => [w.key, w.values.map((v: any) => v.base ? `${v.label}>${v.base}` : v.label)]));
 check('category wants for a phone', wants, { 'color-pattern': ['Black>Black', 'Sage Green>Green'], 'cosmetic-condition': ['New'], 'operating-system': ['Android'], 'data-network': ['5G', '4G', 'LTE'], 'sim-card-capability': ['Dual'], 'power-source': ['Rechargeable'], 'battery-technology': ['Lithium-ion polymer (LiPo)'], 'removable-storage-formats-supported': ['microSD'] });
+const cheap = L.planVariants([{ id: 'a', model: 'Apple iPhone 14 (128GB, Midnight)', ean: null, mrp: 69900, cost: 63010, stock: 1, marketPrice: null, existingVariantId: null },
+  { id: 'b', model: 'Apple iPhone 14 (128GB, Blue)', ean: null, mrp: 69900, cost: 63010, stock: 0, marketPrice: null, existingVariantId: null }],
+  [{ colour: 'Midnight', ram: null, storage: 128, price: 54900, mrp: null, inStock: true, images: [] }, { colour: 'Blue', ram: null, storage: 128, price: 54900, mrp: null, inStock: true, images: [] }], 36, 'Apple iPhone 14');
+check('below cost: every variant listed for approval, nothing made', cheap.ok === false && [(cheap as any).approval?.codes, (cheap as any).approval?.items.length], [['below_cost'], 2]);
+const cheapOk = L.planVariants([{ id: 'a', model: 'Apple iPhone 14 (128GB, Midnight)', ean: null, mrp: 69900, cost: 63010, stock: 1, marketPrice: null, existingVariantId: null }],
+  [{ colour: 'Midnight', ram: null, storage: 128, price: 54900, mrp: null, inStock: true, images: [] }], 36, 'Apple iPhone 14', ['below_cost']);
+check('below cost accepted: listed at the store price', cheapOk.ok && cheapOk.variants[0].price, 54900);
+check('stale price can never be accepted', L.newListingPrice({ price: 100, status: 'ok', ageHours: 99, maxAgeHours: 36, mrp: null, cost: 200, allow: ['below_cost'] }).ok, false);
 check('SEO description ≤160', M.seoDescription('Ai+ Nova 2 5G', ['6000 mAh Battery', '50MP Camera', '4 GB RAM | 64 GB ROM']).length <= 160, true);
 check('spec labels readable', [L.specLabel('ramStorage'), L.specLabel('os'), L.specLabel('frontCamera'), L.specLabel('Display')], ['RAM & Storage', 'OS', 'Front Camera', 'Display']);
 check('RAM/storage row left out when several variants', /RAM/.test(L.descriptionHtml([], { ramStorage: '4GB RAM, 64GB', display: '6.7' }, '', { manyVariants: true })), false);

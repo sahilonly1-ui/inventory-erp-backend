@@ -87,12 +87,12 @@ export async function requestListings(productIds: string[], userId: string | nul
     const n = await x(`INSERT INTO shopify_listing_jobs ("itemId", "familyKey", shop, store, url, status, attempts, error, "requestedBy", "updatedAt")
                        VALUES ($1,$2,$3,$4,$5,'queued',0,NULL,$6,now())
                        ON CONFLICT ("familyKey", shop) WHERE "familyKey" IS NOT NULL DO UPDATE SET store=EXCLUDED.store, url=EXCLUDED.url, status='queued', attempts=0, error=NULL,
-                         "requestedBy"=EXCLUDED."requestedBy", "leasedAt"=NULL, page=NULL, "updatedAt"=now()
+                         "requestedBy"=EXCLUDED."requestedBy", "leasedAt"=NULL, page=NULL, approval=NULL, "allowed"='{}', "approvedBy"=NULL, "updatedAt"=now()
                        WHERE shopify_listing_jobs.status NOT IN ('queued','scraping','creating')`,
       link.itemId, f.fk, s.shop, f.store, link.url, userId).catch(async (e: any) => {
         // The old one-variant job of the same entry: turn it into this model's job.
         if (!/duplicate key|unique/i.test(String(e?.message))) throw e;
-        return x(`UPDATE shopify_listing_jobs SET "familyKey"=$2, store=$4, url=$5, status='queued', attempts=0, error=NULL, "requestedBy"=$6, "leasedAt"=NULL, page=NULL, "updatedAt"=now()
+        return x(`UPDATE shopify_listing_jobs SET "familyKey"=$2, store=$4, url=$5, status='queued', attempts=0, error=NULL, "requestedBy"=$6, "leasedAt"=NULL, page=NULL, approval=NULL, "allowed"='{}', "approvedBy"=NULL, "updatedAt"=now()
                   WHERE "itemId"=$1 AND shop=$3 AND status NOT IN ('queued','scraping','creating')`, link.itemId, f.fk, s.shop, f.store, link.url, userId);
       });
     if (n) queued++; else problems.push({ productId: f.first.productId, name: familyName(f.first.model), reason: 'already being created' });
@@ -108,7 +108,7 @@ async function ourProducts(shop: string): Promise<Set<string>> {
 
 export async function listJobs() {
   const s = await getSettings();
-  return q(`SELECT j.id, j."itemId", j.store, j.url, j.status, j.attempts, j.error, j."shopifyProductId", j."createdAt", j."updatedAt",
+  return q(`SELECT j.id, j."itemId", j.store, j.url, j.status, j.attempts, j.error, j.approval, j."shopifyProductId", j."createdAt", j."updatedAt",
                    i.name, i.brand, (SELECT COUNT(*)::int FROM price_watch_group_products g WHERE g."itemId"=j."itemId") AS colours,
                    COALESCE(jsonb_array_length(j.page->'images'), 0) AS photos
             FROM shopify_listing_jobs j JOIN price_watch_items i ON i.id=j."itemId"
@@ -116,7 +116,7 @@ export async function listJobs() {
 }
 
 export async function retryJob(id: string) {
-  const n = await x(`UPDATE shopify_listing_jobs SET status='queued', attempts=0, error=NULL, "leasedAt"=NULL, "updatedAt"=now() WHERE id=$1 AND (status IN ('failed','done') OR (status='creating' AND "updatedAt" < now() - interval '15 minutes'))`, id);
+  const n = await x(`UPDATE shopify_listing_jobs SET status='queued', attempts=0, error=NULL, approval=NULL, "allowed"='{}', "approvedBy"=NULL, "leasedAt"=NULL, "updatedAt"=now() WHERE id=$1 AND (status IN ('failed','done') OR (status='creating' AND "updatedAt" < now() - interval '15 minutes'))`, id);
   if (!n) throw new Error('This listing is being made right now — wait for it to finish');
   dispatchScraper(true).catch(() => undefined);
   return { ok: true };
@@ -193,15 +193,39 @@ export async function botResult(id: string, r: PageResult) {
     highlights: (Array.isArray(r.highlights) ? r.highlights : []).map(h => String(h).slice(0, 300)).slice(0, 20),
     description: String(r.description ?? '').slice(0, 4000),
   };
-  await x(`UPDATE shopify_listing_jobs SET status='creating', page=$2::jsonb, error=NULL, "updatedAt"=now() WHERE id=$1`, id, JSON.stringify(page));
+  await x(`UPDATE shopify_listing_jobs SET status='creating', page=$2::jsonb, error=NULL, approval=NULL, "updatedAt"=now() WHERE id=$1`, id, JSON.stringify(page));
+  return runCreate(id);
+}
+
+/** Makes the Shopify product from the read page; a price that needs approval is kept for the admin. */
+async function runCreate(id: string) {
   try {
     const productId = await createListing(id);
     return { ok: true, status: 'done', productId };
   } catch (e: any) {
-    await x(`UPDATE shopify_listing_jobs SET status='failed', error=$2, "updatedAt"=now() WHERE id=$1`, id, String(e?.message || e).slice(0, 500));
+    await x(`UPDATE shopify_listing_jobs SET status='failed', error=$2, approval=$3::jsonb, "updatedAt"=now() WHERE id=$1`,
+      id, String(e?.message || e).slice(0, 1500), e?.approval ? JSON.stringify(e.approval) : null);
     logger.warn({ id, err: e?.message }, 'Shopify listing could not be created');
-    return { ok: true, status: 'failed', error: e?.message };
+    return { ok: true, status: 'failed', error: e?.message, approval: e?.approval ?? null };
   }
+}
+
+/**
+ * The admin saw the price warning (below cost / above MRP) and accepted it: make the listing
+ * now with those prices, from the page already read. Only the warnings shown are accepted.
+ */
+export async function approveJob(id: string, codes: string[], userId: string | null) {
+  const [job] = await q(`SELECT status, approval, page IS NOT NULL AS "hasPage" FROM shopify_listing_jobs WHERE id=$1`, id);
+  if (!job) throw new Error('Listing request not found');
+  const asked: string[] = job.approval?.codes ?? [];
+  const ok = codes.filter(c => asked.includes(c));
+  if (job.status !== 'failed' || !asked.length || !job.hasPage) throw new Error('Nothing to approve on this listing — press Try again');
+  if (ok.length !== asked.length) throw new Error('Accept every warning shown to create this listing');
+  const n = await x(`UPDATE shopify_listing_jobs SET status='creating', "allowed"=$2::text[], "approvedBy"=$3, approval=NULL, error=NULL, "updatedAt"=now()
+                     WHERE id=$1 AND status='failed'`, id, ok, userId);
+  if (!n) throw new Error('This listing changed meanwhile — refresh the page');
+  logger.info({ id, accepted: ok, userId }, 'Shopify listing prices accepted by admin');
+  return runCreate(id);
 }
 
 // ── Building the product ───────────────────────────────────────────────────
@@ -402,8 +426,13 @@ export async function createListing(jobId: string): Promise<string> {
       marketPrice: sn ? { price: sn.price, status: sn.status, ageHours: (Date.now() - new Date(sn.fetchedAt).getTime()) / 3_600_000 } : null,
       existingVariantId: p.linkedProduct && ours.has(p.linkedProduct) ? p.linkedVariant : null };
   }), Array.isArray(page.variants) ? page.variants : [{ colour: '', ram: null, storage: null, price: null, mrp: null, inStock: null, images: page.images ?? [] }], s.maxAgeHours,
-    familyName(erpRows[0].model) || page.family || job.name);
-  if (plan.ok === false) throw new Error(`Not created — ${plan.reason}`);
+    familyName(erpRows[0].model) || page.family || job.name, job.allowed ?? []);
+  if (plan.ok === false) {
+    const err: any = new Error(`Not created — ${plan.reason}`);
+    if (plan.approval) err.approval = plan.approval;   // the admin can accept these prices and create it
+    throw err;
+  }
+  if ((job.allowed ?? []).length) plan.notes.push(`created with prices accepted by ${job.approvedBy ?? 'an admin'} (${(job.allowed as string[]).map(c => c === 'below_cost' ? 'below cost' : 'above MRP').join(', ')})`);
   const variants = plan.variants;
 
   const title = familyName(erpRows[0].model) || page.family || job.name;

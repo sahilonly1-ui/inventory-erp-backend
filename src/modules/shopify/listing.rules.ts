@@ -161,14 +161,17 @@ export function cleanImages(urls: unknown[], max = 8): string[] {
 }
 
 /** Price for a brand-new listing: only a clean, recent store price that sits between cost and MRP. */
-export function newListingPrice(i: { price: number | null; status: string | null; ageHours: number | null; maxAgeHours: number; mrp: number | null; cost: number | null }):
-  { ok: true; price: number } | { ok: false; reason: string } {
+/** Price checks an admin may accept for a new listing (shown to them first): everything else always stops it. */
+export type ListingApproval = 'below_cost' | 'above_mrp';
+export function newListingPrice(i: { price: number | null; status: string | null; ageHours: number | null; maxAgeHours: number; mrp: number | null; cost: number | null; allow?: string[] }):
+  { ok: true; price: number } | { ok: false; reason: string; code?: ListingApproval } {
   if (i.status !== 'ok') return { ok: false, reason: `store price not clean (${i.status ?? 'none'}) — refresh it on Market Prices` };
   if (!(typeof i.price === 'number' && i.price >= 1)) return { ok: false, reason: 'no price on the store page' };
   if (i.ageHours === null || !(i.ageHours <= i.maxAgeHours)) return { ok: false, reason: `store price older than ${i.maxAgeHours}h — refresh it on Market Prices` };
   const price = Math.round(i.price);
-  if (i.mrp && i.mrp > 0 && price > Math.round(i.mrp)) return { ok: false, reason: `store price ₹${price} is above MRP ₹${Math.round(i.mrp)}` };
-  if (i.cost && i.cost > 0 && price < i.cost) return { ok: false, reason: `store price ₹${price} is below cost ₹${Math.round(i.cost)}` };
+  const allow = i.allow ?? [];
+  if (i.mrp && i.mrp > 0 && price > Math.round(i.mrp) && !allow.includes('above_mrp')) return { ok: false, code: 'above_mrp', reason: `store price ₹${price} is above MRP ₹${Math.round(i.mrp)}` };
+  if (i.cost && i.cost > 0 && price < i.cost && !allow.includes('below_cost')) return { ok: false, code: 'below_cost', reason: `store price ₹${price} is below cost ₹${Math.round(i.cost)}` };
   return { ok: true, price };
 }
 
@@ -224,9 +227,12 @@ export interface PlannedVariant { erpId: string | null; mem: string; colour: str
  * price safety checks; the rest are listed at the store's price with 0 stock
  * (shown "sold out"). ERP products the store page doesn't show are still listed.
  */
-export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours: number, title = ''):
-  { ok: true; variants: PlannedVariant[]; notes: string[] } | { ok: false; reason: string } {
+export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours: number, title = '', allow: string[] = []):
+  { ok: true; variants: PlannedVariant[]; notes: string[] }
+  | { ok: false; reason: string; approval?: { codes: ListingApproval[]; items: string[] } } {
   const notes: string[] = [];
+  // Prices an admin can accept: every one is collected (not just the first) so they see them all at once.
+  const toApprove: { code: ListingApproval; text: string }[] = [];
   const used = new Set<number>();
   const out: PlannedVariant[] = [];
   // MRP for colours the ERP doesn't have: the Product Master MRP of the same RAM/storage
@@ -255,8 +261,12 @@ export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours
     const pagePrice = pv?.price && pv.price > 0 ? { price: pv.price, status: 'ok', ageHours: 0 } : null;
     const src = pagePrice ?? e.marketPrice ?? null;
     const mrp = (e.mrp && e.mrp > 0 ? e.mrp : null) ?? erpMrpOf(em.ram, em.storage) ?? pageMrp(pv);
-    const pr = newListingPrice({ price: src?.price ?? null, status: src?.status ?? null, ageHours: src?.ageHours ?? null, maxAgeHours, mrp, cost: e.cost });
-    if (pr.ok === false) return { ok: false, reason: `${e.model}: ${pr.reason}` };
+    const pr = newListingPrice({ price: src?.price ?? null, status: src?.status ?? null, ageHours: src?.ageHours ?? null, maxAgeHours, mrp, cost: e.cost, allow });
+    if (pr.ok === false) {
+      if (!pr.code) return { ok: false, reason: `${e.model}: ${pr.reason}` };
+      toApprove.push({ code: pr.code, text: `${e.model}: ${pr.reason}` });
+      continue;
+    }
     out.push({
       erpId: e.id, mem: memLabel(pv?.ram ?? em.ram, pv?.storage ?? em.storage), colour: pv?.colour || ec || 'Standard',
       price: pr.price, compareAt: mrpFor(mrp, pr.price),
@@ -264,6 +274,10 @@ export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours
       image: pv?.images?.[0] ?? null, existingVariantId: e.existingVariantId ?? null,
     });
     if (!pv) notes.push(`${e.model} is not on the store page — listed from the ERP`);
+  }
+  if (toApprove.length) {
+    return { ok: false, reason: toApprove.map(a => a.text).join(' · '),
+      approval: { codes: [...new Set(toApprove.map(a => a.code))], items: toApprove.map(a => a.text) } };
   }
   page.forEach((p, i) => {
     if (used.has(i)) return;

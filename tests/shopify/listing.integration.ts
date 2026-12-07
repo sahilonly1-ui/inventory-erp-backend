@@ -125,8 +125,22 @@ const PAGE = {
   const j2 = await L.botJobs(5);
   const res2 = await L.botResult(j2[0].id, PAGE);
   check('store price above an ERP MRP → nothing created', [res2.status, /above MRP/.test(res2.error), calls.some(c => c.query.includes('productSet'))], ['failed', true, false]);
+  const shown = (await L.listJobs())[0];
+  check('the warning is kept for the admin to accept', [shown.approval?.codes, shown.approval?.items.length], [['above_mrp'], 1]);
+  let refused = '';
+  try { await L.approveJob(j2[0].id, [], 'u1'); } catch (e: any) { refused = e.message; }
+  check('approving without accepting the warning is refused', /Accept every warning/.test(refused), true);
+  const res2b = await L.approveJob(j2[0].id, ['above_mrp'], 'u1');
+  const setA = calls.find(c => c.query.includes('productSet'));
+  check('accepted → listing created at the store price', [res2b.status, setA?.variables.input.variants.some((v: any) => v.price === '14999.00')], ['done', true]);
+  check('the job notes who accepted it', /accepted by u1/.test((await L.listJobs())[0].error || ''), true);
+  let again = '';
+  try { await L.approveJob(j2[0].id, ['above_mrp'], 'u1'); } catch (e: any) { again = e.message; }
+  check('nothing to approve twice', /Nothing to approve/.test(again), true);
+  await db(`UPDATE shopify_listing_jobs SET status='failed'`);
   await db(`UPDATE products SET "sellingPrice"=17999 WHERE id='blue'`);
   await L.retryJob(j2[0].id);
+  check('Try again forgets the accepted prices', (await db(`SELECT "allowed" FROM shopify_listing_jobs WHERE id=$1`, j2[0].id)).rows[0]?.allowed ?? [], []);
   const j3 = await L.botJobs(5);
   const res3 = await L.botResult(j3[0].id, { ok: true, variants: [{ colour: 'Blue', ram: 6, storage: 128, price: 14999, images: [] }] });
   check('no photos → not created', [res3.status, (await L.listJobs())[0].error], ['failed', 'no product photos found on the page']);
