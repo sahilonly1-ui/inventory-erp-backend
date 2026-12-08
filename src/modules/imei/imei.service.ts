@@ -188,6 +188,23 @@ export const imeiService = {
       const out: { productId: string; warehouseId: string; count: number; newQuantity: number }[] = [];
       for (const [key, rows] of byGroup) {
         const [productId, warehouseId] = key.split('::');
+        // A unit scanned here is physically at the counter and was IN_STOCK, so the stock
+        // figure cannot really be lower than the units being sold. It can be, from before
+        // serials were enforced: a sale entered by quantity only lowered the stock but left
+        // the scanned unit marked in stock. Put the missing quantity back first (a visible
+        // ADJUSTMENT in the ledger), then sell — instead of refusing a real sale.
+        const lvl = await tx.stockLevel.findUnique({ where: { productId_warehouseId: { productId, warehouseId } }, select: { quantity: true } });
+        const short = rows.length - Number(lvl?.quantity ?? 0);
+        if (short > 0) {
+          await applyLedgerMovementTx(tx, {
+            productId, warehouseId,
+            type: TransactionType.ADJUSTMENT,
+            signedQty: short,
+            referenceType: 'SCAN_RECONCILE',
+            referenceId: null,
+            remarks: `Stock showed ${Number(lvl?.quantity ?? 0)} but scanned unit(s) ${rows.map(r => r.imei1).join(', ')} were in stock — corrected at Stock Out`,
+          }, actor);
+        }
         const move = await applyLedgerMovementTx(tx, {
           productId, warehouseId, type,
           signedQty: -rows.length,

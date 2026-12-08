@@ -30,9 +30,11 @@ export class ConflictError extends AppError {
 }
 
 export class InsufficientStockError extends AppError {
-  constructor(productId: string, warehouseId: string, available: number, delta: number) {
+  constructor(productId: string, warehouseId: string, available: number, delta: number, names?: { product?: string; warehouse?: string }) {
     super(
-      `Insufficient stock for product ${productId} at warehouse ${warehouseId}: available ${available}, requested ${Math.abs(delta)}`,
+      names?.product
+        ? `Not enough stock of ${names.product}${names.warehouse ? ` in ${names.warehouse}` : ''}: ERP shows ${available}, this entry takes ${Math.abs(delta)}.`
+        : `Insufficient stock for product ${productId} at warehouse ${warehouseId}: available ${available}, requested ${Math.abs(delta)}`,
       409,
       'INSUFFICIENT_STOCK',
       { productId, warehouseId, available, requested: Math.abs(delta) },

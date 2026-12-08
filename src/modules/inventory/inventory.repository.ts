@@ -36,7 +36,12 @@ export const inventoryRepository = {
     // Not enough stock (or no stock row at all): read what there is for the message.
     const cur = await tx.$queryRaw<{ quantity: number }[]>`
       SELECT "quantity" FROM stock_levels WHERE "productId" = ${productId} AND "warehouseId" = ${warehouseId}`;
-    throw new InsufficientStockError(productId, warehouseId, Number(cur[0]?.quantity ?? 0), delta);
+    // Name the product and warehouse — an id means nothing to the person at the counter.
+    const names = await tx.$queryRaw<{ product: string | null; warehouse: string | null }[]>`
+      SELECT (SELECT CONCAT(model, ' (EAN ', ean, ')') FROM products WHERE id = ${productId}) AS product,
+             (SELECT name FROM warehouses WHERE id = ${warehouseId}) AS warehouse`.catch(() => []);
+    throw new InsufficientStockError(productId, warehouseId, Number(cur[0]?.quantity ?? 0), delta,
+      { product: names[0]?.product ?? undefined, warehouse: names[0]?.warehouse ?? undefined });
   },
 
   recordTransaction(tx: Prisma.TransactionClient, params: LedgerMovementParams & { createdBy: string }) {
