@@ -25,6 +25,7 @@ export interface PriceInput {
   market: number | null;           // price read from the chosen store
   marketStatus: string | null;     // snapshot status ('ok' required)
   marketAgeHours: number | null;   // how old the reading is
+  marketInStock?: boolean | null;  // false = the store shows it out of stock
   mrp: number | null;              // ERP MRP (products.sellingPrice)
   cost: number | null;             // ERP cost price
   maxChangePct: number;            // above this the change is held for approval
@@ -43,6 +44,8 @@ export function decidePrice(i: PriceInput): PriceDecision {
   if (i.marketStatus !== 'ok') return { action: 'skip', reason: `store reading not clean (${i.marketStatus ?? 'none'})` };
   if (!good(i.market)) return { action: 'skip', reason: 'no price on the store page' };
   if (i.marketAgeHours === null || !(i.marketAgeHours <= i.maxAgeHours)) return { action: 'skip', reason: `store reading older than ${i.maxAgeHours}h` };
+  // Out of stock on the store: its price is not a real selling price — the website keeps its own.
+  if (i.marketInStock === false) return { action: 'skip', reason: 'out of stock on the store — website price kept' };
   const price = Math.round(i.market);
   if (price < 1) return { action: 'skip', reason: 'price rounds to zero' };
   if (good(i.current) && Math.round(i.current) === price) return { action: 'none', reason: 'already this price' };

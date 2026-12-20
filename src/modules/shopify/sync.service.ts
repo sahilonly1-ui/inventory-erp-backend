@@ -632,7 +632,7 @@ async function runOnce(opts: RunOptions) {
   // Latest clean reading per item+store, for the items we need.
   const need = links.filter(l => l.itemId && ruleOf.has(brandKey(l.brand))).map(l => l.itemId);
   const snaps = need.length ? await q(`
-    SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, mrp::float AS mrp, "fetchedAt"
+    SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, mrp::float AS mrp, "inStock", "fetchedAt"
     FROM price_snapshots WHERE "itemId" = ANY($1::text[]) ORDER BY "itemId", store, "fetchedAt" DESC`, [...new Set(need)]) : [];
   const snapOf = (itemId: string, store: string) => snaps.find(r => r.itemId === itemId && r.store === store);
 
@@ -640,6 +640,7 @@ async function runOnce(opts: RunOptions) {
   const stockPlan: { link: any; v: ShopVariant; target: number }[] = [];
   const pricePlan = new Map<string, { id: string; price: string; compareAtPrice: string | null; link: any; old: number | null }[]>();
   const holds: { productId: string; current: number | null; proposed: number; store: string; reason: string; storeMrp: number | null }[] = [];
+  const oosProducts: string[] = [];
 
   for (const l of links) {
     const v = variants.get(l.variantId);
@@ -665,10 +666,15 @@ async function runOnce(opts: RunOptions) {
       const d = decidePrice({
         current: v.price, market: snap?.price ?? null, marketStatus: snap?.status ?? null,
         marketAgeHours: snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : null,
+        marketInStock: snap?.inStock ?? null,
         mrp: l.mrp, cost: l.cost, maxChangePct: s.maxChangePct, maxAgeHours: s.maxAgeHours,
       });
       if (d.action === 'none') continue;
-      if (d.action === 'skip') { log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: '', status: 'skipped', reason: `${store}: ${d.reason}` }); summary.skipped++; continue; }
+      if (d.action === 'skip') {
+        if (snap?.inStock === false) oosProducts.push(l.productId);
+        log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: '', status: 'skipped', reason: `${store}: ${d.reason}` });
+        summary.skipped++; continue;
+      }
       if (d.action === 'hold') {
         if (rejected.get(l.productId) === d.price) continue; // admin already said no to this exact price
         holds.push({ productId: l.productId, current: v.price, proposed: d.price, store, reason: d.reason, storeMrp: snap?.mrp ?? null });
@@ -742,6 +748,8 @@ async function runOnce(opts: RunOptions) {
                ON CONFLICT ("productId") DO UPDATE SET "currentPrice"=EXCLUDED."currentPrice", "proposedPrice"=EXCLUDED."proposedPrice",
                  store=EXCLUDED.store, reason=EXCLUDED.reason, status='pending', "storeMrp"=EXCLUDED."storeMrp", "createdAt"=now()`, h.productId, h.current, h.proposed, h.store, h.reason, h.storeMrp);
     }
+    // A price waiting for approval whose store is now out of stock is no longer a real price: drop it.
+    if (oosProducts.length) await x(`DELETE FROM shopify_price_holds WHERE status='pending' AND "productId" = ANY($1::text[])`, oosProducts);
     const cleared = [...pricePlan.values()].flat().map(v => v.link.productId);
     if (cleared.length) await x(`DELETE FROM shopify_price_holds WHERE "productId" = ANY($1::text[])`, cleared);
   } else {

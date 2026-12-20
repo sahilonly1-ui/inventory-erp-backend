@@ -31,6 +31,7 @@ check('price 0 is skipped', decidePrice({ ...base, market: 0 }).action, 'skip');
 check('old reading is skipped', decidePrice({ ...base, marketAgeHours: 40 }).action, 'skip');
 check('rise above MRP applies (no approval for rises)', decidePrice({ ...base, market: 25999 }).action, 'apply');
 check('below cost is held', decidePrice({ ...base, market: 16999 }).action, 'hold');
+check('store out of stock: website price kept', [decidePrice({ ...base, market: 19000, marketInStock: false }).action, decidePrice({ ...base, market: 23500, marketInStock: false }).action], ['skip', 'skip']);
 check('big drop is held', decidePrice({ ...base, market: 16900, cost: 10000 }).action, 'hold');
 check('big rise applies (no approval for rises)', decidePrice({ ...base, market: 23500 }).action, 'apply');
 check('big drop is held', decidePrice({ ...base, current: 23500, market: 19000 }).action, 'hold');
