@@ -185,6 +185,8 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   const page2 = await svc.history({ limit: 2, before: hist.rows[1].createdAt, beforeId: hist.rows[1].id });
   check('Load more continues without repeating rows', page2.rows.some((r: any) => hist.rows.some((h: any) => h.id === r.id)), false);
   check('filter by kind', (await svc.history({ kind: 'price' })).rows.every((r: any) => r.kind === 'price'), true);
+  const pr1 = (await svc.history({ kind: 'price' })).rows[0];
+  check('price change names the store it followed', pr1?.sourceStore, 'flipkart');
   check('no dry-run rows in history', (await db(`SELECT COUNT(*)::int n FROM shopify_sync_log WHERE dry`)).rows[0].n > 0 && !(await svc.history({ limit: 500 })).rows.some((r: any) => r.dry), true);
 
   console.log('\nCheck link marked as right:\n');

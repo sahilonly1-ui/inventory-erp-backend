@@ -85,7 +85,7 @@ async function getMeta<T>(key: string): Promise<T | null> {
 // ── Shopify reads ──────────────────────────────────────────────────────────
 export interface ShopVariant extends VariantLite {
   inventoryItemId: string; tracked: boolean; available: number | null;
-  price: number | null; compareAt: number | null; shopifyProductId: string; status: string;
+  price: number | null; compareAt: number | null; shopifyProductId: string; status: string; handle?: string | null;
 }
 
 async function requireShop(): Promise<Settings & { shop: string }> {
@@ -129,7 +129,7 @@ async function readVariants(shop: string, locationId: string | null): Promise<Ma
         nodes {
           id sku displayName price compareAtPrice
           barcodes(first: 3) { nodes { value } }
-          product { id title vendor status }
+          product { id title vendor status handle }
           inventoryItem { id tracked inventoryLevel(locationId: $loc) @include(if: $withLoc) { quantities(names: ["available"]) { quantity } } }
         }
       } }`, { after, loc: locationId ?? 'gid://shopify/Location/0', withLoc: !!locationId });
@@ -142,7 +142,7 @@ async function readVariants(shop: string, locationId: string | null): Promise<Ma
         // null = not stocked at this location (no inventory level yet)
         available: lvl ? Number(lvl.quantities?.[0]?.quantity ?? 0) : null,
         price: n.price != null ? Number(n.price) : null, compareAt: n.compareAtPrice != null ? Number(n.compareAtPrice) : null,
-        shopifyProductId: n.product.id, status: n.product.status,
+        shopifyProductId: n.product.id, status: n.product.status, handle: n.product.handle ?? null,
       });
     }
     if (!d.productVariants.pageInfo.hasNextPage) break;
@@ -717,7 +717,56 @@ export async function history(f: { kind?: string; status?: string; q?: string; f
   const today = await q(`SELECT kind, status, COUNT(*)::int AS n FROM shopify_sync_log
                          WHERE dry = false AND status IN ('applied', 'failed', 'held') AND "createdAt" >= date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'
                          GROUP BY kind, status`);
-  return { rows: rows.slice(0, limit), more: rows.length > limit, today };
+  const page = rows.slice(0, limit);
+  return { rows: await withLinks(page), more: rows.length > limit, today };
+}
+
+/** The storefront address (itecharena.com), read once. */
+let storefront: { shop: string; url: string } | null = null;
+async function storefrontUrl(shop: string) {
+  if (storefront?.shop === shop) return storefront.url;
+  try {
+    const d: any = await gql(shop, `{ shop { primaryDomain { url } } }`);
+    storefront = { shop, url: String(d.shop.primaryDomain.url).replace(/\/$/, '') };
+  } catch { storefront = { shop, url: `https://${shop}` }; }
+  return storefront.url;
+}
+
+/**
+ * Adds to history rows the page that changed on the website and, for prices, the store
+ * (Flipkart, brand site…) the price was taken from with its page.
+ */
+async function withLinks(rows: any[]) {
+  if (!rows.length) return rows;
+  const s = await getSettings();
+  let variants: Map<string, ShopVariant> | null = null;
+  let base = '';
+  if (s.shop) {
+    try { [variants, base] = await Promise.all([loadVariants(s.shop, s.locationId), storefrontUrl(s.shop)]); }
+    catch (e: any) { logger.warn({ err: e?.message }, 'History: website pages not read'); }
+  }
+  const byProduct = new Map<string, string>();      // Shopify product id → handle (listing rows carry the product id)
+  for (const v of variants?.values() ?? []) if (v.handle) byProduct.set(v.shopifyProductId, v.handle);
+  const pids = [...new Set(rows.filter(r => r.kind === 'price' && r.productId).map(r => r.productId))];
+  const src = pids.length ? await q(`
+    SELECT p.id, p.brand, COALESCE(g."itemId", i.id) AS "itemId"
+    FROM products p LEFT JOIN price_watch_group_products g ON g."productId"=p.id LEFT JOIN price_watch_items i ON i."productId"=p.id
+    WHERE p.id = ANY($1::text[])`, pids) : [];
+  const rules = new Map<string, string>((await q(`SELECT "brandKey", store FROM shopify_price_rules`)).map(r => [r.brandKey, r.store]));
+  const itemIds = [...new Set(src.map(r => r.itemId).filter(Boolean))];
+  const urls = itemIds.length ? await q(`SELECT "itemId", store, url FROM price_watch_links WHERE "itemId" = ANY($1::text[]) AND url IS NOT NULL`, itemIds) : [];
+  return rows.map(r => {
+    const v = r.variantId ? variants?.get(r.variantId) : null;
+    const handle = v?.handle ?? (r.kind === 'listing' ? byProduct.get(r.variantId) : null);
+    const out: any = { ...r, websiteUrl: base && handle ? `${base}/products/${handle}${v ? `?variant=${v.variantId.split('/').pop()}` : ''}` : null };
+    if (r.kind === 'price' && r.productId) {
+      const p = src.find(x => x.id === r.productId);
+      const store = (String(r.reason ?? '').match(/(?:follows |^)(amazon|flipkart|reliance|croma|official)\b/i)?.[1]?.toLowerCase()) ?? (p ? rules.get(brandKey(p.brand)) : null) ?? null;
+      out.sourceStore = store;
+      out.sourceUrl = store && p?.itemId ? urls.find(u => u.itemId === p.itemId && u.store === store)?.url ?? null : null;
+    }
+    return out;
+  });
 }
 
 // ── Holds ──────────────────────────────────────────────────────────────────
