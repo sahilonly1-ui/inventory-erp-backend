@@ -141,6 +141,14 @@ const cheapOk = L.planVariants([{ id: 'a', model: 'Apple iPhone 14 (128GB, Midni
   [{ colour: 'Midnight', ram: null, storage: 128, price: 54900, mrp: null, inStock: true, images: [] }], 36, 'Apple iPhone 14', ['below_cost']);
 check('below cost accepted: listed at the store price', cheapOk.ok && cheapOk.variants[0].price, 54900);
 check('stale price can never be accepted', L.newListingPrice({ price: 100, status: 'ok', ageHours: 99, maxAgeHours: 36, mrp: null, cost: 200, allow: ['below_cost'] }).ok, false);
+{
+  const LP = require('../modules/shopify/match').linkProblem;
+  check('memory written storage-first is read right', L.memOf('Nothing Phone (4a) Pro - 128GB + 8GB RAM / Silver'), { ram: 8, storage: 128 });
+  check('right variant: no problem', [LP('Ai+ Nova 2 5G 4/64GB (Black)', 'Ai+ Nova 2 5G - 4 GB RAM + 64 GB / Black', null), LP('Samsung Galaxy A17 5G (Blue, 128 GB) (8 GB RAM)', 'Samsung Galaxy A17 5G - 8GB/128GB / Blue', null), LP('Galaxy S25 (Titanium Grey, 256GB)', 'Galaxy S25 - 256GB / Titanium Gray', null)], [null, null, null]);
+  check('other storage flagged', /storage differs/.test(LP('Ai+ Nova 2 5G 6/128GB (Black)', 'Ai+ Nova 2 5G - 4 GB RAM + 64 GB / Black', null)), true);
+  check('other RAM flagged', /RAM differs/.test(LP('Galaxy A17 8/128GB (Blue)', 'Galaxy A17 - 6GB/128GB / Blue', null)), true);
+  check('other colour flagged', /colour "blue"/.test(LP('Galaxy A17 8/128GB (Blue)', 'Galaxy A17 - 8GB/128GB / Black', null)), true);
+}
 check('SEO description ≤160', M.seoDescription('Ai+ Nova 2 5G', ['6000 mAh Battery', '50MP Camera', '4 GB RAM | 64 GB ROM']).length <= 160, true);
 check('spec labels readable', [L.specLabel('ramStorage'), L.specLabel('os'), L.specLabel('frontCamera'), L.specLabel('Display')], ['RAM & Storage', 'OS', 'Front Camera', 'Display']);
 check('RAM/storage row left out when several variants', /RAM/.test(L.descriptionHtml([], { ramStorage: '4GB RAM, 64GB', display: '6.7' }, '', { manyVariants: true })), false);

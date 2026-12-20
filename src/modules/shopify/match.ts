@@ -3,6 +3,8 @@
  * synced until the admin confirms the link on the Shopify Sync page.
  */
 
+import { memOf } from './listing.rules';
+
 export interface ErpLite { id: string; model: string; sku: string; brand: string; ean?: string | null }
 export interface VariantLite {
   variantId: string; sku: string | null; displayName: string; productTitle: string;
@@ -78,11 +80,27 @@ export function suggest(p: ErpLite, variants: VariantLite[], max = 3, skip?: Set
 /** Only these are offered for one-click "confirm all": same barcode or same name as the website SKU. */
 export const isExact = (s: Suggestion) => s.score >= 99;
 
-/** For an existing link: true when the colour/variant in the ERP name's brackets is missing from the website name. */
-export function linkLooksWrong(model: string, websiteName: string, websiteSku: string | null): boolean {
-  const want = bracketTokens(model);
-  if (!want.size) return false;
-  const have = tokens(`${websiteSku ?? ''} ${websiteName}`);
-  for (const t of want) if (!have.has(t)) return true;
-  return false;
+/** Colour words of an ERP name: every bracket, minus RAM/storage ("(Blue, 128 GB) (8 GB RAM)" → blue). */
+function colourTokens(model: string): Set<string> {
+  const out = new Set<string>();
+  for (const m of String(model ?? '').matchAll(/\(([^()]*)\)/g))
+    for (const t of tokens(m[1].replace(/grey/gi, 'gray'))) if (!/\d/.test(t) && !['gb', 'tb', 'ram', 'rom', 'storage', 'and', 'with', 'nil'].includes(t)) out.add(t);
+  return out;
 }
+
+/**
+ * For an existing link: why the website item looks like a different variant of the ERP
+ * product (RAM, storage or colour differ), or null when it looks right.
+ */
+export function linkProblem(model: string, websiteName: string, websiteSku: string | null): string | null {
+  const web = `${websiteSku ?? ''} ${websiteName}`;
+  const a = memOf(model), b = memOf(websiteName);
+  if (a.storage && b.storage && a.storage !== b.storage) return `storage differs (${a.storage} GB in ERP, ${b.storage} GB on website)`;
+  if (a.ram && b.ram && a.ram !== b.ram) return `RAM differs (${a.ram} GB in ERP, ${b.ram} GB on website)`;
+  const want = colourTokens(model);
+  const have = tokens(web.replace(/grey/gi, 'gray'));
+  const missing = [...want].filter(t => !have.has(t));
+  if (missing.length) return `colour "${missing.join(' ')}" not in the website name`;
+  return null;
+}
+export const linkLooksWrong = (model: string, websiteName: string, websiteSku: string | null) => linkProblem(model, websiteName, websiteSku) !== null;

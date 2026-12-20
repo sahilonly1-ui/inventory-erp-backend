@@ -21,7 +21,7 @@ import { STORE_KEYS } from '../pricewatch/stores';
 import { gql, installedShops } from './client';
 import { SHOPIFY_SCOPES, REQUIRED_SCOPES } from './oauth';
 import { brandKey, compareAtFor, decidePrice, websiteQuantity } from './rules';
-import { suggest, isExact, linkLooksWrong, VariantLite } from './match';
+import { suggest, isExact, linkLooksWrong, linkProblem, VariantLite } from './match';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
 const x = (sql: string, ...p: unknown[]) => prisma.$executeRawUnsafe(sql, ...p);
@@ -384,6 +384,8 @@ export type MismatchType =
 export interface Mismatch {
   type: MismatchType; productId: string | null; model: string | null; brand: string | null; category: string | null;
   variantId: string | null; shopifyProductId: string | null; websiteName: string | null; websiteStatus: string | null;
+  /** The variant itself (a product title can name one colour while the row is another): option, SKU, barcode. */
+  websiteVariant: string | null; websiteSku: string | null; websiteBarcode: string | null;
   erpStock: number | null; websiteQty: number | null; openOrders: number; target: number | null;
   websitePrice: number | null; mrp: number | null; cost: number | null; syncStock: boolean | null;
   detail: string;
@@ -409,7 +411,9 @@ export async function mismatches(opts: { fresh?: boolean } = {}) {
   const out: Mismatch[] = [];
   const base = (p: any, v: ShopVariant | undefined | null): Mismatch => ({
     type: 'stock', productId: p?.productId ?? null, model: p?.model ?? null, brand: p?.brand ?? v?.vendor ?? null, category: p?.category ?? null,
-    variantId: v?.variantId ?? p?.linked?.variantId ?? null, shopifyProductId: v?.shopifyProductId ?? null, websiteName: v?.displayName ?? p?.linked?.name ?? null, websiteStatus: v?.status ?? null,
+    variantId: v?.variantId ?? p?.linked?.variantId ?? null, shopifyProductId: v?.shopifyProductId ?? null,
+    websiteVariant: v && v.displayName.startsWith(`${v.productTitle} - `) ? v.displayName.slice(v.productTitle.length + 3) : null,
+    websiteSku: v?.sku ?? null, websiteBarcode: v?.barcodes?.[0] ?? null, websiteName: v?.displayName ?? p?.linked?.name ?? null, websiteStatus: v?.status ?? null,
     erpStock: p ? p.stock : null, websiteQty: v?.available ?? null, openOrders: v ? orders.get(v.variantId) ?? 0 : 0, target: null,
     websitePrice: v?.price ?? null, mrp: p ? prices.get(p.productId)?.mrp ?? null : null, cost: p ? prices.get(p.productId)?.cost ?? null : null,
     syncStock: p?.linked ? p.linked.syncStock !== false : null, detail: '', suggestion: null,
@@ -430,7 +434,8 @@ export async function mismatches(opts: { fresh?: boolean } = {}) {
       const v = variantMap.get(p.linked.variantId);
       const m = base(p, v);
       if (!v) { out.push({ ...m, type: 'variant_missing', detail: 'The website item it was linked to was deleted on Shopify — link it again or create the listing' }); continue; }
-      if (p.linked.check) out.push({ ...m, type: 'check_link', detail: `ERP "${p.model}" is linked to website "${v.displayName}" — the names look like different products` });
+      const why = linkProblem(p.model, v.displayName, v.sku);
+      if (why) out.push({ ...m, type: 'check_link', detail: `Linked to website "${v.displayName}" — ${why}. Stock and price of the wrong variant would be changed: link the right one.` });
       if (s.locationId) {
         if (!v.tracked) out.push({ ...m, type: 'not_tracked', detail: 'Shopify is not counting stock for this item — turn on "Track quantity" or the website can oversell' });
         else if (v.available === null) out.push({ ...m, type: 'not_at_location', detail: 'Not stocked at the sync location on Shopify' });

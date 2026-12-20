@@ -184,7 +184,11 @@ const toGb = (n: number, unit: string) => (/tb/i.test(unit) ? n * 1024 : n);
 export function memOf(model: string): { ram: number | null; storage: number | null } {
   const s = clean(model);
   let m = s.match(/(\d+(?:\.\d+)?)\s*(?:GB)?\s*[\/+]\s*(\d+(?:\.\d+)?)\s*(GB|TB)\b/i);
-  if (m) return { ram: num(m[1]), storage: toGb(num(m[2]), m[3]) };
+  if (m) {
+    // "4/64GB" is RAM/storage; "128GB + 8GB RAM" is written the other way round — RAM is always the smaller.
+    const a = num(m[1]), b = toGb(num(m[2]), m[3]);
+    return a != null && b != null && a > b ? { ram: b, storage: a } : { ram: a, storage: b };
+  }
   const ram = (m = s.match(/(\d+(?:\.\d+)?)\s*GB\s*RAM/i)) ? num(m[1]) : null;
   const all = [...s.matchAll(/(\d+(?:\.\d+)?)\s*(GB|TB)\b(?!\s*RAM)/gi)].map(x => toGb(num(x[1]), x[2])).filter(n => n !== ram);
   return { ram, storage: all.length ? Math.max(...all) : null };
