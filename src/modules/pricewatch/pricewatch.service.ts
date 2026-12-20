@@ -236,6 +236,13 @@ export async function listItems() {
   const ids = items.map(i => i.id);
   if (!ids.length) return [];
 
+  // The ERP products behind each entry (every colour of a group), for the website price.
+  const members = await q(`SELECT "itemId", "productId" FROM price_watch_group_products WHERE "itemId" = ANY($1::text[])`, ids);
+  const productsOf = new Map<string, string[]>();
+  for (const m of members) productsOf.set(m.itemId, [...(productsOf.get(m.itemId) ?? []), m.productId]);
+  for (const i of items) if (!productsOf.has(i.id) && i.productId) productsOf.set(i.id, [i.productId]);
+  const web = await import('../shopify/sync.service').then(m => m.websiteListing([...new Set([...productsOf.values()].flat())]))
+    .catch(() => new Map<string, any>());
   const [latest, good, links] = await Promise.all([
     q(`SELECT DISTINCT ON ("itemId", store) id, "itemId", store, url, status, price, mrp, "inStock", title, offers, "effectivePrice", "bestOffer", "priceText", notes, method, "fetchedAt" FROM price_snapshots WHERE "itemId" = ANY($1::text[]) ORDER BY "itemId", store, "fetchedAt" DESC`, ids),
     q(`SELECT DISTINCT ON ("itemId", store) id, "itemId", store, url, status, price, mrp, "inStock", title, offers, "effectivePrice", "bestOffer", "priceText", notes, method, "fetchedAt" FROM price_snapshots WHERE "itemId" = ANY($1::text[]) AND status IN ('ok','suspect') ORDER BY "itemId", store, "fetchedAt" DESC`, ids),
@@ -270,7 +277,16 @@ export async function listItems() {
     if (via && vs && ['ok', 'suspect'].includes(vs.status) && typeof vs.inStock === 'boolean') {
       for (const s of [stores.official?.latest, stores.official?.lastGood]) if (s) { s.inStock = vs.inStock; s.stockVia = via; }
     }
-    return { ...i, stores };
+    // itecharena.com: price now (lowest of its colours), MRP, stock, and the page.
+    const ws = (productsOf.get(i.id) ?? []).map(id => web.get(id)).filter(Boolean) as any[];
+    const priced = ws.filter(w => w.price != null).sort((a, b) => a.price - b.price);
+    const website = ws.length ? {
+      price: priced[0]?.price ?? null, maxPrice: priced.length ? priced[priced.length - 1].price : null,
+      compareAt: priced[0]?.compareAt ?? null, linked: ws.length,
+      inStock: ws.some(w => (w.available ?? 0) > 0), active: ws.some(w => w.status === 'ACTIVE'),
+      websiteUrl: (priced[0] ?? ws[0]).websiteUrl, adminUrl: (priced[0] ?? ws[0]).adminUrl,
+    } : null;
+    return { ...i, stores, website };
   });
 }
 

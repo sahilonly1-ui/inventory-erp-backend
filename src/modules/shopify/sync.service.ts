@@ -452,6 +452,35 @@ async function detectOnce(shop: string, variants: Map<string, ShopVariant>): Pro
   return logged;
 }
 
+// ── Website prices for other pages (Market Prices) ─────────────────────────
+/**
+ * What itecharena.com shows now for these ERP products (through their links): price, MRP,
+ * stock and the page. From the cached Shopify read (at most 10 minutes old). Nothing when the
+ * store isn't connected or can't be read.
+ */
+export async function websiteListing(productIds: string[]) {
+  const out = new Map<string, { variantId: string; price: number | null; compareAt: number | null; available: number | null; status: string; adminUrl: string; websiteUrl: string | null }>();
+  if (!productIds.length) return out;
+  const s = await getSettings();
+  if (!s.shop) return out;
+  const links = await q(`SELECT "productId", "variantId" FROM shopify_links WHERE shop=$1 AND "productId" = ANY($2::text[])`, s.shop, productIds);
+  if (!links.length) return out;
+  let variants: Map<string, ShopVariant>, base: string | null = null;
+  try { [variants, base] = await Promise.all([loadVariants(s.shop, s.locationId), storefrontUrl(s.shop).catch(() => null)]); }
+  catch (e: any) { logger.warn({ err: e?.message }, 'Website prices not read'); return out; }
+  const store = s.shop.replace(/\.myshopify\.com$/, '');
+  for (const l of links) {
+    const v = variants.get(l.variantId);
+    if (!v) continue;
+    out.set(l.productId, {
+      variantId: v.variantId, price: v.price, compareAt: v.compareAt, available: v.available, status: v.status,
+      adminUrl: `https://admin.shopify.com/store/${store}/products/${v.shopifyProductId.split('/').pop()}/variants/${v.variantId.split('/').pop()}`,
+      websiteUrl: base && v.handle ? `${base}/products/${v.handle}?variant=${v.variantId.split('/').pop()}` : null,
+    });
+  }
+  return out;
+}
+
 // ── Automatic linking ──────────────────────────────────────────────────────
 /**
  * Products already on the website get attached to the inventory on their own: every hour
