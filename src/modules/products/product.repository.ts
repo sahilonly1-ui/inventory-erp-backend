@@ -58,6 +58,28 @@ export const productRepository = {
     const vendorIds = toArr(params.vendorId);
     const statuses  = toArr(params.status);
 
+    // Spacing-proof search: "JBL Partybox 330" must find "JBL Party Box 330" (and the
+    // other way round, "Go 5" ↔ "GO5", "Flip6" ↔ "Flip 6"). Each searched word — and the
+    // whole search — is compared with model + brand squashed to letters and digits only.
+    const squash = (t: string) => t.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const squashIds = new Map<string, string[]>();
+    if (params.search?.trim()) {
+      const parts = params.search.trim().split(/\s+/).filter(Boolean);
+      const keys = [...new Set([squash(params.search), ...parts.map(squash)])].filter(k => k.length >= 3);
+      for (const k of keys) {
+        const rows = await prisma.$queryRaw<{ id: string }[]>`
+          SELECT id FROM products
+          WHERE "isDeleted" = false
+            AND regexp_replace(lower(coalesce(brand,'') || ' ' || coalesce(model,'') || ' ' || coalesce(brand,'')), '[^a-z0-9]', '', 'g') LIKE ${'%' + k + '%'}
+          LIMIT 5000`;
+        squashIds.set(k, rows.map(r => r.id));
+      }
+    }
+    const squashOr = (w: string): Prisma.ProductWhereInput[] => {
+      const ids = squashIds.get(squash(w));
+      return ids?.length ? [{ id: { in: ids } }] : [];
+    };
+
     // '__blank__' is a special filter value meaning "no brand" or "no category"
     const blankBrand = brands?.includes('__blank__');
     const blankCat   = catIds?.includes('__blank__');
@@ -96,17 +118,22 @@ export const productRepository = {
             { vendor:   { name: { contains: params.search, mode: 'insensitive' } } },
             { category: { name: { contains: params.search, mode: 'insensitive' } } },
             { imeiUnits: { some: { imei1: { contains: params.search } } } },
+            ...squashOr(params.search),
           ]};
         }
-        // Multi-word: ALL words must match somewhere in the product fields
-        return { AND: words.map((w: string) => ({ OR: [
+        // Multi-word: ALL words must match somewhere in the product fields — or the
+        // whole search matches the name once spaces are ignored ("Partybox" ↔ "Party Box").
+        const allWords: Prisma.ProductWhereInput = { AND: words.map((w: string) => ({ OR: [
           { ean:   { contains: w } },
           { model: { contains: w, mode: 'insensitive' } },
           { brand: { contains: w, mode: 'insensitive' } },
           { description: { contains: w, mode: 'insensitive' } },
           { vendor:   { name: { contains: w, mode: 'insensitive' } } },
           { category: { name: { contains: w, mode: 'insensitive' } } },
-        ]}))};
+          ...squashOr(w),
+        ]})) };
+        const whole = squashOr(params.search);
+        return whole.length ? { OR: [allWords, ...whole] } : allWords;
       })() : {}),
       ...(params.outOfStock ? { stockLevels: { none:  { quantity: { gt: 0 } } } } : {}),
       ...((params as any).withStock ? { stockLevels: { some:  { quantity: { gt: 0 } } } } : {}),
