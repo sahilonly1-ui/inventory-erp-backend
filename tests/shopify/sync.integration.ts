@@ -138,7 +138,7 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   const d = cands.products.find((p: any) => p.productId === 'D');
   check('unlinked product gets the exact website match', [d.suggestions[0]?.variantId, d.suggestions[0]?.score], ['gid://shopify/ProductVariant/4', 99]);
   check('linked products show their link, a deleted one stays listed so it can be unlinked', [!!cands.products.find((p: any) => p.productId === 'A').linked, cands.products.find((p: any) => p.productId === 'C')?.stock], [true, 0]);
-  check('only free variants offered for manual linking', cands.variants.map((v: any) => v.variantId), ['gid://shopify/ProductVariant/4']);
+  check('Choose… lists every website item; linked ones say to which ERP product', cands.variants.map((v: any) => [v.variantId.split('/').pop(), v.linkedTo?.productId ?? null]), [['1', 'A'], ['2', 'B'], ['3', 'C'], ['4', null]]);
   callsBefore = calls.length;
   const ex = await svc.linkAllExact(null);
   const cached = await svc.candidates();
@@ -251,6 +251,16 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   calls.length = 0;
   const oos = await svc.run({ dry: false, stock: false, trigger: 'test' });
   check('store out of stock: website price not touched, waiting price dropped', [oos.priceChanges, oos.held, writes().length, (await svc.listHolds()).length], [0, 0, 0, 0]);
+  console.log('\nMoving a link:\n');
+  await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('M1','M1','M1','Speaker M (Black)','Marshall',1,2),('M2','M2','M2','Speaker M (Black&Brass)','Marshall',1,2)`);
+  shop.variants = [{ ...V(20, 1, 100, 'Marshall'), displayName: 'Speaker M - Black', sku: 'Speaker M (Black & Brass)' }];
+  await svc.loadVariants('t.myshopify.com', 'gid://shopify/Location/1', { fresh: true });
+  await svc.link('M1', 'gid://shopify/ProductVariant/20', null);
+  const cm = (await svc.candidates()).products.find((p: any) => p.productId === 'M2');
+  check('best match already linked elsewhere is shown, with the ERP product holding it', [cm.suggestions.length, cm.takenMatch?.linkedTo?.productId], [0, 'M1']);
+  await svc.link('M2', 'gid://shopify/ProductVariant/20', null, true);
+  const owners = (await db(`SELECT "productId" FROM shopify_links WHERE "variantId"='gid://shopify/ProductVariant/20'`)).rows.map((r: any) => r.productId);
+  check('moved: the website item now belongs to the chosen ERP product only', owners, ['M2']);
   console.log(failures ? `\n${failures} FAILED\n` : '\nAll passed\n');
   await pool.end();
   process.exit(failures ? 1 : 0);

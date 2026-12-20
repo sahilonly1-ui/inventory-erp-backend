@@ -254,19 +254,26 @@ async function buildCandidates(opts: { fresh?: boolean } = {}) {
   const taken = new Set<string>(products.filter(p => p.linkedVariantId).map(p => String(p.linkedVariantId)));
   const rows = products.map(p => {
     const linked = p.linkedVariantId ? variants.get(p.linkedVariantId) : null;
-    const sug = p.linkedVariantId ? [] : suggestCached(p, vlist).filter(g => !taken.has(g.variantId)).slice(0, 3);
+    const all = p.linkedVariantId ? [] : suggestCached(p, vlist);
+    const sug = all.filter(g => !taken.has(g.variantId)).slice(0, 3);
+    // Its best match is already linked to another ERP product: say so (instead of "not on the website").
+    const t = all.find(g => taken.has(g.variantId) && g.score >= 60);
+    const takenBy = t ? products.find(o => String(o.linkedVariantId) === t.variantId) : null;
     return {
       productId: p.id, model: p.deleted ? `${p.model} (deleted in ERP)` : p.model, brand: p.brand, ean: p.ean, category: p.category, stock: p.deleted ? 0 : p.stock, deleted: !!p.deleted,
       linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, check: !!linked && !p.verified && linkLooksWrong(p.model, linked.displayName, linked.sku), verified: !!p.verified, syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
       suggestions: sug.map(g => ({ ...g, name: variants.get(g.variantId)!.displayName, sku: variants.get(g.variantId)!.sku, status: variants.get(g.variantId)!.status })),
+      takenMatch: t && takenBy ? { variantId: t.variantId, name: variants.get(t.variantId)?.displayName ?? '', why: t.why, score: t.score, linkedTo: { productId: takenBy.id, model: takenBy.model } } : null,
     };
   });
   logger.info({ shopifyMs: t1 - t0, totalMs: Date.now() - t0, products: products.length, variants: vlist.length }, 'Shopify link candidates built');
-  const unlinkedVariants = vlist.filter(v => !taken.has(v.variantId)).map(v => ({ variantId: v.variantId, name: v.displayName, sku: v.sku, vendor: v.vendor, status: v.status }));
+  // Every website item for "Choose…" — linked ones say to which ERP product (they can be moved).
+  const owner = new Map<string, { productId: string; model: string }>(products.filter(p => p.linkedVariantId).map(p => [String(p.linkedVariantId), { productId: p.id, model: p.model }]));
+  const unlinkedVariants = vlist.map(v => ({ variantId: v.variantId, name: v.displayName, sku: v.sku, vendor: v.vendor, status: v.status, barcode: v.barcodes?.[0] ?? null, linkedTo: owner.get(v.variantId) ?? null }));
   return { products: rows, variants: unlinkedVariants, variantMap: variants, shop: s.shop, shopifyReadAt: variantCache?.at ?? Date.now() };
 }
 
-export async function link(productId: string, variantId: string, userId: string | null) {
+export async function link(productId: string, variantId: string, userId: string | null, move = false) {
   const s = await requireShop();
   if (!/^gid:\/\/shopify\/ProductVariant\/\d+$/.test(variantId)) throw new Error('Not a Shopify variant id');
   const [p] = await q(`SELECT id FROM products WHERE id=$1 AND "isDeleted"=false`, productId);
@@ -277,7 +284,9 @@ export async function link(productId: string, variantId: string, userId: string 
     : (await gql<any>(s.shop, `query($id: ID!) { productVariant(id: $id) { id displayName product { id } inventoryItem { id } } }`, { id: variantId })).productVariant;
   if (!v) throw new Error('That variant does not exist on Shopify any more');
   const [other] = await q(`SELECT "productId" FROM shopify_links WHERE shop=$1 AND "variantId"=$2 AND "productId"<>$3`, s.shop, variantId, productId);
-  if (other) throw new Error('That Shopify variant is already linked to another ERP product — unlink it there first');
+  if (other && !move) throw new Error('That Shopify variant is already linked to another ERP product — unlink it there first');
+  // The admin chose to move it: the other ERP product loses its link (it stops syncing until linked again).
+  if (other) { await x(`DELETE FROM shopify_links WHERE "productId"=$1`, other.productId); await x(`DELETE FROM shopify_price_holds WHERE "productId"=$1`, other.productId); }
   await x(`INSERT INTO shopify_links ("productId", shop, "variantId", "inventoryItemId", "shopifyProductId", "variantName", "linkedBy", "linkedAt")
            VALUES ($1,$2,$3,$4,$5,$6,$7,now())
            ON CONFLICT ("productId") DO UPDATE SET shop=EXCLUDED.shop, "variantId"=EXCLUDED."variantId", "inventoryItemId"=EXCLUDED."inventoryItemId",
