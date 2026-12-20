@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, tidyListing, variantFromPage, familyTitle, flipkartSlug } from './lib.mjs';
+import { realmeLive, debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, tidyListing, variantFromPage, familyTitle, flipkartSlug } from './lib.mjs';
 
 const API = process.env.API_BASE || 'https://inventory-erp-backend-iplr.onrender.com/api/v1';
 const KEY = process.env.AGENT_KEY;
@@ -624,12 +624,15 @@ async function brandProductData(context, job, url, s) {
   const rmId = /buy\.realme\.com$/.test(u.hostname) && u.pathname.match(/\/in\/goods\/(\d+)/)?.[1];
   if (rmId) {
     const j = await brandJson(context, `https://api.realme.com/in/product/detail?productId=${rmId}`);
-    const skus = Object.values(j?.data || {}).filter(x => x && x.skuId && Number(x.price) > 0);
+    // The detail API has each SKU's regular price; the status API has what the page shows
+    // now: a running "Limited Offer" price (e.g. ₹21,999 instead of ₹22,999) and the stock.
+    const st = (await brandJson(context, `https://api.realme.com/in/product/spu/status?productId=${rmId}`))?.data || {};
+    const skus = Object.values(j?.data || {}).filter(x => x && x.skuId && Number(x.price) > 0).map(x => ({ ...x, ...realmeLive(x, st[x.skuId]) }));
     const want = memOf(name);
     const sc = skus.map(x => ({ x, m: memMatch(`${x.skuName || ''} ${x.productName || ''}`, want) })).filter(o => o.m !== false);
-    sc.sort((a, b) => (b.m === true) - (a.m === true) || a.x.price - b.x.price);
+    sc.sort((a, b) => (b.m === true) - (a.m === true) || (b.x.inStock !== false) - (a.x.inStock !== false) || a.x.livePrice - b.x.livePrice);
     const x = sc[0]?.x;
-    if (x) return { price: Number(x.price), mrp: Number(x.mrpPrice) > Number(x.price) ? Number(x.mrpPrice) : null, inStock: null, title: x.skuName || x.productName, url, how: 'store data (realme)' };
+    if (x) return { price: x.livePrice, mrp: Number(x.mrpPrice) > x.livePrice ? Number(x.mrpPrice) : null, inStock: x.inStock, title: x.skuName || x.productName, url, how: x.limited ? 'store data (realme, limited offer)' : 'store data (realme)' };
   }
   return null;
 }
@@ -1783,7 +1786,8 @@ async function readListing(context, job) {
   const tileMrp = new Map();
   for (const p of pages.values()) for (const sw of p.raw.swatches || []) if (sw.mrp && sw.storage) tileMrp.set(`${sw.storage}/${sw.ram}`, sw.mrp);
   const variants = [...pages.values()].map(p => {
-    const v = variantFromPage(p.raw, { price: p.price, mrp: p.mrp, inStock: p.inStock }, job.store);
+    // Flipkart: only the tile MRP (the page's own "MRP" reading picked up other numbers, e.g. ₹1,04,999 on a ₹13,999 phone).
+    const v = variantFromPage(p.raw, { price: p.price, mrp: job.store === 'flipkart' ? null : p.mrp, inStock: p.inStock }, job.store);
     if (!v.mrp && v.storage) v.mrp = tileMrp.get(`${v.storage}/${v.ram}`) ?? null;
     return { ...v, family: familyTitle(p.raw.docTitle || p.raw.title) };
   });
