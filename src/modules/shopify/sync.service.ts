@@ -404,7 +404,7 @@ async function detectOnce(shop: string, variants: Map<string, ShopVariant>): Pro
     // Changes the ERP made itself since the last look (sync, Fix, approval, listing made or rebuilt).
     const since = new Date(Math.min(...changed.map(c => c.since.getTime())) - 60_000);
     const ours = await q(`SELECT kind, "variantId", "newValue", "createdAt" FROM shopify_sync_log
-                          WHERE dry=false AND status='applied' AND "createdAt" >= $1 AND COALESCE("trigger", '') NOT IN ('shopify-manual', 'shopify-order')`, since.toISOString());
+                          WHERE dry=false AND status='applied' AND "createdAt" >= $1::timestamptz AND COALESCE("trigger", '') NOT IN ('shopify-manual', 'shopify-order')`, since.toISOString());
     const ourFor = (c: typeof changed[number]) => ours.some(o => new Date(o.createdAt) >= new Date(c.since.getTime() - 60_000) && (
       // ours only if the ERP set exactly the value that is there now (a hand edit after it still shows)
       (o.kind === c.kind && o.variantId === c.v.variantId && Number(o.newValue) === Number(c.now)) || (o.kind === 'listing' && o.variantId === c.v.shopifyProductId)));
