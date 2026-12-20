@@ -800,4 +800,12 @@ ALTER TABLE shopify_links ADD COLUMN IF NOT EXISTS "verifiedAt" TIMESTAMPTZ;
 ALTER TABLE shopify_sync_log ADD COLUMN IF NOT EXISTS "trigger" TEXT;
 -- MRP shown on the store page the held price came from (used as the website MRP when the new price is above the ERP MRP)
 ALTER TABLE shopify_price_holds ADD COLUMN IF NOT EXISTS "storeMrp" NUMERIC(12,2);
+-- Last price and stock seen on Shopify per variant: a difference the ERP didn't make is a change made on Shopify (by hand or an order)
+CREATE TABLE IF NOT EXISTS shopify_variant_state (
+  "variantId" TEXT PRIMARY KEY,
+  shop TEXT NOT NULL,
+  price NUMERIC(12,2),
+  available INTEGER,
+  "seenAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE INDEX IF NOT EXISTS shopify_sync_log_live ON shopify_sync_log("createdAt" DESC) WHERE dry = false AND status IN ('applied', 'failed', 'held');

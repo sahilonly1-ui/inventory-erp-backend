@@ -225,6 +225,23 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   const g = (await db(`SELECT "variantId" FROM shopify_links WHERE "productId"='G'`)).rows[0]?.variantId;
   check('…but attaches website products to the inventory (exact match)', g, 'gid://shopify/ProductVariant/7');
 
+  console.log('\nChanges made on Shopify:\n');
+  await db(`DELETE FROM shopify_variant_state`);
+  shop.variants = [V(1, 2, 27000), V(2, 0, 999, 'JBL'), V(5, 0, 100)];
+  const vm = await svc.loadVariants('t.myshopify.com', 'gid://shopify/Location/1', { fresh: true });
+  check('first look: only remembered, nothing logged', await svc.detectShopifyChanges('t.myshopify.com', vm), 0);
+  // ERP changes stock of A to 1 (logged), someone edits B's price by hand, an order sells variant 5? (no order → manual)
+  await db(`INSERT INTO shopify_sync_log ("runId",kind,"productId","variantId",name,"oldValue","newValue",status,reason,dry,"trigger") VALUES ('r','stock','A','gid://shopify/ProductVariant/1','Galaxy A','2','1','applied','x',false,'schedule')`);
+  shop.variants = [V(1, 1, 27000), V(2, 0, 1099, 'JBL'), V(5, 0, 100)];
+  const vm2 = await svc.loadVariants('t.myshopify.com', 'gid://shopify/Location/1', { fresh: true });
+  check('one hand edit found (the ERP\'s own change is not counted)', await svc.detectShopifyChanges('t.myshopify.com', vm2), 1);
+  const man = (await svc.history({ limit: 5 })).rows[0];
+  check('logged as changed on Shopify, with old → new', [man.kind, man.oldValue, man.newValue, man.trigger, man.name], ['price', '999', '1099', 'shopify-manual', 'JBL B']);
+  check('nothing new next time', await svc.detectShopifyChanges('t.myshopify.com', vm2), 0);
+  const mh = (await svc.history({ who: 'manual', limit: 500 })).rows;
+  check('filter: changed by hand on Shopify (earlier test steps also edited the fake store)', [mh[0].newValue, mh.every((r: any) => r.trigger === 'shopify-manual')], ['1099', true]);
+  check('filter: done by the ERP has no hand edits', (await svc.history({ who: 'erp', limit: 500 })).rows.some((r: any) => r.trigger === 'shopify-manual'), false);
+
   console.log(failures ? `\n${failures} FAILED\n` : '\nAll passed\n');
   await pool.end();
   process.exit(failures ? 1 : 0);

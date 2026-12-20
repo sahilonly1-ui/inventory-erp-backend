@@ -363,6 +363,82 @@ export async function linkMany(pairs: { productId: string; variantId: string }[]
   return result;
 }
 
+// ── Changes made on Shopify ────────────────────────────────────────────────
+/**
+ * Compares each variant's price and stock with what was seen last time. A difference the ERP
+ * didn't make (no applied sync/approval/listing entry for it since then) was made on Shopify:
+ * a stock drop covered by a new website order is logged as "Website order", anything else as
+ * "Changed on Shopify" — so History shows hand edits too. Runs on every check (also while the
+ * sync is off). The first time a variant is seen it is only remembered.
+ */
+let detecting: Promise<number> | null = null;
+export function detectShopifyChanges(shop: string, variants: Map<string, ShopVariant>) {
+  if (!detecting) detecting = detectOnce(shop, variants).finally(() => { detecting = null; });
+  return detecting;
+}
+async function detectOnce(shop: string, variants: Map<string, ShopVariant>): Promise<number> {
+  const prev = new Map<string, { price: number | null; available: number | null; seenAt: Date }>((await q(
+    `SELECT "variantId", price::float AS price, available, "seenAt" FROM shopify_variant_state WHERE shop=$1`, shop)).map(r => [r.variantId, r]));
+  const changed: { v: ShopVariant; kind: 'price' | 'stock'; old: number | null; now: number | null; since: Date }[] = [];
+  for (const v of variants.values()) {
+    const p = prev.get(v.variantId);
+    if (!p) continue;
+    if (p.price != null && v.price != null && Math.abs(p.price - v.price) >= 0.005) changed.push({ v, kind: 'price', old: p.price, now: v.price, since: p.seenAt });
+    if (p.available != null && v.available != null && p.available !== v.available) changed.push({ v, kind: 'stock', old: p.available, now: v.available, since: p.seenAt });
+  }
+  let logged = 0;
+  if (changed.length) {
+    // Changes the ERP made itself since the last look (sync, Fix, approval, listing made or rebuilt).
+    const since = new Date(Math.min(...changed.map(c => c.since.getTime())) - 60_000);
+    const ours = await q(`SELECT kind, "variantId", "newValue", "createdAt" FROM shopify_sync_log
+                          WHERE dry=false AND status='applied' AND "createdAt" >= $1 AND COALESCE("trigger", '') NOT IN ('shopify-manual', 'shopify-order')`, since.toISOString());
+    const ourFor = (c: typeof changed[number]) => ours.some(o => new Date(o.createdAt) >= new Date(c.since.getTime() - 60_000) && (
+      // ours only if the ERP set exactly the value that is there now (a hand edit after it still shows)
+      (o.kind === c.kind && o.variantId === c.v.variantId && Number(o.newValue) === Number(c.now)) || (o.kind === 'listing' && o.variantId === c.v.shopifyProductId)));
+    const outside = changed.filter(c => !ourFor(c));
+    // New website orders since then, per variant (a stock drop they cover is a sale, not a hand edit).
+    const sold = new Map<string, number>();
+    if (outside.some(c => c.kind === 'stock' && (c.now ?? 0) < (c.old ?? 0))) {
+      try {
+        let after: string | null = null;
+        for (let page = 0; page < 5; page++) {
+          const d: any = await gql(shop, `query($after: String, $q: String) { orders(first: 50, after: $after, query: $q) {
+            pageInfo { hasNextPage endCursor } nodes { lineItems(first: 100) { nodes { quantity variant { id } } } } } }`,
+            { after, q: `created_at:>'${since.toISOString()}'` });
+          for (const o of d.orders.nodes) for (const li of o.lineItems.nodes) if (li.variant?.id) sold.set(li.variant.id, (sold.get(li.variant.id) ?? 0) + (li.quantity ?? 0));
+          if (!d.orders.pageInfo.hasNextPage) break;
+          after = d.orders.pageInfo.endCursor;
+        }
+      } catch (e: any) { logger.warn({ err: e?.message }, 'Shopify orders not read for change detection'); }
+    }
+    const ids = outside.map(c => c.v.variantId);
+    const names = new Map<string, string>(ids.length ? (await q(`SELECT l."variantId", p.model FROM shopify_links l JOIN products p ON p.id=l."productId" WHERE l."variantId" = ANY($1::text[])`, ids)).map(r => [r.variantId, r.model]) : []);
+    const prodOf = new Map<string, string>(ids.length ? (await q(`SELECT "variantId", "productId" FROM shopify_links WHERE "variantId" = ANY($1::text[])`, ids)).map(r => [r.variantId, r.productId]) : []);
+    for (const c of outside) {
+      const drop = c.kind === 'stock' ? (c.old ?? 0) - (c.now ?? 0) : 0;
+      const order = c.kind === 'stock' && drop > 0 && (sold.get(c.v.variantId) ?? 0) >= drop;
+      await x(`INSERT INTO shopify_sync_log ("runId", kind, "productId", "variantId", name, "oldValue", "newValue", status, reason, dry, "trigger")
+               VALUES ($1,$2,$3,$4,$5,$6,$7,'applied',$8,false,$9)`,
+        crypto.randomUUID(), c.kind, prodOf.get(c.v.variantId) ?? null, c.v.variantId, names.get(c.v.variantId) ?? c.v.displayName,
+        String(c.old ?? ''), String(c.now ?? ''),
+        order ? `sold on the website (order)` : `changed directly on Shopify, not by the ERP${prodOf.has(c.v.variantId) ? '' : ' · not linked to inventory'}`,
+        order ? 'shopify-order' : 'shopify-manual');
+      logged++;
+    }
+    if (logged) logger.info({ logged }, 'Shopify: changes made outside the ERP recorded');
+  }
+  // Remember what is there now (one statement for all variants).
+  const all = [...variants.values()];
+  for (let i = 0; i < all.length; i += 500) {
+    const part = all.slice(i, i + 500);
+    await x(`INSERT INTO shopify_variant_state ("variantId", shop, price, available, "seenAt")
+             SELECT * FROM UNNEST($1::text[], $2::text[], $3::numeric[], $4::int[], $5::timestamptz[])
+             ON CONFLICT ("variantId") DO UPDATE SET shop=EXCLUDED.shop, price=EXCLUDED.price, available=EXCLUDED.available, "seenAt"=EXCLUDED."seenAt"`,
+      part.map(v => v.variantId), part.map(() => shop), part.map(v => v.price), part.map(v => v.available), part.map(() => new Date().toISOString()));
+  }
+  return logged;
+}
+
 // ── Automatic linking ──────────────────────────────────────────────────────
 /**
  * Products already on the website get attached to the inventory on their own: every hour
@@ -548,6 +624,7 @@ async function runOnce(opts: RunOptions) {
   if (!links.length) { summary.ms = Date.now() - started; await setMeta('lastRun', summary); return summary; }
 
   const [variants, orders] = await Promise.all([loadVariants(s.shop, s.locationId, { fresh: true }), doStock ? openOrderUnits(s.shop) : Promise.resolve(new Map<string, number>())]);
+  if (!opts.dry) await detectShopifyChanges(s.shop, variants).catch(e => logger.warn({ err: e?.message }, 'Shopify change detection failed'));
   const ruleRows = doPrice ? await q(`SELECT "brandKey", store FROM shopify_price_rules`) : [];
   const ruleOf = new Map<string, string>(ruleRows.map(r => [r.brandKey, r.store]));
   const rejected = new Map<string, number>((await q(`SELECT "productId", "proposedPrice"::float AS p FROM shopify_price_holds WHERE status='rejected'`)).map(r => [r.productId, r.p]));
@@ -699,13 +776,16 @@ export async function runLog(runId?: string, limit = 500) {
  * Everything the sync actually did on the website (no dry runs, no "skipped"), newest first:
  * stock and price changes, failures, held prices, listings made. Paged by time.
  */
-export async function history(f: { kind?: string; status?: string; q?: string; from?: string; to?: string; before?: string; beforeId?: string; limit?: number }) {
+export async function history(f: { kind?: string; status?: string; who?: string; q?: string; from?: string; to?: string; before?: string; beforeId?: string; limit?: number }) {
   // Only what really reached the website (held prices live on Price approvals); failures on request.
   const where: string[] = [`dry = false`, f.status === 'failed' ? `status = 'failed'` : `status = 'applied'`];
   const p: unknown[] = [];
   const add = (sql: string, v: unknown) => { p.push(v); where.push(sql.replace('?', `$${p.length}`)); };
   if (f.kind && ['stock', 'price', 'listing'].includes(f.kind)) add(`kind = ?`, f.kind);
   if (f.q?.trim()) add(`name ILIKE ?`, `%${f.q.trim()}%`);
+  if (f.who === 'manual') where.push(`"trigger" = 'shopify-manual'`);
+  else if (f.who === 'order') where.push(`"trigger" = 'shopify-order'`);
+  else if (f.who === 'erp') where.push(`COALESCE("trigger", '') NOT IN ('shopify-manual', 'shopify-order')`);
   if (f.from && !isNaN(Date.parse(f.from))) add(`"createdAt" >= ?::timestamptz`, f.from);
   if (f.to && !isNaN(Date.parse(f.to))) add(`"createdAt" < ?::timestamptz`, f.to);
   // "Load more" continues after the last row shown (rows of one run share a timestamp, so the id breaks ties).
@@ -760,7 +840,12 @@ async function withLinks(rows: any[]) {
   return rows.map(r => {
     const v = r.variantId ? variants?.get(r.variantId) : null;
     const handle = v?.handle ?? (r.kind === 'listing' ? byProduct.get(r.variantId) : null);
-    const out: any = { ...r, websiteUrl: base && handle ? `${base}/products/${handle}${v ? `?variant=${v.variantId.split('/').pop()}` : ''}` : null };
+    // The product in Shopify admin (variant page when known) — where the change can be checked or undone.
+    const adminBase = s.shop ? `https://admin.shopify.com/store/${s.shop.replace(/\.myshopify\.com$/, '')}/products` : null;
+    const pid = v?.shopifyProductId ?? (r.kind === 'listing' && String(r.variantId ?? '').includes('/Product/') ? r.variantId : null);
+    const out: any = { ...r,
+      websiteUrl: base && handle ? `${base}/products/${handle}${v ? `?variant=${v.variantId.split('/').pop()}` : ''}` : null,
+      adminUrl: adminBase && pid ? `${adminBase}/${String(pid).split('/').pop()}${v ? `/variants/${v.variantId.split('/').pop()}` : ''}` : null };
     if (r.kind === 'price' && r.productId) {
       const p = src.find(x => x.id === r.productId);
       const store = (String(r.reason ?? '').match(/(?:follows |^)(amazon|flipkart|reliance|croma|official)\b/i)?.[1]?.toLowerCase()) ?? (p ? rules.get(brandKey(p.brand)) : null) ?? null;
@@ -861,6 +946,11 @@ export async function tick() {
   // Attaching website products to the inventory only writes the ERP's link table: runs even while the sync is off.
   await autoLink().catch(e => logger.warn({ err: e?.message }, 'Shopify auto-link failed'));
   const s = await getSettings();
+  // While the sync is off, still notice changes made on Shopify (History shows them).
+  if (s.shop && s.mode !== 'live') {
+    await loadVariants(s.shop, s.locationId, { fresh: true }).then(v => detectShopifyChanges(s.shop!, v))
+      .catch(e => logger.warn({ err: e?.message }, 'Shopify change detection failed'));
+  }
   if (s.mode !== 'live' || !s.shop || !s.locationId) return;
   const doPrice = s.price && Date.now() - lastPriceRun > 29 * 60_000;
   if (doPrice) lastPriceRun = Date.now();
