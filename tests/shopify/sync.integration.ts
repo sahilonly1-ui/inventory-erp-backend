@@ -189,6 +189,14 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   check('price change names the store it followed', pr1?.sourceStore, 'flipkart');
   check('no dry-run rows in history', (await db(`SELECT COUNT(*)::int n FROM shopify_sync_log WHERE dry`)).rows[0].n > 0 && !(await svc.history({ limit: 500 })).rows.some((r: any) => r.dry), true);
 
+  console.log('\nPrice approvals in bulk:\n');
+  await db(`INSERT INTO shopify_price_holds ("productId","currentPrice","proposedPrice",store,reason,status) VALUES ('A',20000,26000,'flipkart','above MRP','pending'),('B',999,1200,'flipkart','x','pending')
+            ON CONFLICT ("productId") DO UPDATE SET status='pending', "proposedPrice"=EXCLUDED."proposedPrice"`);
+  const hl = await svc.listHolds();
+  check('held prices listed with the store they follow', hl.map((h: any) => [h.productId, h.store]).sort(), [['A', 'flipkart'], ['B', 'flipkart']]);
+  const bulkR = await svc.holdsBulk(['A', 'B'], 'reject');
+  check('reject selected: both rejected, none left waiting', [bulkR.done, (await svc.listHolds()).length], [2, 0]);
+
   console.log('\nCheck link marked as right:\n');
   await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('K','K','K','Phone K (Blue)','Samsung',1,100000)`);
   shop.variants.push({ ...V(9, 0, 100), displayName: 'Phone K - Black' }, { ...V(10, 0, 100), displayName: 'Phone K - Blue' });

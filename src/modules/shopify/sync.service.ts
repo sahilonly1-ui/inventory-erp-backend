@@ -771,10 +771,32 @@ async function withLinks(rows: any[]) {
 
 // ── Holds ──────────────────────────────────────────────────────────────────
 export async function listHolds() {
-  return q(`SELECT h."productId", h.store, h.reason, h.status, h."createdAt", h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS "proposedPrice",
-                   p.model, p.brand, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost
-            FROM shopify_price_holds h JOIN products p ON p.id=h."productId"
+  const rows = await q(`SELECT h."productId", h.store, h.reason, h.status, h."createdAt", h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS "proposedPrice",
+                   p.model, p.brand, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, l."variantId",
+                   (SELECT wl.url FROM price_watch_links wl WHERE wl.store=h.store AND wl.url IS NOT NULL
+                      AND wl."itemId" = COALESCE((SELECT g."itemId" FROM price_watch_group_products g WHERE g."productId"=p.id LIMIT 1),
+                                                 (SELECT i.id FROM price_watch_items i WHERE i."productId"=p.id LIMIT 1)) LIMIT 1) AS "sourceUrl"
+            FROM shopify_price_holds h JOIN products p ON p.id=h."productId" LEFT JOIN shopify_links l ON l."productId"=h."productId"
             WHERE h.status='pending' ORDER BY h."createdAt" DESC`);
+  // The page on itecharena.com whose price would change.
+  const s = await getSettings();
+  if (!rows.length || !s.shop) return rows;
+  try {
+    const [variants, base] = await Promise.all([loadVariants(s.shop, s.locationId), storefrontUrl(s.shop)]);
+    return rows.map(r => { const v = r.variantId ? variants.get(r.variantId) : null; return { ...r, websiteUrl: v?.handle ? `${base}/products/${v.handle}?variant=${v.variantId.split('/').pop()}` : null }; });
+  } catch { return rows; }
+}
+
+/** Approve or reject many held prices at once; each one is done on its own, a failure doesn't stop the rest. */
+export async function holdsBulk(productIds: string[], action: 'approve' | 'reject') {
+  if (!Array.isArray(productIds) || !productIds.length) throw new Error('Nothing selected');
+  if (productIds.length > 500) throw new Error('Too many at once (max 500)');
+  const out = { done: 0, failed: [] as { productId: string; reason: string }[] };
+  for (const id of [...new Set(productIds)]) {
+    try { if (action === 'approve') await approveHold(id); else await rejectHold(id); out.done++; }
+    catch (e: any) { out.failed.push({ productId: id, reason: e?.message || 'failed' }); }
+  }
+  return out;
 }
 
 export async function approveHold(productId: string) {

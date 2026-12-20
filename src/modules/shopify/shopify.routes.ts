@@ -83,6 +83,11 @@ router.post('/listings/:id/approve', h(async (req, res) => ok(res, await listing
 router.delete('/listings/:id', h(async (req, res) => ok(res, await listing.cancelJob(req.params.id))));
 
 router.get('/holds', h(async (_req, res) => ok(res, await svc.listHolds())));
+router.post('/holds/bulk', h(async (req, res) => {
+  const action = req.body?.action === 'approve' ? 'approve' : req.body?.action === 'reject' ? 'reject' : null;
+  if (!action) throw new Error('action must be approve or reject');
+  ok(res, await svc.holdsBulk(Array.isArray(req.body?.productIds) ? req.body.productIds.map(String) : [], action));
+}));
 router.post('/holds/:productId/approve', h(async (req, res) => ok(res, await svc.approveHold(req.params.productId))));
 router.post('/holds/:productId/reject', h(async (req, res) => ok(res, await svc.rejectHold(req.params.productId))));
 
