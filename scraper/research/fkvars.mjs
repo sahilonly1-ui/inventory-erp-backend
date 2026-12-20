@@ -19,8 +19,8 @@ for (const start of LIST) {
     const r = await page.evaluate(readPage, 'flipkart').catch(e => ({ err: e.message }));
     const h1 = await page.evaluate(() => document.querySelector('h1')?.textContent?.trim());
     console.log('VAR ' + JSON.stringify({ h1, price: r.price, inStock: r.inStock, pid }));
-    const links = await page.evaluate(() => [...document.querySelectorAll('a[href*="/p/"]')].filter(a => { const b = a.getBoundingClientRect(); return b.top + scrollY < 520 && b.top + scrollY > 300 && b.left > 700; }).map(a => new URL(a.getAttribute('href'), location.href).href));
-    for (const l of links) if (/nova-2-pro/.test(l) || /nova-2-neo/.test(l) || /nova-2-5g/.test(l)) queue.push(l);
+    const links = await page.evaluate(() => [...document.querySelectorAll('a[href*="/p/"]')].filter(a => { const b = a.getBoundingClientRect(); return b.top + scrollY < 560 && b.top + scrollY > 150; }).map(a => new URL(a.getAttribute('href'), location.href).href));
+    for (const l of links) if (new RegExp(process.env.SLUG || 'nova-2-pro').test(l)) queue.push(l);
   }
   await page.close();
 }
