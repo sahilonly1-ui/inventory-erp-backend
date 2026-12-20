@@ -242,7 +242,8 @@ async function buildCandidates(opts: { fresh?: boolean } = {}) {
     sl AS (SELECT "productId", SUM(quantity) AS q FROM stock_levels GROUP BY "productId")
     SELECT p.id, p.model, p.sku, p.brand, p.ean, p."isDeleted" AS deleted, c.name AS category,
            (CASE WHEN COALESCE(u.total, 0) > 0 OR COALESCE(u.held, 0) > 0 THEN u.total ELSE COALESCE(sl.q, 0) END)::int AS stock,
-           l."variantId" AS "linkedVariantId", l."syncStock", l."syncPrice"
+           l."variantId" AS "linkedVariantId", l."syncStock", l."syncPrice",
+           (l."verifiedVariantId" IS NOT NULL AND l."verifiedVariantId" = l."variantId") AS verified
     FROM products p
     LEFT JOIN product_categories c ON c.id=p."categoryId"
     LEFT JOIN shopify_links l ON l."productId"=p.id AND l.shop=$1
@@ -256,7 +257,7 @@ async function buildCandidates(opts: { fresh?: boolean } = {}) {
     const sug = p.linkedVariantId ? [] : suggestCached(p, vlist).filter(g => !taken.has(g.variantId)).slice(0, 3);
     return {
       productId: p.id, model: p.deleted ? `${p.model} (deleted in ERP)` : p.model, brand: p.brand, ean: p.ean, category: p.category, stock: p.deleted ? 0 : p.stock, deleted: !!p.deleted,
-      linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, check: !!linked && linkLooksWrong(p.model, linked.displayName, linked.sku), syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
+      linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, check: !!linked && !p.verified && linkLooksWrong(p.model, linked.displayName, linked.sku), verified: !!p.verified, syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
       suggestions: sug.map(g => ({ ...g, name: variants.get(g.variantId)!.displayName, sku: variants.get(g.variantId)!.sku, status: variants.get(g.variantId)!.status })),
     };
   });
@@ -280,10 +281,23 @@ export async function link(productId: string, variantId: string, userId: string 
   await x(`INSERT INTO shopify_links ("productId", shop, "variantId", "inventoryItemId", "shopifyProductId", "variantName", "linkedBy", "linkedAt")
            VALUES ($1,$2,$3,$4,$5,$6,$7,now())
            ON CONFLICT ("productId") DO UPDATE SET shop=EXCLUDED.shop, "variantId"=EXCLUDED."variantId", "inventoryItemId"=EXCLUDED."inventoryItemId",
-             "shopifyProductId"=EXCLUDED."shopifyProductId", "variantName"=EXCLUDED."variantName", "linkedBy"=EXCLUDED."linkedBy", "linkedAt"=now()`,
+             "shopifyProductId"=EXCLUDED."shopifyProductId", "variantName"=EXCLUDED."variantName", "linkedBy"=EXCLUDED."linkedBy", "linkedAt"=now(),
+             "verifiedVariantId"=NULL, "verifiedBy"=NULL, "verifiedAt"=NULL`,
     productId, s.shop, v.id, v.inventoryItem.id, v.product.id, v.displayName, userId);
   await x(`DELETE FROM shopify_price_holds WHERE "productId"=$1`, productId);
   return { ok: true, name: v.displayName };
+}
+
+/**
+ * The admin looked at a "Check link" warning and the link is right: don't warn again for this
+ * website variant. Linking the product to another variant brings the check back.
+ */
+export async function verifyLink(productId: string, userId: string | null, ok = true) {
+  const n = await x(ok
+    ? `UPDATE shopify_links SET "verifiedVariantId"="variantId", "verifiedBy"=$2, "verifiedAt"=now() WHERE "productId"=$1`
+    : `UPDATE shopify_links SET "verifiedVariantId"=NULL, "verifiedBy"=NULL, "verifiedAt"=NULL WHERE "productId"=$1`, productId, ...(ok ? [userId] : []));
+  if (!n) throw new Error('This product is not linked any more — refresh');
+  return { ok: true };
 }
 
 export async function unlink(productId: string) {
@@ -434,7 +448,7 @@ export async function mismatches(opts: { fresh?: boolean } = {}) {
       const v = variantMap.get(p.linked.variantId);
       const m = base(p, v);
       if (!v) { out.push({ ...m, type: 'variant_missing', detail: 'The website item it was linked to was deleted on Shopify — link it again or create the listing' }); continue; }
-      const why = linkProblem(p.model, v.displayName, v.sku);
+      const why = p.linked.verified ? null : linkProblem(p.model, v.displayName, v.sku);
       if (why) out.push({ ...m, type: 'check_link', detail: `Linked to website "${v.displayName}" — ${why}. Stock and price of the wrong variant would be changed: link the right one.` });
       if (s.locationId) {
         if (!v.tracked) out.push({ ...m, type: 'not_tracked', detail: 'Shopify is not counting stock for this item — turn on "Track quantity" or the website can oversell' });

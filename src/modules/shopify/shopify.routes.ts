@@ -54,6 +54,7 @@ router.put('/links/:productId', h(async (req, res) => {
 }));
 router.patch('/links/:productId', h(async (req, res) => ok(res, await svc.setLinkFlags(req.params.productId, req.body ?? {}))));
 router.delete('/links/:productId', h(async (req, res) => ok(res, await svc.unlink(req.params.productId))));
+router.post('/links/:productId/verify', h(async (req, res) => ok(res, await svc.verifyLink(req.params.productId, req.user?.id ?? null, req.body?.ok !== false))));
 router.post('/links/bulk', h(async (req, res) => ok(res, await svc.linkMany(Array.isArray(req.body?.pairs) ? req.body.pairs.map((p: any) => ({ productId: String(p?.productId ?? ''), variantId: String(p?.variantId ?? '') })) : [], req.user?.id ?? null))));
 router.post('/links/confirm-exact', h(async (req, res) => ok(res, await svc.linkAllExact(req.user?.id ?? null))));
 router.get('/mismatches', h(async (req, res) => ok(res, await svc.mismatches({ fresh: req.query.fresh === '1' }))));

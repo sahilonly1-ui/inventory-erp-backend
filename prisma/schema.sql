@@ -792,3 +792,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS shopify_listing_jobs_family_uq ON shopify_list
 ALTER TABLE shopify_listing_jobs ADD COLUMN IF NOT EXISTS approval JSONB;
 ALTER TABLE shopify_listing_jobs ADD COLUMN IF NOT EXISTS "allowed" TEXT[] NOT NULL DEFAULT '{}';
 ALTER TABLE shopify_listing_jobs ADD COLUMN IF NOT EXISTS "approvedBy" TEXT;
+-- An admin checked a "Check link" warning and said the link is right (only for that website variant)
+ALTER TABLE shopify_links ADD COLUMN IF NOT EXISTS "verifiedVariantId" TEXT;
+ALTER TABLE shopify_links ADD COLUMN IF NOT EXISTS "verifiedBy" TEXT;
+ALTER TABLE shopify_links ADD COLUMN IF NOT EXISTS "verifiedAt" TIMESTAMPTZ;

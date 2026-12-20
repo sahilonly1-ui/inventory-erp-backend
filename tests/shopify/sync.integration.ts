@@ -179,6 +179,19 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   const inv2 = calls.find(c => c.query.includes('inventorySetQuantities'));
   check('Fix sets only the chosen product to the inventory figure', [fx.stockChanges, inv2?.variables.input.quantities.map((q: any) => [q.quantity, q.changeFromQuantity])], [1, [[2, 5]]]);
 
+  console.log('\nCheck link marked as right:\n');
+  await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('K','K','K','Phone K (Blue)','Samsung',1,100000)`);
+  shop.variants.push({ ...V(9, 0, 100), displayName: 'Phone K - Black' }, { ...V(10, 0, 100), displayName: 'Phone K - Blue' });
+  await db(`INSERT INTO shopify_links ("productId",shop,"variantId","inventoryItemId","shopifyProductId") VALUES ('K','t.myshopify.com','gid://shopify/ProductVariant/9','gid://shopify/InventoryItem/9','gid://shopify/Product/9')`);
+  const ck = async () => (await svc.mismatches({ fresh: true })).rows.filter((r: any) => r.type === 'check_link' && r.productId === 'K').length;
+  check('colour differs → Check link', await ck(), 1);
+  await svc.verifyLink('K', 'u1');
+  check('marked as right → not shown again', await ck(), 0);
+  await svc.link('K', 'gid://shopify/ProductVariant/10', null);
+  await svc.link('K', 'gid://shopify/ProductVariant/9', null);
+  check('linked to another variant (even back again) → checked again', await ck(), 1);
+  await db(`DELETE FROM shopify_links WHERE "productId"='K'`);
+
   console.log('\nSwitched off:\n');
   await svc.saveSettings({ mode: 'off' });
   await db(`DELETE FROM shopify_links WHERE "productId" IN ('F','H')`);
