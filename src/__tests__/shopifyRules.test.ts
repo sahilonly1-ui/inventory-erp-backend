@@ -147,7 +147,10 @@ check('stale price can never be accepted', L.newListingPrice({ price: 100, statu
   check('right variant: no problem', [LP('Ai+ Nova 2 5G 4/64GB (Black)', 'Ai+ Nova 2 5G - 4 GB RAM + 64 GB / Black', null), LP('Samsung Galaxy A17 5G (Blue, 128 GB) (8 GB RAM)', 'Samsung Galaxy A17 5G - 8GB/128GB / Blue', null), LP('Galaxy S25 (Titanium Grey, 256GB)', 'Galaxy S25 - 256GB / Titanium Gray', null)], [null, null, null]);
   check('other storage flagged', /storage differs/.test(LP('Ai+ Nova 2 5G 6/128GB (Black)', 'Ai+ Nova 2 5G - 4 GB RAM + 64 GB / Black', null)), true);
   check('other RAM flagged', /RAM differs/.test(LP('Galaxy A17 8/128GB (Blue)', 'Galaxy A17 - 6GB/128GB / Blue', null)), true);
-  check('other colour flagged', /colour "blue"/.test(LP('Galaxy A17 8/128GB (Blue)', 'Galaxy A17 - 8GB/128GB / Black', null)), true);
+  check('marketing colour names with the same base colour are fine', [LP('Boat Stone 135 Bluetooth Speaker (Space Grey)', 'Boat Stone 135 Portable Wireless Speaker - Grey', 'Boat Stone 135 Bluetooth Speaker (Grey)'),
+    LP('Boat Rockerz 650 Pro Wireless Headphone (Silver Frost)', 'Boat Rockerz 650 Pro Bluetooth Over Ear Headphones with Mic - Silver', null), LP('Boat Stone 358 Pro Bluetooth Speaker (Raging Black)', 'Boat Stone 358 Pro Bluetooth Speaker - Black', null)], [null, null, null]);
+  check('different base colour still flagged, with the full colour name', LP('Boat Stone 358 Pro Bluetooth Speaker (Groovy Grey)', 'Boat Stone 358 Pro Bluetooth Speaker - Ice Melt', null), 'colour "Groovy Grey" (Gray) but the website item is Blue');
+  check('other colour flagged', /colour "blue"/i.test(LP('Galaxy A17 8/128GB (Blue)', 'Galaxy A17 - 8GB/128GB / Black', null)), true);
 }
 check('SEO description ≤160', M.seoDescription('Ai+ Nova 2 5G', ['6000 mAh Battery', '50MP Camera', '4 GB RAM | 64 GB ROM']).length <= 160, true);
 check('spec labels readable', [L.specLabel('ramStorage'), L.specLabel('os'), L.specLabel('frontCamera'), L.specLabel('Display')], ['RAM & Storage', 'OS', 'Front Camera', 'Display']);

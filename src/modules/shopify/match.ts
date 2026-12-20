@@ -4,6 +4,7 @@
  */
 
 import { memOf } from './listing.rules';
+import { baseColours } from './listing.meta';
 
 export interface ErpLite { id: string; model: string; sku: string; brand: string; ean?: string | null }
 export interface VariantLite {
@@ -80,6 +81,14 @@ export function suggest(p: ErpLite, variants: VariantLite[], max = 3, skip?: Set
 /** Only these are offered for one-click "confirm all": same barcode or same name as the website SKU. */
 export const isExact = (s: Suggestion) => s.score >= 99;
 
+/** The colour as written in the ERP name: "(Space Grey)" → "Space Grey", "(Blue, 128 GB) (8 GB RAM)" → "Blue". */
+function colourPhrase(model: string): string {
+  const parts: string[] = [];
+  for (const m of String(model ?? '').matchAll(/\(([^()]*)\)/g))
+    for (const p of m[1].split(',')) if (p.trim() && !/\d|\b(ram|rom|gb|tb)\b/i.test(p)) parts.push(p.trim());
+  return parts.join(', ');
+}
+
 /** Colour words of an ERP name: every bracket, minus RAM/storage ("(Blue, 128 GB) (8 GB RAM)" → blue). */
 function colourTokens(model: string): Set<string> {
   const out = new Set<string>();
@@ -99,8 +108,14 @@ export function linkProblem(model: string, websiteName: string, websiteSku: stri
   if (a.ram && b.ram && a.ram !== b.ram) return `RAM differs (${a.ram} GB in ERP, ${b.ram} GB on website)`;
   const want = colourTokens(model);
   const have = tokens(web.replace(/grey/gi, 'gray'));
-  const missing = [...want].filter(t => !have.has(t));
-  if (missing.length) return `colour "${missing.join(' ')}" not in the website name`;
-  return null;
+  if (![...want].some(t => !have.has(t))) return null;   // every colour word is there
+  // Marketing names differ ("Space Grey" ↔ "Grey", "Silver Frost" ↔ "Silver"): the same base colour is enough.
+  const phrase = colourPhrase(model);
+  const mine = baseColours(phrase);
+  const theirs = new Set(baseColours(web));
+  if (mine.length && mine.some(c => theirs.has(c))) return null;
+  return mine.length && theirs.size
+    ? `colour "${phrase}" (${mine.join('/')}) but the website item is ${[...theirs].join('/')}`
+    : `colour "${phrase}" not in the website name`;
 }
 export const linkLooksWrong = (model: string, websiteName: string, websiteSku: string | null) => linkProblem(model, websiteName, websiteSku) !== null;

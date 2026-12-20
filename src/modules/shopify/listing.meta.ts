@@ -138,6 +138,15 @@ export function baseColour(name: string): { base: string; hex: string } | null {
   return hit ? { base: hit[0], hex: hit[1] } : null;
 }
 
+/** Every base colour a text mentions: "Ice Melt (Gray)" → Blue, Gray. */
+export function baseColours(text: string): string[] {
+  const n = String(text ?? '').replace(/grey/gi, 'Gray');
+  const out = new Set<string>();
+  for (const [b] of BASE_COLOURS) if (new RegExp(`\\b${b}\\b`, 'i').test(n)) out.add(b);
+  for (const [re, b] of SHADES) if (re.test(n)) out.add(b);
+  return [...out];
+}
+
 /** Shopify category fields a listing should carry, as entry labels (resolved / created by the service). */
 export function categoryWants(i: { category: string | null; rows: Row[]; title: string; colours: string[] }): CategoryWant[] {
   const f = finder(i.rows);
