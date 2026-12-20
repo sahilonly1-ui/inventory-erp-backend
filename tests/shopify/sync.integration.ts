@@ -158,11 +158,35 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   check('IMEI product: 2 regular in stock (demo and sold not counted)', truth.find((t: any) => t[0] === 'G')[1], 2);
   check('only a demo unit → 0', truth.find((t: any) => t[0] === 'H')[1], 0);
 
+  console.log('\nMismatches:\n');
+  shop.variants = [V(1, 5, 30000), V(2, 0, 999, 'JBL'), V(3, 0, 9000), { ...V(4, 0, 500), sku: 'Galaxy New' }, V(5, 0, 100), V(6, 0, 100), { ...V(7, 3, 700), sku: 'Phone G', displayName: 'Phone G - Black' },
+    { ...V(8, 0, 100), inventoryItem: { id: 'gid://shopify/InventoryItem/8', tracked: false, inventoryLevel: null } }];
+  await db(`INSERT INTO shopify_links ("productId",shop,"variantId","inventoryItemId","shopifyProductId") VALUES ('F','t.myshopify.com','gid://shopify/ProductVariant/8','gid://shopify/InventoryItem/8','gid://shopify/Product/8'),
+            ('H','t.myshopify.com','gid://shopify/ProductVariant/99','gid://shopify/InventoryItem/99','gid://shopify/Product/99')`);
+  await db(`UPDATE products SET "sellingPrice"=100000 WHERE id IN ('D','E','F','G','H')`);
+  calls.length = 0;
+  const mm = await svc.mismatches({ fresh: true });
+  const of = (t: string) => mm.rows.filter((r: any) => r.type === t);
+  check('reading mismatches writes nothing to Shopify', calls.filter(c => c.query.trim().startsWith('mutation')).length, 0);
+  check('stock: website 5, inventory 3 with 1 open order → should be 2', of('stock').map((r: any) => [r.productId, r.websiteQty, r.erpStock, r.target]), [['A', 5, 3, 2]]);
+  check('price above MRP flagged', of('price_above_mrp').map((r: any) => r.productId), ['A']);
+  check('in stock in ERP, not on the website — with the likely website item', of('erp_only').map((r: any) => [r.productId, r.suggestion?.variantId]), [['G', 'gid://shopify/ProductVariant/7']]);
+  check('on sale on the website, not in inventory — with the likely ERP product', of('website_only').map((r: any) => [r.variantId, r.suggestion?.productId]), [['gid://shopify/ProductVariant/7', 'G']]);
+  check('untracked and deleted website items flagged', [of('not_tracked').map((r: any) => r.productId), of('variant_missing').map((r: any) => r.productId)], [['F'], ['H']]);
+  check('in-sync products not listed', mm.rows.some((r: any) => ['B', 'D', 'E'].includes(r.productId)), false);
+  calls.length = 0;
+  const fx = await svc.fixStock(['A']);
+  const inv2 = calls.find(c => c.query.includes('inventorySetQuantities'));
+  check('Fix sets only the chosen product to the inventory figure', [fx.stockChanges, inv2?.variables.input.quantities.map((q: any) => [q.quantity, q.changeFromQuantity])], [1, [[2, 5]]]);
+
   console.log('\nSwitched off:\n');
   await svc.saveSettings({ mode: 'off' });
+  await db(`DELETE FROM shopify_links WHERE "productId" IN ('F','H')`);
   calls.length = 0;
   await svc.tick();
-  check('tick does nothing while off', calls.length, 0);
+  check('tick while off never writes to Shopify', calls.filter(c => c.query.trim().startsWith('mutation')).length, 0);
+  const g = (await db(`SELECT "variantId" FROM shopify_links WHERE "productId"='G'`)).rows[0]?.variantId;
+  check('…but attaches website products to the inventory (exact match)', g, 'gid://shopify/ProductVariant/7');
 
   console.log(failures ? `\n${failures} FAILED\n` : '\nAll passed\n');
   await pool.end();

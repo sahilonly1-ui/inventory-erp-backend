@@ -255,7 +255,7 @@ async function buildCandidates(opts: { fresh?: boolean } = {}) {
     const linked = p.linkedVariantId ? variants.get(p.linkedVariantId) : null;
     const sug = p.linkedVariantId ? [] : suggestCached(p, vlist).filter(g => !taken.has(g.variantId)).slice(0, 3);
     return {
-      productId: p.id, model: p.deleted ? `${p.model} (deleted in ERP)` : p.model, brand: p.brand, ean: p.ean, category: p.category, stock: p.deleted ? 0 : p.stock,
+      productId: p.id, model: p.deleted ? `${p.model} (deleted in ERP)` : p.model, brand: p.brand, ean: p.ean, category: p.category, stock: p.deleted ? 0 : p.stock, deleted: !!p.deleted,
       linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, check: !!linked && linkLooksWrong(p.model, linked.displayName, linked.sku), syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
       suggestions: sug.map(g => ({ ...g, name: variants.get(g.variantId)!.displayName, sku: variants.get(g.variantId)!.sku, status: variants.get(g.variantId)!.status })),
     };
@@ -347,6 +347,128 @@ export async function linkMany(pairs: { productId: string; variantId: string }[]
     if (n) result.linked++; else skip('already linked (product or website item)');
   }
   return result;
+}
+
+// ── Automatic linking ──────────────────────────────────────────────────────
+/**
+ * Products already on the website get attached to the inventory on their own: every hour
+ * (and after a website listing is made) each ERP product with exactly one exact match
+ * (same barcode, or website SKU = ERP name) that nobody else claims is linked. Anything
+ * less certain is left for the admin on the Mismatches / Link pages. Only the ERP's own
+ * link table is written — nothing changes on the website.
+ */
+let lastAutoLink = 0;
+export async function autoLink(force = false) {
+  const s = await getSettings();
+  if (!s.shop) return { linked: 0, skipped: 0 };
+  if (!force && Date.now() - lastAutoLink < 55 * 60_000) return { linked: 0, skipped: 0 };
+  lastAutoLink = Date.now();
+  const r = await linkAllExact(null);
+  if (r.linked) logger.info(r, 'Shopify: products already on the website linked automatically');
+  await setMeta('lastAutoLink', { ...r, at: new Date().toISOString() });
+  return r;
+}
+
+// ── Mismatches ─────────────────────────────────────────────────────────────
+export type MismatchType =
+  | 'stock'            // linked, but the website shows a different quantity than the ERP
+  | 'website_only'     // on the website with stock, not attached to any ERP product
+  | 'erp_only'         // in stock in the ERP, not attached to anything on the website
+  | 'variant_missing'  // linked website item was deleted on Shopify
+  | 'not_tracked'      // Shopify isn't counting stock for it
+  | 'not_at_location'  // not stocked at the sync location
+  | 'check_link'       // linked to a website item whose name looks like a different product
+  | 'price_below_cost' // website price under ERP cost
+  | 'price_above_mrp'; // website price over ERP MRP
+
+export interface Mismatch {
+  type: MismatchType; productId: string | null; model: string | null; brand: string | null; category: string | null;
+  variantId: string | null; shopifyProductId: string | null; websiteName: string | null; websiteStatus: string | null;
+  erpStock: number | null; websiteQty: number | null; openOrders: number; target: number | null;
+  websitePrice: number | null; mrp: number | null; cost: number | null; syncStock: boolean | null;
+  detail: string;
+  /** Best guess for an unattached item: the ERP product / website item it is most likely to be. */
+  suggestion: { productId?: string; model?: string; variantId?: string; name?: string; score: number; why: string } | null;
+}
+
+/**
+ * Everything where the website and the inventory disagree, worked out from one read of the
+ * Shopify catalogue (cached 10 minutes; fresh=1 reads it again).
+ */
+export async function mismatches(opts: { fresh?: boolean } = {}) {
+  const s = await requireShop();
+  const [{ products, variantMap, shopifyReadAt }, orders] = await Promise.all([
+    buildCandidates(opts),
+    s.locationId ? openOrderUnits(s.shop).catch(() => new Map<string, number>()) : Promise.resolve(new Map<string, number>()),
+  ]);
+  const ids = products.filter(p => p.linked).map(p => p.productId);
+  const prices = new Map<string, { mrp: number | null; cost: number | null }>((ids.length ? await q(
+    `SELECT id, "sellingPrice"::float AS mrp, "costPrice"::float AS cost FROM products WHERE id = ANY($1::text[])`, ids) : [])
+    .map(r => [r.id, { mrp: r.mrp, cost: r.cost }]));
+
+  const out: Mismatch[] = [];
+  const base = (p: any, v: ShopVariant | undefined | null): Mismatch => ({
+    type: 'stock', productId: p?.productId ?? null, model: p?.model ?? null, brand: p?.brand ?? v?.vendor ?? null, category: p?.category ?? null,
+    variantId: v?.variantId ?? p?.linked?.variantId ?? null, shopifyProductId: v?.shopifyProductId ?? null, websiteName: v?.displayName ?? p?.linked?.name ?? null, websiteStatus: v?.status ?? null,
+    erpStock: p ? p.stock : null, websiteQty: v?.available ?? null, openOrders: v ? orders.get(v.variantId) ?? 0 : 0, target: null,
+    websitePrice: v?.price ?? null, mrp: p ? prices.get(p.productId)?.mrp ?? null : null, cost: p ? prices.get(p.productId)?.cost ?? null : null,
+    syncStock: p?.linked ? p.linked.syncStock !== false : null, detail: '', suggestion: null,
+  });
+
+  // Who suggests which website item (for website items nobody is attached to).
+  const claimedBy = new Map<string, { productId: string; model: string; score: number; why: string }>();
+  for (const p of products) {
+    if (p.linked || p.deleted) continue;
+    for (const g of p.suggestions) {
+      const cur = claimedBy.get(g.variantId);
+      if (!cur || g.score > cur.score) claimedBy.set(g.variantId, { productId: p.productId, model: p.model, score: g.score, why: g.why });
+    }
+  }
+
+  for (const p of products) {
+    if (p.linked) {
+      const v = variantMap.get(p.linked.variantId);
+      const m = base(p, v);
+      if (!v) { out.push({ ...m, type: 'variant_missing', detail: 'The website item it was linked to was deleted on Shopify — link it again or create the listing' }); continue; }
+      if (p.linked.check) out.push({ ...m, type: 'check_link', detail: `ERP "${p.model}" is linked to website "${v.displayName}" — the names look like different products` });
+      if (s.locationId) {
+        if (!v.tracked) out.push({ ...m, type: 'not_tracked', detail: 'Shopify is not counting stock for this item — turn on "Track quantity" or the website can oversell' });
+        else if (v.available === null) out.push({ ...m, type: 'not_at_location', detail: 'Not stocked at the sync location on Shopify' });
+        else {
+          const target = websiteQuantity(p.deleted ? 0 : p.stock, m.openOrders);
+          if (v.available !== target) out.push({ ...m, type: 'stock', target,
+            detail: `Website shows ${v.available}, inventory has ${p.stock}${m.openOrders ? ` (${m.openOrders} in open website orders)` : ''} → should be ${target}${p.linked.syncStock === false ? ' · stock sync is off for this product' : ''}` });
+        }
+      }
+      if (!p.deleted && v.price != null) {
+        if (m.cost && v.price < m.cost) out.push({ ...m, type: 'price_below_cost', detail: `Website price ₹${v.price} is below cost ₹${Math.round(m.cost)}` });
+        if (m.mrp && v.price > Math.round(m.mrp)) out.push({ ...m, type: 'price_above_mrp', detail: `Website price ₹${v.price} is above MRP ₹${Math.round(m.mrp)}` });
+      }
+    } else if (!p.deleted && p.stock > 0) {
+      const g = p.suggestions[0];
+      out.push({ ...base(p, null), type: 'erp_only', variantId: null, websiteName: null,
+        detail: g ? `In stock (${p.stock}) but not attached to the website — looks like "${variantMap.get(g.variantId)?.displayName}"` : `In stock (${p.stock}) but not on the website`,
+        suggestion: g ? { variantId: g.variantId, name: variantMap.get(g.variantId)?.displayName, score: g.score, why: g.why } : null });
+    }
+  }
+  const linkedIds = new Set(products.filter(p => p.linked).map(p => p.linked!.variantId));
+  for (const v of variantMap.values()) {
+    if (linkedIds.has(v.variantId) || v.status !== 'ACTIVE' || !v.tracked || !(Number(v.available) > 0)) continue;
+    const g = claimedBy.get(v.variantId) ?? null;
+    out.push({ ...base(null, v), type: 'website_only',
+      detail: `On sale on the website (${v.available} in stock) but not attached to any inventory product${g ? ` — looks like "${g.model}"` : ''}`,
+      suggestion: g ? { productId: g.productId, model: g.model, score: g.score, why: g.why } : null });
+  }
+  const counts: Record<string, number> = {};
+  for (const m of out) counts[m.type] = (counts[m.type] ?? 0) + 1;
+  return { rows: out, counts, mode: s.mode, shopifyReadAt, lastAutoLink: await getMeta('lastAutoLink'), checkedAt: new Date().toISOString() };
+}
+
+/** Admin pressed "Fix": set the website quantity of these products to the inventory figure now. */
+export async function fixStock(productIds: string[]) {
+  if (!Array.isArray(productIds) || !productIds.length) throw new Error('Nothing selected');
+  if (productIds.length > 2000) throw new Error('Too many at once (max 2000)');
+  return run({ dry: false, stock: true, price: false, productIds, trigger: 'mismatch-fix' });
 }
 
 // ── Price rules ────────────────────────────────────────────────────────────
@@ -614,6 +736,8 @@ export function stockMaybeChanged() { dirtyAll = true; schedulePush(); }
 /** Called by the scheduler. Full stock check every tick, prices every 30 minutes. */
 let lastPriceRun = 0;
 export async function tick() {
+  // Attaching website products to the inventory only writes the ERP's link table: runs even while the sync is off.
+  await autoLink().catch(e => logger.warn({ err: e?.message }, 'Shopify auto-link failed'));
   const s = await getSettings();
   if (s.mode !== 'live' || !s.shop || !s.locationId) return;
   const doPrice = s.price && Date.now() - lastPriceRun > 29 * 60_000;
