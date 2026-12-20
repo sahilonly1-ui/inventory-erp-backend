@@ -21,6 +21,7 @@ import { STORE_KEYS } from '../pricewatch/stores';
 import { gql, installedShops } from './client';
 import { SHOPIFY_SCOPES, REQUIRED_SCOPES } from './oauth';
 import { brandKey, compareAtFor, decidePrice, websiteMrp, websiteQuantity } from './rules';
+import { memOf } from './listing.rules';
 import { suggest, isExact, linkLooksWrong, linkProblem, VariantLite } from './match';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
@@ -481,6 +482,19 @@ export async function websiteListing(productIds: string[]) {
   return out;
 }
 
+/**
+ * Store page title of another RAM/storage than the ERP product ("… (Blue, 128 GB) (6 GB RAM)" for
+ * an 8/128 product): what it is, or null when it matches or can't be told.
+ */
+export function otherVariant(erpModel: string, storeTitle: string | null | undefined): string | null {
+  if (!storeTitle) return null;
+  const a = memOf(erpModel), b = memOf(storeTitle);
+  const diff: string[] = [];
+  if (a.storage && b.storage && a.storage !== b.storage) diff.push(`${b.storage} GB storage`);
+  if (a.ram && b.ram && a.ram !== b.ram) diff.push(`${b.ram} GB RAM`);
+  return diff.length ? diff.join(', ') : null;
+}
+
 // ── Automatic linking ──────────────────────────────────────────────────────
 /**
  * Products already on the website get attached to the inventory on their own: every hour
@@ -674,7 +688,7 @@ async function runOnce(opts: RunOptions) {
   // Latest clean reading per item+store, for the items we need.
   const need = links.filter(l => l.itemId && ruleOf.has(brandKey(l.brand))).map(l => l.itemId);
   const snaps = need.length ? await q(`
-    SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, mrp::float AS mrp, "inStock", "fetchedAt"
+    SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, mrp::float AS mrp, "inStock", title, "fetchedAt"
     FROM price_snapshots WHERE "itemId" = ANY($1::text[]) ORDER BY "itemId", store, "fetchedAt" DESC`, [...new Set(need)]) : [];
   const snapOf = (itemId: string, store: string) => snaps.find(r => r.itemId === itemId && r.store === store);
 
@@ -705,6 +719,14 @@ async function runOnce(opts: RunOptions) {
       if (!store) continue; // brand has no rule: price is left alone
       if (!l.itemId) { log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: '', status: 'skipped', reason: 'not on Market Prices yet' }); summary.skipped++; continue; }
       const snap = snapOf(l.itemId, store);
+      // The store page must be this variant: a page of another RAM/storage (wrong link, or the
+      // store opened a different option) gives a wrong price — never use it.
+      const other = snap ? otherVariant(l.model, snap.title) : null;
+      if (other) {
+        oosProducts.push(l.productId);
+        log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: '', status: 'skipped', reason: `${store}: store page is another variant (${other}) — fix the ${store} link on Market Prices` });
+        summary.skipped++; continue;
+      }
       const d = decidePrice({
         current: v.price, market: snap?.price ?? null, marketStatus: snap?.status ?? null,
         marketAgeHours: snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : null,
@@ -912,7 +934,11 @@ export async function listHolds() {
                    p.model, p.brand, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, l."variantId", h."storeMrp"::float AS "storeMrp",
                    (SELECT wl.url FROM price_watch_links wl WHERE wl.store=h.store AND wl.url IS NOT NULL
                       AND wl."itemId" = COALESCE((SELECT g."itemId" FROM price_watch_group_products g WHERE g."productId"=p.id LIMIT 1),
-                                                 (SELECT i.id FROM price_watch_items i WHERE i."productId"=p.id LIMIT 1)) LIMIT 1) AS "sourceUrl"
+                                                 (SELECT i.id FROM price_watch_items i WHERE i."productId"=p.id LIMIT 1)) LIMIT 1) AS "sourceUrl",
+                   (SELECT ps.title FROM price_snapshots ps WHERE ps.store=h.store
+                      AND ps."itemId" = COALESCE((SELECT g."itemId" FROM price_watch_group_products g WHERE g."productId"=p.id LIMIT 1),
+                                                 (SELECT i.id FROM price_watch_items i WHERE i."productId"=p.id LIMIT 1))
+                      ORDER BY ps."fetchedAt" DESC LIMIT 1) AS "storeTitle"
             FROM shopify_price_holds h JOIN products p ON p.id=h."productId" LEFT JOIN shopify_links l ON l."productId"=h."productId"
             WHERE h.status='pending' ORDER BY h."createdAt" DESC`);
   // The page on itecharena.com whose price would change.

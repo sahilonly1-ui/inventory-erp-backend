@@ -261,6 +261,16 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   await svc.link('M2', 'gid://shopify/ProductVariant/20', null, true);
   const owners = (await db(`SELECT "productId" FROM shopify_links WHERE "variantId"='gid://shopify/ProductVariant/20'`)).rows.map((r: any) => r.productId);
   check('moved: the website item now belongs to the chosen ERP product only', owners, ['M2']);
+  console.log('\nStore page of another variant:\n');
+  check('8/128 product, page of the 6 GB RAM model → other variant', svc.otherVariant('Ai+ Nova 2 Pro 5G 8/128GB (Blue)', 'Ai+ Nova 2 Pro 5G (Blue, 128 GB) (6 GB RAM)'), '6 GB RAM');
+  check('same variant / nothing to compare → fine', [svc.otherVariant('Ai+ Nova 2 Pro 5G 8/128GB (Blue)', 'Ai+ Nova 2 Pro 5G (Blue, 128 GB) (8 GB RAM)'), svc.otherVariant('JBL Flip 6 (Black)', 'JBL Flip 6')], [null, null]);
+  await db(`UPDATE products SET model='Galaxy A 8/128GB (Black)' WHERE id='A'`);
+  await db(`INSERT INTO shopify_price_holds ("productId","currentPrice","proposedPrice",store,reason,status) VALUES ('A',27000,15000,'flipkart','x','pending') ON CONFLICT ("productId") DO UPDATE SET status='pending'`);
+  await db(`INSERT INTO price_snapshots ("itemId",store,status,price,"inStock",title,"fetchedAt") VALUES ('iA','flipkart','ok',15000,true,'Galaxy A (Black, 128 GB) (6 GB RAM)', now())`);
+  calls.length = 0;
+  shop.variants = [V(1, 2, 27000)];
+  const wv = await svc.run({ dry: false, stock: false, trigger: 'test' });
+  check('price from another variant\'s page: not used, waiting price dropped', [wv.priceChanges, wv.held, writes().length, (await svc.listHolds()).length], [0, 0, 0, 0]);
   console.log(failures ? `\n${failures} FAILED\n` : '\nAll passed\n');
   await pool.end();
   process.exit(failures ? 1 : 0);
