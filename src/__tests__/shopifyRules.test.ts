@@ -29,10 +29,11 @@ check('error reading is skipped', decidePrice({ ...base, marketStatus: 'error' }
 check('no reading is skipped', decidePrice({ ...base, marketStatus: null, market: null }).action, 'skip');
 check('price 0 is skipped', decidePrice({ ...base, market: 0 }).action, 'skip');
 check('old reading is skipped', decidePrice({ ...base, marketAgeHours: 40 }).action, 'skip');
-check('above MRP is held', decidePrice({ ...base, market: 25999 }).action, 'hold');
+check('rise above MRP applies (no approval for rises)', decidePrice({ ...base, market: 25999 }).action, 'apply');
 check('below cost is held', decidePrice({ ...base, market: 16999 }).action, 'hold');
 check('big drop is held', decidePrice({ ...base, market: 16900, cost: 10000 }).action, 'hold');
-check('big rise is held', decidePrice({ ...base, market: 23500 }).action, 'hold');
+check('big rise applies (no approval for rises)', decidePrice({ ...base, market: 23500 }).action, 'apply');
+check('big drop is held', decidePrice({ ...base, current: 23500, market: 19000 }).action, 'hold');
 check('no website price yet is held', decidePrice({ ...base, current: null }).action, 'hold');
 check('no cost/MRP in ERP: only the % limit applies', decidePrice({ ...base, mrp: null, cost: null, market: 19000 }).action, 'apply');
 check('exactly at the limit applies', decidePrice({ ...base, market: 17000, cost: 0 }).action, 'apply');

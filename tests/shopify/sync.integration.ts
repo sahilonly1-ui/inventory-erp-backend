@@ -91,12 +91,12 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
 
   console.log('\nPrice safety:\n');
   shop.variants = [V(1, 2, 19500)];
-  await snap(26000);
+  await snap(15000);
   calls.length = 0;
   const held = await svc.run({ dry: false, stock: false, trigger: 'test' });
-  check('above MRP is held, nothing written', [held.held, writes().length], [1, 0]);
+  check('drop below cost is held, nothing written', [held.held, writes().length], [1, 0]);
   const holds = await svc.listHolds();
-  check('hold listed with reason', [holds.length, holds[0].proposedPrice, /MRP/.test(holds[0].reason)], [1, 26000, true]);
+  check('hold listed with reason', [holds.length, holds[0].proposedPrice, /cost/.test(holds[0].reason)], [1, 15000, true]);
   await svc.rejectHold('A');
   const again = await svc.run({ dry: false, stock: false, trigger: 'test' });
   check('rejected price is not held again', [again.held, (await svc.listHolds()).length], [0, 0]);
@@ -113,11 +113,11 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   check('approve writes the held price', writes()[0]?.variables?.variants?.[0]?.price, '16500.00');
   check('hold gone after approve', (await svc.listHolds()).length, 0);
   await db(`INSERT INTO price_snapshots ("itemId",store,status,price,mrp,"fetchedAt") VALUES ('iA','flipkart','ok',27000,29999, now())`);
-  await svc.run({ dry: false, stock: false, trigger: 'test' });
-  check('above ERP MRP → held with the store MRP', (await svc.listHolds()).map((h: any) => [h.proposedPrice, h.storeMrp]), [[27000, 29999]]);
+  shop.variants = [V(1, 2, 16500)];
   calls.length = 0;
-  const apr = await svc.approveHold('A');
-  check('approved: website MRP follows the store page', [writes()[0]?.variables?.variants?.[0]?.price, writes()[0]?.variables?.variants?.[0]?.compareAtPrice, apr.mrpFrom], ['27000.00', '29999.00', 'store']);
+  const rise = await svc.run({ dry: false, stock: false, trigger: 'test' });
+  check('rise above ERP MRP: applied at once, no approval', [rise.priceChanges, rise.held, (await svc.listHolds()).length], [1, 0, 0]);
+  check('…and the website MRP follows the store page', [writes()[0]?.variables?.variants?.[0]?.price, writes()[0]?.variables?.variants?.[0]?.compareAtPrice], ['27000.00', '29999.00']);
 
   console.log('\nLinking:\n');
   let err = '';
@@ -187,7 +187,7 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
 
   console.log('\nHistory:\n');
   const hist = await svc.history({ limit: 2 });
-  check('history: only real website changes, newest first, with what started them', [hist.rows.length, hist.more, hist.rows.every((r: any) => r.status !== 'skipped'), hist.rows[0].trigger], [2, true, true, 'mismatch-fix']);
+  check('history: only real website changes, newest first, with what started them', [hist.rows.length, hist.more, hist.rows.every((r: any) => r.status === 'applied'), hist.rows[0].trigger], [2, true, true, 'mismatch-fix']);
   const page2 = await svc.history({ limit: 2, before: hist.rows[1].createdAt, beforeId: hist.rows[1].id });
   check('Load more continues without repeating rows', page2.rows.some((r: any) => hist.rows.some((h: any) => h.id === r.id)), false);
   check('filter by kind', (await svc.history({ kind: 'price' })).rows.every((r: any) => r.kind === 'price'), true);

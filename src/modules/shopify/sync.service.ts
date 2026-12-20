@@ -598,11 +598,13 @@ async function runOnce(opts: RunOptions) {
         log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: String(d.price), status: 'held', reason: `${store}: ${d.reason}` });
         summary.held++; continue;
       }
-      const cmp = compareAtFor(d.price, l.mrp);
+      if (rejected.get(l.productId) === d.price) continue; // admin already said no to this exact price
+      const cmp = websiteMrp(d.price, l.mrp, snap?.mrp ?? null).mrp;
       const arr = pricePlan.get(v.shopifyProductId) ?? [];
       arr.push({ id: v.variantId, price: d.price.toFixed(2), compareAtPrice: cmp === null ? null : cmp.toFixed(2), link: l, old: v.price });
       pricePlan.set(v.shopifyProductId, arr);
-      log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: String(d.price), status: opts.dry ? 'planned' : 'pending', reason: `follows ${store}` });
+      log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: String(d.price), status: opts.dry ? 'planned' : 'pending',
+        reason: `follows ${store}${d.reason !== 'matched store price' ? ` · ${d.reason}` : ''}${cmp !== null && (!l.mrp || cmp !== Math.round(l.mrp)) ? ` · website MRP ₹${cmp} from ${store}` : ''}` });
     }
   }
 
@@ -698,11 +700,11 @@ export async function runLog(runId?: string, limit = 500) {
  * stock and price changes, failures, held prices, listings made. Paged by time.
  */
 export async function history(f: { kind?: string; status?: string; q?: string; from?: string; to?: string; before?: string; beforeId?: string; limit?: number }) {
-  const where: string[] = [`dry = false`, `status IN ('applied', 'failed', 'held')`];
+  // Only what really reached the website (held prices live on Price approvals); failures on request.
+  const where: string[] = [`dry = false`, f.status === 'failed' ? `status = 'failed'` : `status = 'applied'`];
   const p: unknown[] = [];
   const add = (sql: string, v: unknown) => { p.push(v); where.push(sql.replace('?', `$${p.length}`)); };
   if (f.kind && ['stock', 'price', 'listing'].includes(f.kind)) add(`kind = ?`, f.kind);
-  if (f.status && ['applied', 'failed', 'held'].includes(f.status)) add(`status = ?`, f.status);
   if (f.q?.trim()) add(`name ILIKE ?`, `%${f.q.trim()}%`);
   if (f.from && !isNaN(Date.parse(f.from))) add(`"createdAt" >= ?::timestamptz`, f.from);
   if (f.to && !isNaN(Date.parse(f.to))) add(`"createdAt" < ?::timestamptz`, f.to);
@@ -715,7 +717,7 @@ export async function history(f: { kind?: string; status?: string; q?: string; f
   const rows = await q(`SELECT id, "runId", kind, "productId", "variantId", name, "oldValue", "newValue", status, reason, "trigger", "createdAt"
                         FROM shopify_sync_log WHERE ${where.join(' AND ')} ORDER BY "createdAt" DESC, id DESC LIMIT ${limit + 1}`, ...p);
   const today = await q(`SELECT kind, status, COUNT(*)::int AS n FROM shopify_sync_log
-                         WHERE dry = false AND status IN ('applied', 'failed', 'held') AND "createdAt" >= date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'
+                         WHERE dry = false AND status IN ('applied', 'failed') AND "createdAt" >= date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'
                          GROUP BY kind, status`);
   const page = rows.slice(0, limit);
   return { rows: await withLinks(page), more: rows.length > limit, today };

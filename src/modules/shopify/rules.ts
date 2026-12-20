@@ -47,11 +47,16 @@ export function decidePrice(i: PriceInput): PriceDecision {
   if (price < 1) return { action: 'skip', reason: 'price rounds to zero' };
   if (good(i.current) && Math.round(i.current) === price) return { action: 'none', reason: 'already this price' };
 
-  if (good(i.mrp) && price > Math.round(i.mrp)) return { action: 'hold', price, reason: `above MRP ₹${Math.round(i.mrp)}` };
+  // A rise never needs approval (owner's rule): selling dearer cannot lose money. Above the ERP
+  // MRP the website MRP follows the store page (websiteMrp).
+  if (good(i.current) && price > Math.round(i.current)) {
+    return { action: 'apply', price, reason: good(i.mrp) && price > Math.round(i.mrp) ? `price went up — above ERP MRP ₹${Math.round(i.mrp)}` : 'price went up' };
+  }
+  // A drop (or a first price) is checked: below cost or a big cut waits for approval.
   if (good(i.cost) && price < i.cost) return { action: 'hold', price, reason: `below cost price ₹${Math.round(i.cost)}` };
   if (good(i.current)) {
     const pct = (Math.abs(price - i.current) / i.current) * 100;
-    if (pct > i.maxChangePct) return { action: 'hold', price, reason: `${pct.toFixed(1)}% change (limit ${i.maxChangePct}%)` };
+    if (pct > i.maxChangePct) return { action: 'hold', price, reason: `${pct.toFixed(1)}% drop (limit ${i.maxChangePct}%)` };
   } else {
     return { action: 'hold', price, reason: 'website has no price yet' };
   }
