@@ -63,6 +63,18 @@ export function compareAtFor(price: number, mrp: number | null): number | null {
   return good(mrp) && Math.round(mrp) > price ? Math.round(mrp) : null;
 }
 
+/**
+ * MRP to show on the website (compare-at). The ERP MRP when it is above the price; when the price
+ * went above the ERP MRP (the brand raised it), the MRP on the store page the price came from —
+ * only if it looks like an MRP (not below the price, at most 60% above it).
+ */
+export function websiteMrp(price: number, erpMrp: number | null, storeMrp: number | null): { mrp: number | null; from: 'erp' | 'store' | null } {
+  const erp = compareAtFor(price, erpMrp);
+  if (erp !== null) return { mrp: erp, from: 'erp' };
+  if (good(storeMrp) && Math.round(storeMrp) > price && storeMrp <= price * 1.6) return { mrp: Math.round(storeMrp), from: 'store' };
+  return { mrp: null, from: null };
+}
+
 /** Brand key used for the brand → store rules: case, spacing and odd characters ignored. */
 export const brandKey = (b: string | null | undefined) =>
   String(b ?? '').replace(/[ ​-‍﻿]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();

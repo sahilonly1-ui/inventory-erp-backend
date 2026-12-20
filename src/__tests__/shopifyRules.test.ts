@@ -152,6 +152,12 @@ check('stale price can never be accepted', L.newListingPrice({ price: 100, statu
   check('different base colour still flagged, with the full colour name', LP('Boat Stone 358 Pro Bluetooth Speaker (Groovy Grey)', 'Boat Stone 358 Pro Bluetooth Speaker - Ice Melt', null), 'colour "Groovy Grey" (Gray) but the website item is Blue');
   check('other colour flagged', /colour "blue"/i.test(LP('Galaxy A17 8/128GB (Blue)', 'Galaxy A17 - 8GB/128GB / Black', null)), true);
 }
+{
+  const { websiteMrp } = require('../modules/shopify/rules');
+  check('price under ERP MRP → ERP MRP', websiteMrp(17999, 18999, 24999), { mrp: 18999, from: 'erp' });
+  check('price above ERP MRP → the store page MRP', websiteMrp(22999, 18999, 24999), { mrp: 24999, from: 'store' });
+  check('store MRP not believable (below price / far above) → none', [websiteMrp(22999, 18999, 21999).mrp, websiteMrp(13999, 12999, 104999).mrp], [null, null]);
+}
 check('SEO description ≤160', M.seoDescription('Ai+ Nova 2 5G', ['6000 mAh Battery', '50MP Camera', '4 GB RAM | 64 GB ROM']).length <= 160, true);
 check('spec labels readable', [L.specLabel('ramStorage'), L.specLabel('os'), L.specLabel('frontCamera'), L.specLabel('Display')], ['RAM & Storage', 'OS', 'Front Camera', 'Display']);
 check('RAM/storage row left out when several variants', /RAM/.test(L.descriptionHtml([], { ramStorage: '4GB RAM, 64GB', display: '6.7' }, '', { manyVariants: true })), false);

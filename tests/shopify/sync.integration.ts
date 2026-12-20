@@ -112,6 +112,12 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   await svc.approveHold('A');
   check('approve writes the held price', writes()[0]?.variables?.variants?.[0]?.price, '16500.00');
   check('hold gone after approve', (await svc.listHolds()).length, 0);
+  await db(`INSERT INTO price_snapshots ("itemId",store,status,price,mrp,"fetchedAt") VALUES ('iA','flipkart','ok',27000,29999, now())`);
+  await svc.run({ dry: false, stock: false, trigger: 'test' });
+  check('above ERP MRP → held with the store MRP', (await svc.listHolds()).map((h: any) => [h.proposedPrice, h.storeMrp]), [[27000, 29999]]);
+  calls.length = 0;
+  const apr = await svc.approveHold('A');
+  check('approved: website MRP follows the store page', [writes()[0]?.variables?.variants?.[0]?.price, writes()[0]?.variables?.variants?.[0]?.compareAtPrice, apr.mrpFrom], ['27000.00', '29999.00', 'store']);
 
   console.log('\nLinking:\n');
   let err = '';

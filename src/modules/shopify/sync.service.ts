@@ -20,7 +20,7 @@ import { sellableStockSql } from '../../common/sellableStock';
 import { STORE_KEYS } from '../pricewatch/stores';
 import { gql, installedShops } from './client';
 import { SHOPIFY_SCOPES, REQUIRED_SCOPES } from './oauth';
-import { brandKey, compareAtFor, decidePrice, websiteQuantity } from './rules';
+import { brandKey, compareAtFor, decidePrice, websiteMrp, websiteQuantity } from './rules';
 import { suggest, isExact, linkLooksWrong, linkProblem, VariantLite } from './match';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
@@ -555,14 +555,14 @@ async function runOnce(opts: RunOptions) {
   // Latest clean reading per item+store, for the items we need.
   const need = links.filter(l => l.itemId && ruleOf.has(brandKey(l.brand))).map(l => l.itemId);
   const snaps = need.length ? await q(`
-    SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, "fetchedAt"
+    SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, mrp::float AS mrp, "fetchedAt"
     FROM price_snapshots WHERE "itemId" = ANY($1::text[]) ORDER BY "itemId", store, "fetchedAt" DESC`, [...new Set(need)]) : [];
   const snapOf = (itemId: string, store: string) => snaps.find(r => r.itemId === itemId && r.store === store);
 
   const log: LogRow[] = [];
   const stockPlan: { link: any; v: ShopVariant; target: number }[] = [];
   const pricePlan = new Map<string, { id: string; price: string; compareAtPrice: string | null; link: any; old: number | null }[]>();
-  const holds: { productId: string; current: number | null; proposed: number; store: string; reason: string }[] = [];
+  const holds: { productId: string; current: number | null; proposed: number; store: string; reason: string; storeMrp: number | null }[] = [];
 
   for (const l of links) {
     const v = variants.get(l.variantId);
@@ -594,7 +594,7 @@ async function runOnce(opts: RunOptions) {
       if (d.action === 'skip') { log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: '', status: 'skipped', reason: `${store}: ${d.reason}` }); summary.skipped++; continue; }
       if (d.action === 'hold') {
         if (rejected.get(l.productId) === d.price) continue; // admin already said no to this exact price
-        holds.push({ productId: l.productId, current: v.price, proposed: d.price, store, reason: d.reason });
+        holds.push({ productId: l.productId, current: v.price, proposed: d.price, store, reason: d.reason, storeMrp: snap?.mrp ?? null });
         log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: String(d.price), status: 'held', reason: `${store}: ${d.reason}` });
         summary.held++; continue;
       }
@@ -658,10 +658,10 @@ async function runOnce(opts: RunOptions) {
 
     // Holds are only stored on live runs. A product that now applies cleanly loses its hold.
     for (const h of holds) {
-      await x(`INSERT INTO shopify_price_holds ("productId", "currentPrice", "proposedPrice", store, reason, status, "createdAt")
-               VALUES ($1,$2,$3,$4,$5,'pending',now())
+      await x(`INSERT INTO shopify_price_holds ("productId", "currentPrice", "proposedPrice", store, reason, status, "storeMrp", "createdAt")
+               VALUES ($1,$2,$3,$4,$5,'pending',$6,now())
                ON CONFLICT ("productId") DO UPDATE SET "currentPrice"=EXCLUDED."currentPrice", "proposedPrice"=EXCLUDED."proposedPrice",
-                 store=EXCLUDED.store, reason=EXCLUDED.reason, status='pending', "createdAt"=now()`, h.productId, h.current, h.proposed, h.store, h.reason);
+                 store=EXCLUDED.store, reason=EXCLUDED.reason, status='pending', "storeMrp"=EXCLUDED."storeMrp", "createdAt"=now()`, h.productId, h.current, h.proposed, h.store, h.reason, h.storeMrp);
     }
     const cleared = [...pricePlan.values()].flat().map(v => v.link.productId);
     if (cleared.length) await x(`DELETE FROM shopify_price_holds WHERE "productId" = ANY($1::text[])`, cleared);
@@ -772,7 +772,7 @@ async function withLinks(rows: any[]) {
 // ── Holds ──────────────────────────────────────────────────────────────────
 export async function listHolds() {
   const rows = await q(`SELECT h."productId", h.store, h.reason, h.status, h."createdAt", h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS "proposedPrice",
-                   p.model, p.brand, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, l."variantId",
+                   p.model, p.brand, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, l."variantId", h."storeMrp"::float AS "storeMrp",
                    (SELECT wl.url FROM price_watch_links wl WHERE wl.store=h.store AND wl.url IS NOT NULL
                       AND wl."itemId" = COALESCE((SELECT g."itemId" FROM price_watch_group_products g WHERE g."productId"=p.id LIMIT 1),
                                                  (SELECT i.id FROM price_watch_items i WHERE i."productId"=p.id LIMIT 1)) LIMIT 1) AS "sourceUrl"
@@ -801,12 +801,14 @@ export async function holdsBulk(productIds: string[], action: 'approve' | 'rejec
 
 export async function approveHold(productId: string) {
   const s = await requireShop();
-  const [h] = await q(`SELECT h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS proposed, p."sellingPrice"::float AS mrp, l."variantId", l."shopifyProductId", p.model
+  const [h] = await q(`SELECT h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS proposed, h."storeMrp"::float AS "storeMrp", h.store, p."sellingPrice"::float AS mrp, l."variantId", l."shopifyProductId", p.model
                        FROM shopify_price_holds h JOIN products p ON p.id=h."productId" JOIN shopify_links l ON l."productId"=h."productId"
                        WHERE h."productId"=$1 AND h.status='pending'`, productId);
   if (!h) throw new Error('Nothing waiting for this product');
   if (!(h.proposed >= 1)) throw new Error('Proposed price is not valid');
-  const cmp = compareAtFor(h.proposed, h.mrp);
+  // Price above the ERP MRP (the brand raised it): the website MRP follows the store page's MRP.
+  const wm = websiteMrp(h.proposed, h.mrp, h.storeMrp);
+  const cmp = wm.mrp;
   const d: any = await gql(s.shop, `mutation($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
     productVariantsBulkUpdate(productId: $productId, variants: $variants, allowPartialUpdates: false) { userErrors { field message } } }`,
     { productId: h.shopifyProductId, variants: [{ id: h.variantId, price: h.proposed.toFixed(2), compareAtPrice: cmp === null ? null : cmp.toFixed(2) }] });
@@ -814,8 +816,9 @@ export async function approveHold(productId: string) {
   if (errs.length) throw new Error(errs.map(e => e.message).join('; '));
   await x(`DELETE FROM shopify_price_holds WHERE "productId"=$1`, productId);
   await x(`INSERT INTO shopify_sync_log ("runId", kind, "productId", "variantId", name, "oldValue", "newValue", status, reason, dry)
-           VALUES ($1,'price',$2,$3,$4,$5,$6,'applied','approved by admin',false)`, crypto.randomUUID(), productId, h.variantId, h.model, String(h.currentPrice ?? ''), String(h.proposed));
-  return { ok: true };
+           VALUES ($1,'price',$2,$3,$4,$5,$6,'applied',$7,false)`, crypto.randomUUID(), productId, h.variantId, h.model, String(h.currentPrice ?? ''), String(h.proposed),
+    `approved by admin${wm.from === 'store' ? ` · website MRP set to ₹${wm.mrp} from ${h.store}` : ''} · follows ${h.store}`);
+  return { ok: true, mrp: wm.mrp, mrpFrom: wm.from };
 }
 
 export async function rejectHold(productId: string) {

@@ -798,4 +798,6 @@ ALTER TABLE shopify_links ADD COLUMN IF NOT EXISTS "verifiedBy" TEXT;
 ALTER TABLE shopify_links ADD COLUMN IF NOT EXISTS "verifiedAt" TIMESTAMPTZ;
 -- What started each change on the website (automatic after a stock movement, the 3-minute check, a Fix, an approval…)
 ALTER TABLE shopify_sync_log ADD COLUMN IF NOT EXISTS "trigger" TEXT;
+-- MRP shown on the store page the held price came from (used as the website MRP when the new price is above the ERP MRP)
+ALTER TABLE shopify_price_holds ADD COLUMN IF NOT EXISTS "storeMrp" NUMERIC(12,2);
 CREATE INDEX IF NOT EXISTS shopify_sync_log_live ON shopify_sync_log("createdAt" DESC) WHERE dry = false AND status IN ('applied', 'failed', 'held');
