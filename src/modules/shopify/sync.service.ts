@@ -228,7 +228,7 @@ export async function candidates(opts: { fresh?: boolean } = {}) { const { varia
 async function buildCandidates(opts: { fresh?: boolean } = {}) {
   const s = await requireShop();
   const t0 = Date.now();
-  const variants = await loadVariants(s.shop, s.locationId, opts);
+  const [variants] = await Promise.all([loadVariants(s.shop, s.locationId, opts), storefrontUrl(s.shop).catch(() => null)]);
   const t1 = Date.now();
   const vlist = vlistOf(variants);
   // Same rule as sellableStockSql(), worked out for every product in one pass
@@ -261,7 +261,11 @@ async function buildCandidates(opts: { fresh?: boolean } = {}) {
     const takenBy = t ? products.find(o => String(o.linkedVariantId) === t.variantId) : null;
     return {
       productId: p.id, model: p.deleted ? `${p.model} (deleted in ERP)` : p.model, brand: p.brand, ean: p.ean, category: p.category, stock: p.deleted ? 0 : p.stock, deleted: !!p.deleted,
-      linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, check: !!linked && !p.verified && linkLooksWrong(p.model, linked.displayName, linked.sku), verified: !!p.verified, syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
+      linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, check: !!linked && !p.verified && linkLooksWrong(p.model, linked.displayName, linked.sku), verified: !!p.verified,
+        // where the linked item can be opened: Shopify admin (variant page) and the store page
+        adminUrl: linked ? `https://admin.shopify.com/store/${s.shop.replace(/\.myshopify\.com$/, '')}/products/${linked.shopifyProductId.split('/').pop()}/variants/${linked.variantId.split('/').pop()}` : null,
+        websiteUrl: linked?.handle && storefront?.shop === s.shop ? `${storefront.url}/products/${linked.handle}?variant=${linked.variantId.split('/').pop()}` : null,
+        sku: linked?.sku ?? null, barcode: linked?.barcodes?.[0] ?? null, syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
       suggestions: sug.map(g => ({ ...g, name: variants.get(g.variantId)!.displayName, sku: variants.get(g.variantId)!.sku, status: variants.get(g.variantId)!.status })),
       takenMatch: t && takenBy ? { variantId: t.variantId, name: variants.get(t.variantId)?.displayName ?? '', why: t.why, score: t.score, linkedTo: { productId: takenBy.id, model: takenBy.model } } : null,
     };
