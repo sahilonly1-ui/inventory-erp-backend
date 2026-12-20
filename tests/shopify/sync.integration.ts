@@ -179,6 +179,14 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   const inv2 = calls.find(c => c.query.includes('inventorySetQuantities'));
   check('Fix sets only the chosen product to the inventory figure', [fx.stockChanges, inv2?.variables.input.quantities.map((q: any) => [q.quantity, q.changeFromQuantity])], [1, [[2, 5]]]);
 
+  console.log('\nHistory:\n');
+  const hist = await svc.history({ limit: 2 });
+  check('history: only real website changes, newest first, with what started them', [hist.rows.length, hist.more, hist.rows.every((r: any) => r.status !== 'skipped'), hist.rows[0].trigger], [2, true, true, 'mismatch-fix']);
+  const page2 = await svc.history({ limit: 2, before: hist.rows[1].createdAt, beforeId: hist.rows[1].id });
+  check('Load more continues without repeating rows', page2.rows.some((r: any) => hist.rows.some((h: any) => h.id === r.id)), false);
+  check('filter by kind', (await svc.history({ kind: 'price' })).rows.every((r: any) => r.kind === 'price'), true);
+  check('no dry-run rows in history', (await db(`SELECT COUNT(*)::int n FROM shopify_sync_log WHERE dry`)).rows[0].n > 0 && !(await svc.history({ limit: 500 })).rows.some((r: any) => r.dry), true);
+
   console.log('\nCheck link marked as right:\n');
   await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('K','K','K','Phone K (Blue)','Samsung',1,100000)`);
   shop.variants.push({ ...V(9, 0, 100), displayName: 'Phone K - Black' }, { ...V(10, 0, 100), displayName: 'Phone K - Blue' });

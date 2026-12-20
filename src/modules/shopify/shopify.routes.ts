@@ -72,6 +72,8 @@ router.post('/run', h(async (req, res) => {
   const dry = req.body?.dry !== false; // a run is a dry run unless explicitly asked otherwise
   ok(res, await svc.run({ dry, stock: req.body?.stock, price: req.body?.price, trigger: dry ? 'manual-dry' : 'manual' }));
 }));
+router.get('/history', h(async (req, res) => ok(res, await svc.history({ kind: req.query.kind as string, status: req.query.status as string, q: req.query.q as string,
+  from: req.query.from as string, to: req.query.to as string, before: req.query.before as string, beforeId: req.query.beforeId as string, limit: Number(req.query.limit) || 200 }))));
 router.get('/log', h(async (req, res) => ok(res, await svc.runLog(req.query.runId ? String(req.query.runId) : undefined, Math.min(2000, Number(req.query.limit) || 500)))));
 
 router.post('/listings', h(async (req, res) => ok(res, await listing.requestListings(Array.isArray(req.body?.productIds) ? req.body.productIds.map(String) : [], req.user?.id ?? null))));

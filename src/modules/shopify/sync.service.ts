@@ -674,11 +674,11 @@ async function runOnce(opts: RunOptions) {
     const part = log.slice(i, i + 200);
     const vals: unknown[] = [];
     const rows = part.map((r, j) => {
-      vals.push(runId, r.kind, r.productId, r.variantId, r.name, r.oldValue, r.newValue, r.status === 'pending' ? 'failed' : r.status, r.reason, opts.dry);
-      const b = j * 10;
-      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10})`;
+      vals.push(runId, r.kind, r.productId, r.variantId, r.name, r.oldValue, r.newValue, r.status === 'pending' ? 'failed' : r.status, r.reason, opts.dry, opts.trigger);
+      const b = j * 11;
+      return `($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7},$${b + 8},$${b + 9},$${b + 10},$${b + 11})`;
     });
-    await x(`INSERT INTO shopify_sync_log ("runId", kind, "productId", "variantId", name, "oldValue", "newValue", status, reason, dry) VALUES ${rows.join(',')}`, ...vals);
+    await x(`INSERT INTO shopify_sync_log ("runId", kind, "productId", "variantId", name, "oldValue", "newValue", status, reason, dry, "trigger") VALUES ${rows.join(',')}`, ...vals);
   }
 
   summary.ms = Date.now() - started;
@@ -691,6 +691,33 @@ async function runOnce(opts: RunOptions) {
 export async function runLog(runId?: string, limit = 500) {
   if (runId) return q(`SELECT * FROM shopify_sync_log WHERE "runId"=$1 ORDER BY kind, name LIMIT $2`, runId, limit);
   return q(`SELECT * FROM shopify_sync_log WHERE status <> 'skipped' ORDER BY "createdAt" DESC LIMIT $1`, limit);
+}
+
+/**
+ * Everything the sync actually did on the website (no dry runs, no "skipped"), newest first:
+ * stock and price changes, failures, held prices, listings made. Paged by time.
+ */
+export async function history(f: { kind?: string; status?: string; q?: string; from?: string; to?: string; before?: string; beforeId?: string; limit?: number }) {
+  const where: string[] = [`dry = false`, `status IN ('applied', 'failed', 'held')`];
+  const p: unknown[] = [];
+  const add = (sql: string, v: unknown) => { p.push(v); where.push(sql.replace('?', `$${p.length}`)); };
+  if (f.kind && ['stock', 'price', 'listing'].includes(f.kind)) add(`kind = ?`, f.kind);
+  if (f.status && ['applied', 'failed', 'held'].includes(f.status)) add(`status = ?`, f.status);
+  if (f.q?.trim()) add(`name ILIKE ?`, `%${f.q.trim()}%`);
+  if (f.from && !isNaN(Date.parse(f.from))) add(`"createdAt" >= ?::timestamptz`, f.from);
+  if (f.to && !isNaN(Date.parse(f.to))) add(`"createdAt" < ?::timestamptz`, f.to);
+  // "Load more" continues after the last row shown (rows of one run share a timestamp, so the id breaks ties).
+  if (f.before && !isNaN(Date.parse(f.before))) {
+    p.push(f.before, f.beforeId ?? '');
+    where.push(`("createdAt", id) < ($${p.length - 1}::timestamptz, $${p.length})`);
+  }
+  const limit = Math.min(500, Math.max(1, Number(f.limit) || 200));
+  const rows = await q(`SELECT id, "runId", kind, "productId", "variantId", name, "oldValue", "newValue", status, reason, "trigger", "createdAt"
+                        FROM shopify_sync_log WHERE ${where.join(' AND ')} ORDER BY "createdAt" DESC, id DESC LIMIT ${limit + 1}`, ...p);
+  const today = await q(`SELECT kind, status, COUNT(*)::int AS n FROM shopify_sync_log
+                         WHERE dry = false AND status IN ('applied', 'failed', 'held') AND "createdAt" >= date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata'
+                         GROUP BY kind, status`);
+  return { rows: rows.slice(0, limit), more: rows.length > limit, today };
 }
 
 // ── Holds ──────────────────────────────────────────────────────────────────

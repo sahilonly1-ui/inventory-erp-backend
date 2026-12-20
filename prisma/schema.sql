@@ -796,3 +796,6 @@ ALTER TABLE shopify_listing_jobs ADD COLUMN IF NOT EXISTS "approvedBy" TEXT;
 ALTER TABLE shopify_links ADD COLUMN IF NOT EXISTS "verifiedVariantId" TEXT;
 ALTER TABLE shopify_links ADD COLUMN IF NOT EXISTS "verifiedBy" TEXT;
 ALTER TABLE shopify_links ADD COLUMN IF NOT EXISTS "verifiedAt" TIMESTAMPTZ;
+-- What started each change on the website (automatic after a stock movement, the 3-minute check, a Fix, an approval…)
+ALTER TABLE shopify_sync_log ADD COLUMN IF NOT EXISTS "trigger" TEXT;
+CREATE INDEX IF NOT EXISTS shopify_sync_log_live ON shopify_sync_log("createdAt" DESC) WHERE dry = false AND status IN ('applied', 'failed', 'held');
