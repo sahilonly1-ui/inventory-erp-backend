@@ -21,6 +21,14 @@ for (const w of want) {
   P({ url: w.url, cards });
   const btns = await page.evaluate(() => [...document.querySelectorAll('button, a')].map(b => (b.innerText || '').replace(/\s+/g, ' ').trim()).filter(t => /stock|buy|cart|notify/i.test(t)).slice(0, 20));
   P({ btns });
+  const html = await page.content();
+  P({ htmlLen: html.length });
+  for (const code of ['SM-A176BZAMS', 'SM-A176BZBLS', 'SM-A176BZANS']) {
+    const ms = [...html.matchAll(new RegExp(code.replace(/-/g, '\\-'), 'g'))].slice(0, 3).map(m => html.slice(Math.max(0, m.index - 250), m.index + 250).replace(/\s+/g, ' '));
+    P({ code, around: ms });
+  }
+  const scripts = await page.evaluate(() => Object.keys(window).filter(k => /data|product|model|sku|config/i.test(k)).slice(0, 40));
+  P({ windowKeys: scripts });
   const api = js.find(j => /tokocommercewebservices\/v2\/in\/products/.test(j.u));
   if (api) {
     const full = await page.evaluate(async u => (await fetch(u)).text(), api.u.replace(/\.\.\.$/, '')).catch(e => 'ERR ' + e.message);
