@@ -697,6 +697,7 @@ async function runOnce(opts: RunOptions) {
   const pricePlan = new Map<string, { id: string; price: string; compareAtPrice: string | null; link: any; old: number | null }[]>();
   const holds: { productId: string; current: number | null; proposed: number; store: string; reason: string; storeMrp: number | null }[] = [];
   const oosProducts: string[] = [];
+  const settled: string[] = [];   // store price already equals the website price: nothing left to approve
 
   for (const l of links) {
     const v = variants.get(l.variantId);
@@ -733,7 +734,7 @@ async function runOnce(opts: RunOptions) {
         marketInStock: snap?.inStock ?? null,
         mrp: l.mrp, cost: l.cost, maxChangePct: s.maxChangePct, maxAgeHours: s.maxAgeHours,
       });
-      if (d.action === 'none') continue;
+      if (d.action === 'none') { settled.push(l.productId); continue; }
       if (d.action === 'skip') {
         if (snap?.inStock === false) oosProducts.push(l.productId);
         log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: '', status: 'skipped', reason: `${store}: ${d.reason}` });
@@ -818,6 +819,8 @@ async function runOnce(opts: RunOptions) {
     }
     // A price waiting for approval whose store is now out of stock is no longer a real price: drop it.
     if (oosProducts.length) await x(`DELETE FROM shopify_price_holds WHERE status='pending' AND "productId" = ANY($1::text[])`, oosProducts);
+    // The store came back to the website's price (e.g. a one-day drop ended): the waiting change is gone.
+    if (settled.length) await x(`DELETE FROM shopify_price_holds WHERE status='pending' AND "productId" = ANY($1::text[])`, settled);
     const cleared = [...pricePlan.values()].flat().map(v => v.link.productId);
     if (cleared.length) await x(`DELETE FROM shopify_price_holds WHERE "productId" = ANY($1::text[])`, cleared);
   } else {
@@ -934,7 +937,7 @@ async function withLinks(rows: any[]) {
 
 // ── Holds ──────────────────────────────────────────────────────────────────
 export async function listHolds() {
-  const rows = await q(`SELECT h."productId", h.store, h.reason, h.status, h."createdAt", COALESCE(h."firstAt", h."createdAt") AS "firstAt", h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS "proposedPrice",
+  let rows = await q(`SELECT h."productId", h.store, h.reason, h.status, h."createdAt", COALESCE(h."firstAt", h."createdAt") AS "firstAt", h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS "proposedPrice",
                    p.model, p.brand, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, l."variantId", h."storeMrp"::float AS "storeMrp",
                    (SELECT wl.url FROM price_watch_links wl WHERE wl.store=h.store AND wl.url IS NOT NULL
                       AND wl."itemId" = COALESCE((SELECT g."itemId" FROM price_watch_group_products g WHERE g."productId"=p.id LIMIT 1),
@@ -951,6 +954,14 @@ export async function listHolds() {
                               (SELECT "itemId" FROM price_watch_group_products WHERE "productId"=$2 LIMIT 1), (SELECT id FROM price_watch_items WHERE "productId"=$2 LIMIT 1))
                             ORDER BY "fetchedAt" DESC LIMIT 1`, r.store, r.productId);
     r.storeFetchedAt = snap?.fetchedAt ?? null; r.storePriceNow = snap?.price ?? null; r.storeInStock = snap?.inStock ?? null;
+  }
+  // A newer store reading already equals the website price the change was proposed from:
+  // there is nothing to approve any more, so it leaves the list (and the table).
+  const settled = rows.filter(r => r.storePriceNow != null && r.currentPrice != null && r.storeFetchedAt
+    && Math.round(r.storePriceNow) === Math.round(r.currentPrice) && new Date(r.storeFetchedAt) > new Date(r.createdAt));
+  if (settled.length) {
+    await x(`DELETE FROM shopify_price_holds WHERE status='pending' AND "productId" = ANY($1::text[])`, settled.map(r => r.productId));
+    rows = rows.filter(r => !settled.includes(r));
   }
   // The page on itecharena.com whose price would change.
   const s = await getSettings();
