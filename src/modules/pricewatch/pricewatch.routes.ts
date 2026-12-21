@@ -80,7 +80,7 @@ router.put('/items/:id/our-price', asyncHandler(async (req: any, res) => {
   ok(res, await svc.setOurPrice(req.params.id, price, req.user?.id ?? null));
 }));
 router.post('/items/:id/request', asyncHandler(async (req, res) => { await svc.requestRefresh(req.params.id, !!req.body?.rediscover); ok(res, { ok: true }); }));
-router.get('/drops', asyncHandler(async (req, res) => ok(res, await svc.priceDrops(Number(req.query.days) || 7))));
+router.get('/drops', asyncHandler(async (req, res) => ok(res, await svc.priceDrops(Number(req.query.days) || 1))));
 router.get('/items/:id/history', asyncHandler(async (req, res) => ok(res, await svc.history(req.params.id, Number(req.query.days) || 30))));
 router.put('/items/:id/links/:store', asyncHandler(async (req, res) => {
   await svc.setLink(req.params.id, storeParam(req.params.store), req.body?.url || null, !!req.body?.notListed);
