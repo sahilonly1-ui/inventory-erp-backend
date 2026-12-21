@@ -605,8 +605,10 @@ async function samsungData(page, job) {
       const names = {};
       for (const opt of m.buyingOptions || []) for (const it of opt.optionItems || []) if (it.modelCode === m.modelCode || (m.optionMappings || []).some(x => x.typeCode === opt.typeCode && x.itemId === it.itemId)) names[opt.typeCode] = it.displayName;
       const storage = Object.values(names).find(n => /\d\s*(gb|tb)/i.test(n || '')) || '';
-      const colour = Object.values(names).find(n => n && !/\d\s*(gb|tb)/i.test(n) && n !== m.deviceName) || '';
-      return { code: m.modelCode, storage, colour, device: m.deviceName || '' };
+      const others = Object.values(names).filter(n => n && !/\d\s*(gb|tb)/i.test(n));
+      const device = others.find(n => /galaxy|samsung/i.test(n)) || '';
+      const colour = others.find(n => n !== device) || '';
+      return { code: m.modelCode, storage, colour, device };
     });
     let live = [];
     try {
