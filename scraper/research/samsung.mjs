@@ -29,9 +29,7 @@ for (const w of want) {
     if (arr.length > 1) P({ keys: Object.keys(arr[1]) });
     for (const x of arr) {
       if (!x.code) continue;
-      const flat = {};
-      for (const [k, v] of Object.entries(x)) if (/name|price|stock|variant|memory|storage|colou?r|purchasable|status|promotion|ram/i.test(k)) flat[k] = typeof v === 'object' ? JSON.stringify(v).slice(0, 300) : v;
-      P({ code: x.code, flat });
+      P({ code: x.code, st: x.stock?.stockLevelStatus, lvl: x.stock?.stockLevel, price: x.price?.value, promo: x.promotionPrice?.value, sales: x.salesStatus, soon: x.isComingSoon, aem: x.aemSkuCode, pitch: String(x.salesPitch || '').slice(0, 60) });
     }
   }
 }
