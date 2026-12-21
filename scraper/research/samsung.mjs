@@ -10,7 +10,7 @@ for (const w of want) {
   page.on('response', async r => {
     const u = r.url();
     if (!/json/.test(r.headers()['content-type'] || '')) return;
-    try { const t = await r.text(); if (/stock|price/i.test(t) && /samsung/.test(u)) js.push({ u: u.slice(0, 200), len: t.length, t: t.slice(0, 1500) }); } catch {}
+    try { const t = await r.text(); if (/stock|price/i.test(t) && /samsung/.test(u)) js.push({ u, len: t.length, t: t.slice(0, 1500) }); } catch {}
   });
   await page.goto(w.url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(e => P({ err: e.message }));
   await page.waitForTimeout(10000);
@@ -21,6 +21,18 @@ for (const w of want) {
   P({ url: w.url, cards });
   const btns = await page.evaluate(() => [...document.querySelectorAll('button, a')].map(b => (b.innerText || '').replace(/\s+/g, ' ').trim()).filter(t => /stock|buy|cart|notify/i.test(t)).slice(0, 20));
   P({ btns });
-  for (const j of js.slice(0, 8)) P(j);
+  const api = js.find(j => /tokocommercewebservices\/v2\/in\/products/.test(j.u));
+  if (api) {
+    const full = await page.evaluate(async u => (await fetch(u)).text(), api.u.replace(/\.\.\.$/, '')).catch(e => 'ERR ' + e.message);
+    P({ apiUrl: api.u });
+    let arr = []; try { arr = JSON.parse(full); } catch { P({ raw: full.slice(0, 300) }); }
+    if (arr.length > 1) P({ keys: Object.keys(arr[1]) });
+    for (const x of arr) {
+      if (!x.code) continue;
+      const flat = {};
+      for (const [k, v] of Object.entries(x)) if (/name|price|stock|variant|memory|storage|colou?r|purchasable|status|promotion|ram/i.test(k)) flat[k] = typeof v === 'object' ? JSON.stringify(v).slice(0, 300) : v;
+      P({ code: x.code, flat });
+    }
+  }
 }
 await browser.close();
