@@ -591,6 +591,46 @@ async function findOnBrandSite(context, job, domain, bad = []) {
  * Price / stock straight from the brand store's own product data (Shopify product
  * JSON, VTEX catalogue), for the product's RAM / storage. null when the site has none.
  */
+/**
+ * Samsung buy pages list every colour × storage model code (window.BC_PRODUCTS) with its
+ * storage name; Samsung's shop API answers price and stock per code, and leaves out codes
+ * that can't be bought ("Get stock alert"). Reading those beats the page, which shows the
+ * preselected variant's price even when ours is out of stock.
+ */
+async function samsungData(page, job) {
+  const got = await page.evaluate(async () => {
+    const P = window.BC_PRODUCTS;
+    if (!P || typeof P !== 'object') return null;
+    const models = Object.values(P).map(m => {
+      const names = {};
+      for (const opt of m.buyingOptions || []) for (const it of opt.optionItems || []) if (it.modelCode === m.modelCode || (m.optionMappings || []).some(x => x.typeCode === opt.typeCode && x.itemId === it.itemId)) names[opt.typeCode] = it.displayName;
+      const storage = Object.values(names).find(n => /\d\s*(gb|tb)/i.test(n || '')) || '';
+      const colour = Object.values(names).find(n => n && !/\d\s*(gb|tb)/i.test(n) && n !== m.deviceName) || '';
+      return { code: m.modelCode, storage, colour, device: m.deviceName || '' };
+    });
+    let live = [];
+    try {
+      const r = await fetch(`https://p1-smi-api-cdn.shop.samsung.com/tokocommercewebservices/v2/in/products?productCodes=${models.map(m => m.code).join(',')}&fields=SIMPLE_INFO`);
+      if (r.ok) live = await r.json();
+    } catch {}
+    const byCode = Object.fromEntries((Array.isArray(live) ? live : []).filter(x => x && x.code).map(x => [x.code, x]));
+    return { apiOk: Array.isArray(live) && live.length > 0, models: models.map(m => {
+      const x = byCode[m.code];
+      return { ...m, price: Number(x?.promotionPrice?.value || x?.price?.value) || null, mrp: Number(x?.price?.value) || null,
+        inStock: x ? /instock|lowstock/i.test(String(x.stock?.stockLevelStatus || '')) && String(x.salesStatus || 'PURCHASABLE') === 'PURCHASABLE' : false };
+    }) };
+  }).catch(() => null);
+  if (!got?.apiOk || !got.models.length) return null;
+  const want = memOf([job.name, job.variant].filter(Boolean).join(' '));
+  const ours = got.models.filter(m => memMatch(m.storage, want) !== false);
+  if (!ours.length) return null;
+  const sale = ours.filter(m => m.inStock && m.price).sort((a, b) => a.price - b.price)[0];
+  const pick = sale || ours.find(m => m.price);
+  const title = `${(pick || ours[0]).device} ${(pick || ours[0]).storage} ${(pick || ours[0]).colour}`.replace(/\s+/g, ' ').trim();
+  if (!pick) return { price: null, inStock: false, title, how: 'store data (Samsung)', soldOut: true };
+  return { price: pick.price, mrp: pick.mrp > pick.price ? pick.mrp : null, inStock: !!sale, title, how: 'store data (Samsung)' };
+}
+
 async function brandProductData(context, job, url, s) {
   let u; try { u = new URL(url); } catch { return null; }
   const domain = s.officialSite || u.hostname;
@@ -1253,6 +1293,12 @@ async function scrapeStore(context, job, s) {
     if (s.store === 'official') {
       await page.waitForFunction(() => [...document.querySelectorAll('body *')].some(e => e.children.length <= 2 && /^\s*(₹|rs\.?)\s?[\d,]{3,}(\.\d{1,2})?\s*\*?\s*(\/-)?\s*$/i.test(e.textContent || '') && e.getBoundingClientRect().height > 0),
         null, { timeout: 12_000 }).catch(() => {});
+    }
+    if (s.store === 'official' && !sd && /(^|\.)samsung\.com$/.test(new URL(page.url()).hostname)) {
+      const sm = await samsungData(page, job);
+      // Our RAM / storage can't be bought in any colour and Samsung shows no price for it.
+      if (sm?.soldOut) return { store: s.store, url: page.url(), status: 'not_found', inStock: false, title: sm.title, note: 'Out of stock on Samsung ("Get stock alert") — no price shown for this variant' };
+      if (sm?.price) sd = { ...sm, url: page.url() };
     }
     if (s.store === 'official' && !sd) await pickMemoryVariant(page, job).catch(() => null);
     if (process.env.OPPO_API === '1' && oppo.names.size) {
