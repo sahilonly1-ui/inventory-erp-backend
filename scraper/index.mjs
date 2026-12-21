@@ -912,6 +912,26 @@ function readPage(store) {
     res.amazonBuyBox = bbText.slice(0, 90);
   }
 
+  // Where the "Similar products / Customers also viewed" rails start on screen. On an
+  // out-of-stock page (Flipkart "Notify Me") the product shows no price at all and the
+  // rail sits right under it — its prices (₹1,399 for another speaker) must never be read
+  // as ours, and its buttons never count as ours.
+  const RAIL = /^(similar products|customers (also|who) (viewed|bought)[^\n]*|frequently bought together|you may also like|recommended for you|sponsored products[^\n]*|you might be interested in|similar items)$/i;
+  const railTop = (() => {
+    let best = Infinity;
+    for (const el of document.querySelectorAll('h1, h2, h3, h4, div, span, p')) {
+      if (el.childElementCount > 2) continue;
+      const t = txt(el);
+      if (!t || t.length > 60 || !RAIL.test(t)) continue;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const top = r.top + window.scrollY;
+      if (top > 150 && top < best) best = top;
+    }
+    return best;
+  })();
+  res.railTop = Number.isFinite(railTop) ? Math.round(railTop) : null;
+
   // Generic: the biggest, un-struck rupee amount near the top of the page is
   // the selling price; a struck-through larger one next to it is the M.R.P.
   if (!res.price && store !== 'amazon') {
@@ -929,7 +949,7 @@ function readPage(store) {
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) continue;
       const top = r.top + window.scrollY;
-      if (top > 1600) continue;
+      if (top > 1600 || top >= railTop) continue;   // below the page's own product: a rail's price
       const cs = getComputedStyle(el);
       const struck = /line-through/.test(cs.textDecorationLine || cs.textDecoration) || !!el.closest('del, s, strike');
       cands.push({ v: num(t), t, size: parseFloat(cs.fontSize) || 0, top, struck });
@@ -972,7 +992,7 @@ function readPage(store) {
     // Buttons decide, not words: offer text like "Buy now, pay later" must not
     // make an unavailable product look buyable.
     const btns = [...document.querySelectorAll('button, a, input[type="submit"], [role="button"]')]
-      .filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.top + window.scrollY < 2500; })
+      .filter(b => { const r = b.getBoundingClientRect(); const top = r.top + window.scrollY; return r.width > 0 && r.height > 0 && top < 2500 && top < railTop; })
       .map(b => ({ t: (b.innerText || b.value || '').replace(/\s+/g, ' ').trim().toLowerCase(),
         // Greyed-out buttons that can't be clicked: disabled, or switched off by style /
         // class (Croma: "disableBuyNow", pointer-events: none).
@@ -987,6 +1007,7 @@ function readPage(store) {
       if (!t || !/^(add to cart|buy now|add to bag|go to cart)( at ₹\s?[\d,]+(\.\d+)?)?$/.test(t)) return false;
       const r = el.getBoundingClientRect();
       if (!(r.width > 0 && r.height > 0)) return false;
+      if (r.top + window.scrollY >= railTop) return false;   // a rail's "Add to cart" is for another product
       if (el.closest('[disabled],[aria-disabled="true"]')) return false;
       const cs = getComputedStyle(el);
       if (cs.visibility === 'hidden' || cs.pointerEvents === 'none') return false;
@@ -996,10 +1017,18 @@ function readPage(store) {
       return op > 0.5;
     };
     const realBtn = btns.some(b => !b.off && BUY.test(b.t) && !/emi|pay later/.test(b.t));
-    const notifyFirst = btns.some(b => /^(notify me|notify when available)$/.test(b.t));
+    const notifyFirst = btns.some(b => /^(notify me|notify when available)$/.test(b.t))
+      || [...document.querySelectorAll('div, span, p')].some(el => el.childElementCount <= 2 && /^(notify me|notify when available)$/i.test(txt(el)));
     // A div that merely reads "Buy now" counts only when the page isn't offering "Notify me".
     const buyable = realBtn || (!notifyFirst && [...document.querySelectorAll('div, span, li')].some(el => el.childElementCount <= 3 && looksBuy(el)));
-    const notifyBtn = btns.some(b => /^(notify me|notify when available)$/.test(b.t));
+    // Flipkart draws "Notify Me" as a plain <div>, not a button: look at short visible
+    // blocks too — above the rails only.
+    const notifyEl = [...document.querySelectorAll('div, span, p')].some(el => {
+      if (el.childElementCount > 2 || !/^(notify me|notify when available)$/i.test(txt(el))) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && r.top + window.scrollY < railTop && getComputedStyle(el).visibility !== 'hidden';
+    });
+    const notifyBtn = notifyEl || btns.some(b => /^(notify me|notify when available)$/.test(b.t));
     // "Not Available for your pincode" (Croma) means it can't be bought here: out of stock for us.
     const noDelivery = /(not available for (your|this) pin ?code|not deliverable|not serviceable|cannot be delivered|does not deliver)/.test(head);
     const unavailable = notifyBtn || noDelivery || /(currently unavailable|out of stock|sold out|coming soon)/.test(head);
