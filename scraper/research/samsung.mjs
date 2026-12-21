@@ -28,7 +28,15 @@ for (const w of want) {
     P({ code, around: ms });
   }
   const scripts = await page.evaluate(() => Object.keys(window).filter(k => /data|product|model|sku|config/i.test(k)).slice(0, 40));
-  P({ windowKeys: scripts });
+  const shape = await page.evaluate(() => {
+    const out = {};
+    for (const k of ['BC_PRODUCTS', 'BC_MODEL', 'modelCodeList', 'PURCHASE_DATA']) {
+      const v = window[k];
+      out[k] = { type: Array.isArray(v) ? 'array' : typeof v, keys: v && typeof v === 'object' ? Object.keys(v).slice(0, 12) : null, sample: JSON.stringify(v)?.slice(0, 900) };
+    }
+    return out;
+  });
+  P({ shape });
   const api = js.find(j => /tokocommercewebservices\/v2\/in\/products/.test(j.u));
   if (api) {
     const full = await page.evaluate(async u => (await fetch(u)).text(), api.u.replace(/\.\.\.$/, '')).catch(e => 'ERR ' + e.message);
