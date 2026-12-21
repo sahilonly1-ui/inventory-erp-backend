@@ -89,3 +89,15 @@ export function startFestiveSync() {
   setTimeout(tick, 90_000).unref();
   setInterval(tick, 12 * 3600_000).unref();
 }
+
+
+/** The chosen look (auto / off / a festival key), shared by the website and the app. */
+export async function getLook(): Promise<{ mode: string; at: string | null }> {
+  const r = await prisma.$queryRawUnsafe<{ value: string; updatedAt: Date }[]>(`SELECT value, "updatedAt" FROM festive_sync WHERE key = 'look_mode'`);
+  return { mode: r[0]?.value || 'auto', at: r[0]?.updatedAt ? new Date(r[0].updatedAt).toISOString() : null };
+}
+export async function setLook(mode: string) {
+  await x(`INSERT INTO festive_sync (key, value, "updatedAt") VALUES ('look_mode', $1, now())
+           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, "updatedAt" = now()`, mode);
+  return getLook();
+}

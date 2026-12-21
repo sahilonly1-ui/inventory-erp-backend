@@ -19,6 +19,17 @@ router.get('/events', asyncHandler(async (req: Request, res: Response) => {
   ok(res, data);
 }));
 
+// The look picked in the ERP (website or app) — one setting for every screen.
+router.get('/look', asyncHandler(async (_req: Request, res: Response) => {
+  res.set('Cache-Control', 'no-store');
+  ok(res, await svc.getLook());
+}));
+router.put('/look', authenticate, asyncHandler(async (req: Request, res: Response) => {
+  const mode = String(req.body?.mode ?? '');
+  if (!/^[a-z0-9_-]{1,40}$/i.test(mode)) throw new BadRequestError('mode must be auto, off or a look name');
+  ok(res, await svc.setLook(mode));
+}));
+
 router.get('/status', authenticate, asyncHandler(async (_req: Request, res: Response) => ok(res, await svc.status())));
 router.post('/sync', authenticate, asyncHandler(async (_req: Request, res: Response) => ok(res, await svc.syncFromDrik())));
 
