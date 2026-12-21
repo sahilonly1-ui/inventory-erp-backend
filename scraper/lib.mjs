@@ -1040,7 +1040,8 @@ export function vtexListing(product) {
   // Showcase: pictures in the marketing blocks; the desktop copy of each (files ending "-d-"), never logos.
   const blob = JSON.stringify([product.PdpContent ?? null, product.description ?? '']);
   const urls = [...blob.matchAll(/https?:\/\/[^"'\\\s)]+?\.(?:png|jpe?g|webp)/gi)].map(x => x[0].replace(/^http:/, 'https:'));
-  const showcase = [...new Set(urls)].filter(u => !/logo|icon|badge|-m-\.(png|jpe?g|webp)$|_m\.(png|jpe?g|webp)$|mobile/i.test(u));
+  // (product photos "/arquivos/ids/…" belong to the gallery, not the showcase)
+  const showcase = [...new Set(urls)].filter(u => !/\/arquivos\/ids\/|logo|icon|badge|-m-\.(png|jpe?g|webp)$|_m\.(png|jpe?g|webp)$|mobile/i.test(u));
   return { title: String(product.productTitle || product.productName || '').trim(), family: String(product.productName || '').trim(), variants, showcase };
 }
 
