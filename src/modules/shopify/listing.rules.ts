@@ -283,8 +283,12 @@ export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours
     return { ok: false, reason: toApprove.map(a => a.text).join(' · '),
       approval: { codes: [...new Set(toApprove.map(a => a.code))], items: toApprove.map(a => a.text) } };
   }
+  // A store page that names some variants fully and one not at all (a brand site's default
+  // "no colour, no memory" entry) would add a "Standard / Standard" variant: leave it out.
+  const named = page.some(p => p.colour || p.ram != null || p.storage != null);
   page.forEach((p, i) => {
     if (used.has(i)) return;
+    if (named && !p.colour && p.ram == null && p.storage == null) { notes.push('a store entry with no colour or memory was left out'); return; }
     if (!(p.price && p.price > 0)) { notes.push(`${p.colour || '?'} ${memLabel(p.ram, p.storage)}: no price on the store — left out`); return; }
     const mrp = erpMrpOf(p.ram, p.storage) ?? pageMrp(p);
     out.push({
@@ -293,6 +297,21 @@ export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours
       qty: 0, sku: skuFor(title, p.ram, p.storage, p.colour || ''), barcode: null, image: p.images?.[0] ?? null, existingVariantId: null,
     });
   });
+  // Never "Standard" next to real memories: with one real RAM/storage it is that one; otherwise a
+  // store-only variant without memory is left out (an ERP one keeps its row, with a note).
+  const realMems = [...new Set(out.map(v => v.mem).filter(m => m !== 'Standard'))];
+  if (realMems.length) {
+    for (let k = out.length - 1; k >= 0; k--) {
+      const v = out[k];
+      if (v.mem !== 'Standard') continue;
+      if (realMems.length === 1) v.mem = realMems[0];
+      else if (!v.erpId) { notes.push(`${v.colour}: no RAM/storage on the store — left out`); out.splice(k, 1); }
+      else notes.push(`${v.sku ?? v.colour}: RAM/storage not in the product name — listed as "Standard"`);
+    }
+  }
+  // Same for colour: a nameless one beside named colours takes the only colour there is.
+  const realColours = [...new Set(out.map(v => v.colour).filter(c => c !== 'Standard'))];
+  if (realColours.length === 1) for (const v of out) if (v.colour === 'Standard') v.colour = realColours[0];
   // Same colour + RAM/storage twice (e.g. an ERP duplicate): keep the first (ERP ones come first).
   const seen = new Set<string>();
   const variants = out.filter(v => { const k = `${v.mem}|${v.colour}`.toLowerCase(); if (seen.has(k)) { notes.push(`duplicate ${v.colour} ${v.mem} left out`); return false; } seen.add(k); return true; });

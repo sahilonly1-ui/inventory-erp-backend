@@ -441,8 +441,11 @@ export async function createListing(jobId: string): Promise<string> {
   const specRows = await q(`SELECT key, specs FROM spec_entries WHERE key = ANY($1::text[]) AND specs <> '{}'::jsonb`, [...erpRows].sort((a, b) => b.stock - a.stock).map(p => specKey(p.brand, p.model)));
   const spec = specRows[0] ?? null;
   const multiMem = new Set(variants.map(v => v.mem)).size > 1;
+  // The Storage option is shown whenever the RAM/storage is known — even a single one (Itel A300c 3/32GB),
+  // so buyers see it on the product page.
+  const showMem = multiMem || variants.some(v => v.mem !== 'Standard');
   const options = [
-    ...(multiMem ? [{ name: 'Storage', values: [...new Set(variants.map(v => v.mem))].map(name => ({ name })) }] : []),
+    ...(showMem ? [{ name: 'Storage', values: [...new Set(variants.map(v => v.mem))].map(name => ({ name })) }] : []),
     { name: 'Colour', values: [...new Set(variants.map(v => v.colour))].map(name => ({ name })) },
   ];
 
@@ -488,7 +491,7 @@ export async function createListing(jobId: string): Promise<string> {
     files: [...fileFor.values()],
     variants: variants.map(v => ({
       ...(v.existingVariantId ? { id: v.existingVariantId } : {}),
-      optionValues: [...(multiMem ? [{ optionName: 'Storage', name: v.mem }] : []), { optionName: 'Colour', name: v.colour }],
+      optionValues: [...(showMem ? [{ optionName: 'Storage', name: v.mem }] : []), { optionName: 'Colour', name: v.colour }],
       price: v.price.toFixed(2),
       compareAtPrice: v.compareAt ? v.compareAt.toFixed(2) : null,
       ...(v.sku ? { sku: v.sku } : {}),
@@ -537,12 +540,12 @@ export async function createListing(jobId: string): Promise<string> {
   let linked = 0;
   for (const v of variants) {
     if (!v.erpId) continue;
-    const sv = byKey.get(keyOf([...(multiMem ? [{ name: 'Storage', value: v.mem }] : []), { name: 'Colour', value: v.colour }]));
+    const sv = byKey.get(keyOf([...(showMem ? [{ name: 'Storage', value: v.mem }] : []), { name: 'Colour', value: v.colour }]));
     if (!sv) continue;
     await x(`DELETE FROM shopify_links WHERE "productId"=$1 AND shop=$2`, v.erpId, s.shop);
     linked += await x(`INSERT INTO shopify_links ("productId", shop, "variantId", "inventoryItemId", "shopifyProductId", "variantName", "linkedBy", "linkedAt")
                        VALUES ($1,$2,$3,$4,$5,$6,$7,now()) ON CONFLICT DO NOTHING`,
-      v.erpId, s.shop, sv.id, sv.inventoryItem.id, product.id, `${title} - ${multiMem ? v.mem + ' / ' : ''}${v.colour}`, job.requestedBy);
+      v.erpId, s.shop, sv.id, sv.inventoryItem.id, product.id, `${title} - ${showMem ? v.mem + ' / ' : ''}${v.colour}`, job.requestedBy);
   }
   const inStockVariants = variants.filter(v => v.qty > 0).length;
   await x(`UPDATE shopify_listing_jobs SET status='done', error=$2, "updatedAt"=now() WHERE id=$1`, jobId, plan.notes.length ? plan.notes.slice(0, 5).join(' · ').slice(0, 480) : null);

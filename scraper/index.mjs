@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { realmeLive, debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, tidyListing, variantFromPage, familyTitle, flipkartSlug } from './lib.mjs';
+import { realmeLive, debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, vtexListing, tidyListing, variantFromPage, familyTitle, flipkartSlug } from './lib.mjs';
 
 const API = process.env.API_BASE || 'https://inventory-erp-backend-iplr.onrender.com/api/v1';
 const KEY = process.env.AGENT_KEY;
@@ -1622,7 +1622,11 @@ function listingFromPage(store) {
     const hero = imgs.find(i => wanted.has(file(bestOf(i)))) || imgs.filter(i => (i.width || 0) * (i.height || 0) > 0 && pageY(i) < 1400).sort((a, b) => b.width * b.height - a.width * a.height)[0];
     let box = hero?.parentElement;
     for (let k = 0; box && k < 8 && box.querySelectorAll('img').length < 3; k++) box = box.parentElement;
-    if (box && box.querySelectorAll('img').length <= 30) box.querySelectorAll('img').forEach(i => { if (!otherProductLink(i)) add(images, bestOf(i)); });
+    // Tiny pictures (thumbnail strips, icons) come out blurred on the website: only ones whose
+    // address gives the full size (VTEX "…/ids/123-80-80/…") are kept.
+    const tiny = i => { const w = i.naturalWidth || i.width || 0, h = i.naturalHeight || i.height || 0; return w > 0 && h > 0 && w < 300 && h < 300 && !/\/arquivos\/ids\/\d+-\d+-\d+\//.test(bestOf(i) || '')
+      && !i.getAttribute('srcset') && !i.getAttribute('data-srcset') && !i.getAttribute('data-zoom-image') && !i.getAttribute('data-old-hires'); };
+    if (box && box.querySelectorAll('img').length <= 30) box.querySelectorAll('img').forEach(i => { if (!otherProductLink(i) && !tiny(i)) add(images, bestOf(i)); });
   }
   main.forEach(u => add(images, u));
   if (store !== 'flipkart') add(images, document.querySelector('meta[property="og:image"]')?.content);
@@ -1870,7 +1874,29 @@ async function readListing(context, job) {
   });
   const base = tidyListing({ ...first.raw, images: first.raw.images }, job.store);
   const showcase = tidyListing({ images: [...pages.values()].flatMap(p => p.raw.showcase) }, job.store, 30).images;
+  // VTEX brand stores (Motorola): the catalogue has every colour × RAM/storage with full-size
+  // photos and the showcase — the page itself only shows 80 px thumbnails of one variant.
+  const vt = await vtexCatalogue(context, job.url).catch(e => { console.log(`    (catalogue: ${e.message})`); return null; });
+  if (vt?.variants?.length) {
+    const vv = vt.variants.map(v => ({ ...v, images: tidyListing({ images: v.images }, job.store, 30).images }));
+    console.log(`    catalogue: ${vv.length} variants, ${vv.reduce((n, v) => n + v.images.length, 0)} photos, ${vt.showcase.length} showcase`);
+    return { ok: true, title: vt.title || base.title, family: vt.family || familyTitle(first.raw.docTitle || first.raw.title), highlights: base.highlights, description: base.description,
+      images: vv[0].images, showcase: vt.showcase.length ? tidyListing({ images: vt.showcase }, job.store, 30).images : showcase, variants: vv, specs: first.raw.specs || [] };
+  }
   return { ok: true, title: base.title, family: familyTitle(first.raw.docTitle || first.raw.title), highlights: base.highlights, description: base.description, images: variants[0]?.images ?? base.images, showcase, variants, specs: first.raw.specs || [] };
+}
+
+/** A VTEX store's catalogue entry for a product page ("…/<slug>/p"), or null when the site isn't VTEX. */
+async function vtexCatalogue(context, url) {
+  let u; try { u = new URL(url); } catch { return null; }
+  const domain = u.hostname.replace(/^www\./, '');
+  if (!brandSiteRule(domain)?.vtex) return null;
+  const slug = u.pathname.split('/').filter(Boolean).slice(-2)[0];
+  if (!slug || !/\/p\/?$/.test(u.pathname)) return null;
+  const r = await context.request.get(`${u.origin}/api/catalog_system/pub/products/search/${encodeURIComponent(slug)}/p`, { timeout: 30000 });
+  if (!r.ok()) throw new Error(`catalogue answered ${r.status()}`);
+  const j = await r.json();
+  return Array.isArray(j) && j[0] ? vtexListing(j[0]) : null;
 }
 
 /** Reads every waiting listing page and sends it to the ERP. Returns how many were done. */
