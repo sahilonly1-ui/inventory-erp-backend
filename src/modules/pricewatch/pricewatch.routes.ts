@@ -51,6 +51,8 @@ router.get('/bot/jobs', botAuth, asyncHandler(async (req, res) => {
 router.post('/bot/results/:itemId', botAuth, asyncHandler(async (req, res) => {
   if (req.query.worker === 'local') svc.markLocalWorker();
   ok(res, await svc.agentSubmit(req.params.itemId, req.body?.results, req.query.worker === 'local' ? 'showroom-pc' : 'scraper'));
+  // a fresh price for something waiting on Price approvals: check it again (in the background)
+  import('../shopify/sync.service').then(m => m.recheckItem(req.params.itemId)).catch(() => {});
 }));
 
 // Signed-in administrators only (the wildcard permission). Market pricing is

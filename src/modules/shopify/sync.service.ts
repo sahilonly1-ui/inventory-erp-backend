@@ -807,10 +807,14 @@ async function runOnce(opts: RunOptions) {
 
     // Holds are only stored on live runs. A product that now applies cleanly loses its hold.
     for (const h of holds) {
-      await x(`INSERT INTO shopify_price_holds ("productId", "currentPrice", "proposedPrice", store, reason, status, "storeMrp", "createdAt")
-               VALUES ($1,$2,$3,$4,$5,'pending',$6,now())
+      await x(`INSERT INTO shopify_price_holds ("productId", "currentPrice", "proposedPrice", store, reason, status, "storeMrp", "createdAt", "firstAt")
+               VALUES ($1,$2,$3,$4,$5,'pending',$6,now(),now())
                ON CONFLICT ("productId") DO UPDATE SET "currentPrice"=EXCLUDED."currentPrice", "proposedPrice"=EXCLUDED."proposedPrice",
-                 store=EXCLUDED.store, reason=EXCLUDED.reason, status='pending', "storeMrp"=EXCLUDED."storeMrp", "createdAt"=now()`, h.productId, h.current, h.proposed, h.store, h.reason, h.storeMrp);
+                 store=EXCLUDED.store, reason=EXCLUDED.reason, "storeMrp"=EXCLUDED."storeMrp", "createdAt"=now(),
+                 -- same price still waiting: keep when it was first proposed
+                 "firstAt"=CASE WHEN shopify_price_holds.status='pending' AND shopify_price_holds."proposedPrice"=EXCLUDED."proposedPrice"
+                                THEN COALESCE(shopify_price_holds."firstAt", shopify_price_holds."createdAt") ELSE now() END,
+                 status='pending'`, h.productId, h.current, h.proposed, h.store, h.reason, h.storeMrp);
     }
     // A price waiting for approval whose store is now out of stock is no longer a real price: drop it.
     if (oosProducts.length) await x(`DELETE FROM shopify_price_holds WHERE status='pending' AND "productId" = ANY($1::text[])`, oosProducts);
@@ -930,7 +934,7 @@ async function withLinks(rows: any[]) {
 
 // ── Holds ──────────────────────────────────────────────────────────────────
 export async function listHolds() {
-  const rows = await q(`SELECT h."productId", h.store, h.reason, h.status, h."createdAt", h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS "proposedPrice",
+  const rows = await q(`SELECT h."productId", h.store, h.reason, h.status, h."createdAt", COALESCE(h."firstAt", h."createdAt") AS "firstAt", h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS "proposedPrice",
                    p.model, p.brand, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, l."variantId", h."storeMrp"::float AS "storeMrp",
                    (SELECT wl.url FROM price_watch_links wl WHERE wl.store=h.store AND wl.url IS NOT NULL
                       AND wl."itemId" = COALESCE((SELECT g."itemId" FROM price_watch_group_products g WHERE g."productId"=p.id LIMIT 1),
@@ -941,6 +945,13 @@ export async function listHolds() {
                       ORDER BY ps."fetchedAt" DESC LIMIT 1) AS "storeTitle"
             FROM shopify_price_holds h JOIN products p ON p.id=h."productId" LEFT JOIN shopify_links l ON l."productId"=h."productId"
             WHERE h.status='pending' ORDER BY h."createdAt" DESC`);
+  // When the store was last read and what it said (the waiting price may be out of date).
+  for (const r of rows) {
+    const [snap] = await q(`SELECT price::float AS price, "inStock", "fetchedAt" FROM price_snapshots WHERE store=$1 AND "itemId" = COALESCE(
+                              (SELECT "itemId" FROM price_watch_group_products WHERE "productId"=$2 LIMIT 1), (SELECT id FROM price_watch_items WHERE "productId"=$2 LIMIT 1))
+                            ORDER BY "fetchedAt" DESC LIMIT 1`, r.store, r.productId);
+    r.storeFetchedAt = snap?.fetchedAt ?? null; r.storePriceNow = snap?.price ?? null; r.storeInStock = snap?.inStock ?? null;
+  }
   // The page on itecharena.com whose price would change.
   const s = await getSettings();
   if (!rows.length || !s.shop) return rows;
@@ -948,6 +959,39 @@ export async function listHolds() {
     const [variants, base] = await Promise.all([loadVariants(s.shop, s.locationId), storefrontUrl(s.shop)]);
     return rows.map(r => { const v = r.variantId ? variants.get(r.variantId) : null; return { ...r, websiteUrl: v?.handle ? `${base}/products/${v.handle}?variant=${v.variantId.split('/').pop()}` : null }; });
   } catch { return rows; }
+}
+
+/**
+ * Refresh of Price approvals: asks the scraper to read these products' stores again (the showroom
+ * PC does it within seconds), and re-checks every waiting price now with the newest readings —
+ * changed prices replace the old ones, gone ones disappear. Readings arriving later re-check
+ * on their own (recheckItem).
+ */
+export async function refreshHolds() {
+  await requireShop();
+  const pending = await q(`SELECT h."productId", COALESCE(g."itemId", i.id) AS "itemId" FROM shopify_price_holds h
+                           LEFT JOIN price_watch_group_products g ON g."productId"=h."productId" LEFT JOIN price_watch_items i ON i."productId"=h."productId"
+                           WHERE h.status='pending'`);
+  if (!pending.length) return { products: 0, requested: 0, run: null };
+  const items = [...new Set(pending.map(p => p.itemId).filter(Boolean))];
+  let requested = 0;
+  if (items.length) {
+    try { const r = await (await import('../pricewatch/pricewatch.service')).requestMany(items as string[], false); requested = r.queued; }
+    catch (e: any) { logger.warn({ err: e?.message }, 'Store re-read not requested'); }
+  }
+  const r = await run({ dry: false, stock: false, price: true, productIds: pending.map(p => p.productId), trigger: 'approvals-refresh' });
+  return { products: pending.length, requested, run: r };
+}
+
+/** A new store reading arrived: if a product of this item is waiting for approval, check it again. */
+export async function recheckItem(itemId: string) {
+  const ids = (await q(`SELECT h."productId" FROM shopify_price_holds h
+                        WHERE h.status='pending' AND h."productId" IN (SELECT "productId" FROM price_watch_group_products WHERE "itemId"=$1
+                                                                       UNION SELECT "productId" FROM price_watch_items WHERE id=$1 AND "productId" IS NOT NULL)`, itemId)).map(r => r.productId);
+  if (!ids.length) return;
+  const s = await getSettings();
+  if (s.mode !== 'live') return;
+  await run({ dry: false, stock: false, price: true, productIds: ids, trigger: 'store-reread' }).catch(e => logger.warn({ err: e?.message }, 'Approval re-check failed'));
 }
 
 /** Approve or reject many held prices at once; each one is done on its own, a failure doesn't stop the rest. */
@@ -964,11 +1008,20 @@ export async function holdsBulk(productIds: string[], action: 'approve' | 'rejec
 
 export async function approveHold(productId: string) {
   const s = await requireShop();
-  const [h] = await q(`SELECT h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS proposed, h."storeMrp"::float AS "storeMrp", h.store, p."sellingPrice"::float AS mrp, l."variantId", l."shopifyProductId", p.model
+  const [h] = await q(`SELECT h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS proposed, h."storeMrp"::float AS "storeMrp", h.store, h."createdAt", p."sellingPrice"::float AS mrp, l."variantId", l."shopifyProductId", p.model
                        FROM shopify_price_holds h JOIN products p ON p.id=h."productId" JOIN shopify_links l ON l."productId"=h."productId"
                        WHERE h."productId"=$1 AND h.status='pending'`, productId);
   if (!h) throw new Error('Nothing waiting for this product');
   if (!(h.proposed >= 1)) throw new Error('Proposed price is not valid');
+  // Never approve an out-of-date price: the store must still show it, read recently.
+  const [snap] = await q(`SELECT price::float AS price, "inStock", "fetchedAt" FROM price_snapshots WHERE store=$1 AND "itemId" = COALESCE(
+                            (SELECT "itemId" FROM price_watch_group_products WHERE "productId"=$2 LIMIT 1), (SELECT id FROM price_watch_items WHERE "productId"=$2 LIMIT 1))
+                          ORDER BY "fetchedAt" DESC LIMIT 1`, h.store, productId);
+  if (snap && snap.price != null && Math.round(snap.price) !== Math.round(h.proposed))
+    throw new Error(`The ${h.store} price changed since (now ₹${Math.round(snap.price)}) — press Refresh`);
+  if (snap?.inStock === false) throw new Error(`${h.store} now shows it out of stock — press Refresh`);
+  const ageH = snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : Infinity;
+  if (ageH > s.maxAgeHours) throw new Error(`The ${h.store} price was read ${Number.isFinite(ageH) ? Math.round(ageH) + ' h' : 'too long'} ago — press Refresh to read it again`);
   // Price above the ERP MRP (the brand raised it): the website MRP follows the store page's MRP.
   const wm = websiteMrp(h.proposed, h.mrp, h.storeMrp);
   const cmp = wm.mrp;

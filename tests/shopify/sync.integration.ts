@@ -271,6 +271,25 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   shop.variants = [V(1, 2, 27000)];
   const wv = await svc.run({ dry: false, stock: false, trigger: 'test' });
   check('price from another variant\'s page: not used, waiting price dropped', [wv.priceChanges, wv.held, writes().length, (await svc.listHolds()).length], [0, 0, 0, 0]);
+  console.log('\nOut-of-date approvals:\n');
+  await db(`UPDATE products SET model='Galaxy A' WHERE id='A'`);
+  await db(`INSERT INTO price_snapshots ("itemId",store,status,price,"inStock","fetchedAt") VALUES ('iA','flipkart','ok',15000,true, now())`);
+  shop.variants = [V(1, 2, 27000)];
+  await svc.run({ dry: false, stock: false, trigger: 'test' });
+  const h0 = (await svc.listHolds())[0];
+  check('waiting price shows when it was proposed and when the store was read', [h0?.proposedPrice, !!h0?.firstAt, !!h0?.storeFetchedAt, h0?.storePriceNow], [15000, true, true, 15000]);
+  await db(`INSERT INTO price_snapshots ("itemId",store,status,price,"inStock","fetchedAt") VALUES ('iA','flipkart','ok',15500,true, now())`);
+  let changedErr = '';
+  try { await svc.approveHold('A'); } catch (e: any) { changedErr = e.message; }
+  check('store price changed since → approve refused, asks to refresh', /changed since \(now ₹15500\)/.test(changedErr), true);
+  calls.length = 0;
+  const rf = await svc.refreshHolds();
+  check('Refresh re-checks: the waiting price is now the new store price', [rf.products, (await svc.listHolds())[0]?.proposedPrice, writes().length], [1, 15500, 0]);
+  await db(`DELETE FROM price_snapshots WHERE "itemId"='iA' AND price <> 15500`);
+  await db(`UPDATE price_snapshots SET "fetchedAt" = now() - interval '40 hours' WHERE "itemId"='iA'`);
+  let oldErr = '';
+  try { await svc.approveHold('A'); } catch (e: any) { oldErr = e.message; }
+  check('store read too long ago → approve refused', /read \d+ h ago/.test(oldErr), true);
   console.log(failures ? `\n${failures} FAILED\n` : '\nAll passed\n');
   await pool.end();
   process.exit(failures ? 1 : 0);
