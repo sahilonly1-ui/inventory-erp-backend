@@ -296,7 +296,7 @@ export async function listItems() {
  * so a misread page doesn't look like a drop.
  */
 export async function priceDrops(days = 7) {
-  const d = Math.min(60, Math.max(1, Math.round(days)));
+  const d = Math.min(90, Math.max(1, Math.round(days)));
   const rows = await q(`
     WITH s AS (
       SELECT "itemId", store, price::float AS price, "fetchedAt",
@@ -313,18 +313,23 @@ export async function priceDrops(days = 7) {
       FROM price_snapshots WHERE status IN ('ok','suspect') AND "fetchedAt" > now() - interval '5 days' ORDER BY "itemId", store, "fetchedAt" DESC
     )
     SELECT i.id AS "itemId", i.name, i.brand, c.store, c.prev AS "was", c.price AS "now", c."droppedAt", c."prevAt",
+           COALESCE(pc.name, (SELECT c2.name FROM price_watch_group_products g4 JOIN products p4 ON p4.id=g4."productId"
+                                JOIN product_categories c2 ON c2.id=p4."categoryId" WHERE g4."itemId"=i.id LIMIT 1)) AS category,
+           pi."sellingPrice"::float AS mrp,
            cur.url, cur."inStock", cur."effectivePrice", cur."bestOffer", cur."fetchedAt",
            COALESCE((SELECT SUM(${sellableStockSql('p2')}) FROM price_watch_group_products g2 JOIN products p2 ON p2.id=g2."productId" WHERE g2."itemId"=i.id),
                     (SELECT ${sellableStockSql('p')} FROM products p WHERE p.id=i."productId"), 0)::int AS stock
     FROM change c
     JOIN cur ON cur."itemId"=c."itemId" AND cur.store=c.store AND cur.price=c.price
     JOIN price_watch_items i ON i.id=c."itemId" AND i.dismissed=false
+    LEFT JOIN products pi ON pi.id=i."productId"
+    LEFT JOIN product_categories pc ON pc.id=pi."categoryId"
     WHERE c.price < c.prev AND c."droppedAt" > now() - make_interval(days => $1::int)
       AND cur."inStock" IS DISTINCT FROM false   -- out of stock: can't be bought, so not a deal
       AND c.prev - c.price >= GREATEST(20, c.prev * 0.01)
       AND c.price > c.prev * 0.4            -- a fall of more than 60% is a misread, not a deal
     ORDER BY (c.prev - c.price) / c.prev DESC
-    LIMIT 300`, d);
+    LIMIT 1500`, d);
   return rows.map((r: any) => ({ ...r, was: Number(r.was), now: Number(r.now), drop: Number(r.was) - Number(r.now), pct: Math.round(((Number(r.was) - Number(r.now)) / Number(r.was)) * 1000) / 10 }));
 }
 
