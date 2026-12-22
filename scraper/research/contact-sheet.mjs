@@ -17,9 +17,10 @@ for (const [name, urls] of Object.entries(SETS)) {
   await page.setContent(html, { waitUntil: 'load', timeout: 90000 }).catch(() => {});
   await page.waitForTimeout(4000);
   const sizes = await page.evaluate(() => [...document.images].map(i => `${i.naturalWidth}x${i.naturalHeight}`));
-  const buf = await page.screenshot({ fullPage: true, type: 'jpeg', quality: 60 });
+  const buf = await page.screenshot({ fullPage: true, type: 'jpeg', quality: 55 });
   console.log('SIZES ' + JSON.stringify({ name, sizes }));
-  console.log('SHEET ' + name.replace(/\s+/g, '_') + ' ' + buf.toString('base64'));
+  const b64 = buf.toString('base64'), key = name.replace(/\s+/g, '_');
+  for (let o = 0, n = 0; o < b64.length; o += 4000, n++) console.log(`SHEET ${key} ${n} ${b64.slice(o, o + 4000)}`);
   await page.close();
 }
 await browser.close();
