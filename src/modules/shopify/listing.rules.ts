@@ -165,7 +165,7 @@ export function cleanImages(urls: unknown[], max = 8): string[] {
 // no_price: the store gave no usable price for a variant — accepted, it is listed at its ERP MRP.
 export type ListingApproval = 'below_cost' | 'above_mrp' | 'no_price';
 export function newListingPrice(i: { price: number | null; status: string | null; ageHours: number | null; maxAgeHours: number; mrp: number | null; cost: number | null; allow?: string[] }):
-  { ok: true; price: number; atMrp?: boolean } | { ok: false; reason: string; code?: ListingApproval } {
+  { ok: true; price: number; atMrp?: boolean } | { ok: false; reason: string; code?: ListingApproval; leaveOut?: boolean } {
   const allow = i.allow ?? [];
   const problem = i.status !== 'ok' ? `store price not clean (${i.status ?? 'none'})`
     : !(typeof i.price === 'number' && i.price >= 1) ? 'no price on the store page'
@@ -173,9 +173,10 @@ export function newListingPrice(i: { price: number | null; status: string | null
     : null;
   if (problem) {
     const mrp = i.mrp && i.mrp > 0 ? Math.round(i.mrp) : null;
-    if (!mrp) return { ok: false, reason: `${problem} and no MRP to list it at — refresh it on Market Prices or set the MRP in Product Master` };
-    if (allow.includes('no_price')) return { ok: true, price: mrp, atMrp: true };
-    return { ok: false, code: 'no_price', reason: `${problem} — accept to list it at its MRP ₹${mrp.toLocaleString('en-IN')}` };
+    // Accepted: listed at its MRP — or, with no MRP either, left out of the listing.
+    if (allow.includes('no_price')) return mrp ? { ok: true, price: mrp, atMrp: true } : { ok: false, leaveOut: true, reason: `${problem} and no MRP — left out of the listing` };
+    return { ok: false, code: 'no_price', reason: mrp ? `${problem} — accept to list it at its MRP ₹${mrp.toLocaleString('en-IN')}`
+      : `${problem} and no MRP in Product Master — accept to leave this variant out (or set its MRP and press Try again)` };
   }
   const price = Math.round(i.price as number);
   if (i.mrp && i.mrp > 0 && price > Math.round(i.mrp) && !allow.includes('above_mrp')) return { ok: false, code: 'above_mrp', reason: `store price ₹${price} is above MRP ₹${Math.round(i.mrp)}` };
@@ -275,6 +276,7 @@ export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours
     const mrp = (e.mrp && e.mrp > 0 ? e.mrp : null) ?? erpMrpOf(em.ram, em.storage) ?? pageMrp(pv);
     const pr = newListingPrice({ price: src?.price ?? null, status: src?.status ?? null, ageHours: src?.ageHours ?? null, maxAgeHours, mrp, cost: e.cost, allow });
     if (pr.ok === false) {
+      if (pr.leaveOut) { notes.push(`${e.model}: ${pr.reason}`); continue; }
       if (!pr.code) return { ok: false, reason: `${e.model}: ${pr.reason}` };
       toApprove.push({ code: pr.code, text: `${e.model}: ${pr.reason}` });
       continue;
