@@ -13,7 +13,7 @@ import { getSettings } from './sync.service';
 
 const JOBS = [{ key: 'batteries-2026-12-coin-cells-v1', file: 'batteries-2026-12.json' }];
 // Follow-up fixes to those listings, run once each (see FIXES below).
-const FIX_KEYS = ['batteries-2026-12-pack-names-and-stock-v1', 'batteries-2026-12-warranty-text-v1'];
+const FIX_KEYS = ['batteries-2026-12-pack-names-and-stock-v1', 'batteries-2026-12-warranty-text-v1', 'batteries-2026-12-no-warranty-flag-v1'];
 
 const q = (sql: string, ...a: unknown[]) => (prisma as any).$queryRawUnsafe(sql, ...a) as Promise<any[]>;
 const x = (sql: string, ...a: unknown[]) => (prisma as any).$executeRawUnsafe(sql, ...a) as Promise<number>;
@@ -54,7 +54,7 @@ async function batteriesPackAndStock(shop: string) {
   return { done: done.length, failed };
 }
 /** Batteries carry no manufacturer warranty: the product page's warranty line (custom.warranty) says what is true instead. */
-async function batteriesWarranty(shop: string) {
+async function batteriesWarranty(shop: string, field: { namespace: string; key: string; type: string; value: string } = { namespace: 'custom', key: 'warranty', type: 'single_line_text_field', value: 'Genuine, fresh stock' }) {
   const handles: string[] = JSON.parse(fs.readFileSync(path.join(__dirname, 'oneoff', 'batteries-2026-12.json'), 'utf8')).map((i: any) => i.handle);
   const ids: string[] = [];
   for (const h of handles) {
@@ -64,14 +64,16 @@ async function batteriesWarranty(shop: string) {
   const errs: any[] = [];
   for (let i = 0; i < ids.length; i += 25) {
     const r: any = await gql(shop, `mutation($m: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $m) { userErrors { field message } } }`,
-      { m: ids.slice(i, i + 25).map(ownerId => ({ ownerId, namespace: 'custom', key: 'warranty', type: 'single_line_text_field', value: 'Genuine, fresh stock' })) });
+      { m: ids.slice(i, i + 25).map(ownerId => ({ ownerId, ...field })) });
     errs.push(...(r.metafieldsSet.userErrors ?? []));
   }
   return { products: ids.length, errs };
 }
 const FIXES: Record<string, (shop: string) => Promise<any>> = {
   'batteries-2026-12-pack-names-and-stock-v1': batteriesPackAndStock,
-  'batteries-2026-12-warranty-text-v1': batteriesWarranty,
+  'batteries-2026-12-warranty-text-v1': shop => batteriesWarranty(shop),
+  // The theme hides the manufacturer-warranty lines (service centres, "Brand Warranty" badge) on products with this flag.
+  'batteries-2026-12-no-warranty-flag-v1': shop => batteriesWarranty(shop, { namespace: 'custom', key: 'no_warranty', type: 'boolean', value: 'true' }),
 };
 
 export async function runOneOffs() {
