@@ -13,7 +13,7 @@ import { getSettings } from './sync.service';
 
 const JOBS = [{ key: 'batteries-2026-12-coin-cells-v1', file: 'batteries-2026-12.json' }];
 // Follow-up fixes to those listings, run once each (see FIXES below).
-const FIX_KEYS = ['batteries-2026-12-pack-names-and-stock-v1'];
+const FIX_KEYS = ['batteries-2026-12-pack-names-and-stock-v1', 'batteries-2026-12-warranty-text-v1'];
 
 const q = (sql: string, ...a: unknown[]) => (prisma as any).$queryRawUnsafe(sql, ...a) as Promise<any[]>;
 const x = (sql: string, ...a: unknown[]) => (prisma as any).$executeRawUnsafe(sql, ...a) as Promise<number>;
@@ -53,7 +53,26 @@ async function batteriesPackAndStock(shop: string) {
   }
   return { done: done.length, failed };
 }
-const FIXES: Record<string, (shop: string) => Promise<any>> = { 'batteries-2026-12-pack-names-and-stock-v1': batteriesPackAndStock };
+/** Batteries carry no manufacturer warranty: the product page's warranty line (custom.warranty) says what is true instead. */
+async function batteriesWarranty(shop: string) {
+  const handles: string[] = JSON.parse(fs.readFileSync(path.join(__dirname, 'oneoff', 'batteries-2026-12.json'), 'utf8')).map((i: any) => i.handle);
+  const ids: string[] = [];
+  for (const h of handles) {
+    const d: any = await gql(shop, `query($h: String!) { productByIdentifier(identifier: { handle: $h }) { id } }`, { h });
+    if (d.productByIdentifier) ids.push(d.productByIdentifier.id);
+  }
+  const errs: any[] = [];
+  for (let i = 0; i < ids.length; i += 25) {
+    const r: any = await gql(shop, `mutation($m: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $m) { userErrors { field message } } }`,
+      { m: ids.slice(i, i + 25).map(ownerId => ({ ownerId, namespace: 'custom', key: 'warranty', type: 'single_line_text_field', value: 'Genuine, fresh stock' })) });
+    errs.push(...(r.metafieldsSet.userErrors ?? []));
+  }
+  return { products: ids.length, errs };
+}
+const FIXES: Record<string, (shop: string) => Promise<any>> = {
+  'batteries-2026-12-pack-names-and-stock-v1': batteriesPackAndStock,
+  'batteries-2026-12-warranty-text-v1': batteriesWarranty,
+};
 
 export async function runOneOffs() {
   await x(`CREATE TABLE IF NOT EXISTS oneoff_runs (key text PRIMARY KEY, "startedAt" timestamptz NOT NULL DEFAULT now(), "finishedAt" timestamptz, result jsonb)`);
