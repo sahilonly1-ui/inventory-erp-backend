@@ -448,15 +448,15 @@ export async function sheet(categoryId: string, withMarket = false) {
  * read in the last 4 days; with the best bank-card offer when there is one.
  */
 async function marketBest(productIds: string[]) {
-  const out = new Map<string, { price: number; effective: number; store: string; offer: string | null; at: string }>();
+  const out = new Map<string, { price: number; effective: number; store: string; offer: string | null; at: string; url: string | null }>();
   if (!productIds.length) return out;
   let rows: any[] = [];
   try {
     rows = await (prisma as any).$queryRawUnsafe(`
-      SELECT g."productId", s.store, s.price::float AS price, s."effectivePrice"::float AS eff, s."bestOffer", s.offers, s."fetchedAt"
+      SELECT g."productId", s.store, s.price::float AS price, s."effectivePrice"::float AS eff, s."bestOffer", s.offers, s."fetchedAt", s.url
       FROM price_watch_group_products g
       JOIN LATERAL (
-        SELECT DISTINCT ON (store) store, price, "effectivePrice", "bestOffer", offers, "fetchedAt", status, "inStock"
+        SELECT DISTINCT ON (store) store, price, "effectivePrice", "bestOffer", offers, "fetchedAt", status, "inStock", url
         FROM price_snapshots WHERE "itemId" = g."itemId" AND "fetchedAt" > now() - interval '4 days'
         ORDER BY store, "fetchedAt" DESC
       ) s ON s.status = 'ok' AND s."inStock" IS DISTINCT FROM false AND s.price > 0
@@ -468,7 +468,7 @@ async function marketBest(productIds: string[]) {
     const b = offers.length ? bestOfferOf(offers) : null;
     const effective = b ? r.price - b.value : (r.eff ?? r.price);
     const cur = out.get(r.productId);
-    if (!cur || effective < cur.effective) out.set(r.productId, { price: r.price, effective, store: label(r.store), offer: b ? offerLabel(b) : (r.bestOffer ?? null), at: r.fetchedAt });
+    if (!cur || effective < cur.effective) out.set(r.productId, { price: r.price, effective, store: label(r.store), offer: b ? offerLabel(b) : (r.bestOffer ?? null), at: r.fetchedAt, url: r.url ?? null });
   }
   return out;
 }
