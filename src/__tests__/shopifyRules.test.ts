@@ -143,6 +143,9 @@ const cheapOk = L.planVariants([{ id: 'a', model: 'Apple iPhone 14 (128GB, Midni
   [{ colour: 'Midnight', ram: null, storage: 128, price: 54900, mrp: null, inStock: true, images: [] }], 36, 'Apple iPhone 14', ['below_cost']);
 check('below cost accepted: listed at the store price', cheapOk.ok && cheapOk.variants[0].price, 54900);
 check('stale price can never be accepted', L.newListingPrice({ price: 100, status: 'ok', ageHours: 99, maxAgeHours: 36, mrp: null, cost: 200, allow: ['below_cost'] }).ok, false);
+check('no store price asks to list at MRP', (L.newListingPrice({ price: null, status: null, ageHours: null, maxAgeHours: 36, mrp: 69900, cost: 60000 }) as any).code, 'no_price');
+check('no store price accepted → MRP', L.newListingPrice({ price: null, status: null, ageHours: null, maxAgeHours: 36, mrp: 69900, cost: 60000, allow: ['no_price'] }), { ok: true, price: 69900, atMrp: true });
+check('no store price and no MRP: never', L.newListingPrice({ price: null, status: 'error', ageHours: null, maxAgeHours: 36, mrp: null, cost: 60000, allow: ['no_price'] }).ok, false);
 {
   const LP = require('../modules/shopify/match').linkProblem;
   check('memory written storage-first is read right', L.memOf('Nothing Phone (4a) Pro - 128GB + 8GB RAM / Silver'), { ram: 8, storage: 128 });

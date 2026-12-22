@@ -162,14 +162,22 @@ export function cleanImages(urls: unknown[], max = 8): string[] {
 
 /** Price for a brand-new listing: only a clean, recent store price that sits between cost and MRP. */
 /** Price checks an admin may accept for a new listing (shown to them first): everything else always stops it. */
-export type ListingApproval = 'below_cost' | 'above_mrp';
+// no_price: the store gave no usable price for a variant — accepted, it is listed at its ERP MRP.
+export type ListingApproval = 'below_cost' | 'above_mrp' | 'no_price';
 export function newListingPrice(i: { price: number | null; status: string | null; ageHours: number | null; maxAgeHours: number; mrp: number | null; cost: number | null; allow?: string[] }):
-  { ok: true; price: number } | { ok: false; reason: string; code?: ListingApproval } {
-  if (i.status !== 'ok') return { ok: false, reason: `store price not clean (${i.status ?? 'none'}) — refresh it on Market Prices` };
-  if (!(typeof i.price === 'number' && i.price >= 1)) return { ok: false, reason: 'no price on the store page' };
-  if (i.ageHours === null || !(i.ageHours <= i.maxAgeHours)) return { ok: false, reason: `store price older than ${i.maxAgeHours}h — refresh it on Market Prices` };
-  const price = Math.round(i.price);
+  { ok: true; price: number; atMrp?: boolean } | { ok: false; reason: string; code?: ListingApproval } {
   const allow = i.allow ?? [];
+  const problem = i.status !== 'ok' ? `store price not clean (${i.status ?? 'none'})`
+    : !(typeof i.price === 'number' && i.price >= 1) ? 'no price on the store page'
+    : (i.ageHours === null || !(i.ageHours <= i.maxAgeHours)) ? `store price older than ${i.maxAgeHours}h`
+    : null;
+  if (problem) {
+    const mrp = i.mrp && i.mrp > 0 ? Math.round(i.mrp) : null;
+    if (!mrp) return { ok: false, reason: `${problem} and no MRP to list it at — refresh it on Market Prices or set the MRP in Product Master` };
+    if (allow.includes('no_price')) return { ok: true, price: mrp, atMrp: true };
+    return { ok: false, code: 'no_price', reason: `${problem} — accept to list it at its MRP ₹${mrp.toLocaleString('en-IN')}` };
+  }
+  const price = Math.round(i.price as number);
   if (i.mrp && i.mrp > 0 && price > Math.round(i.mrp) && !allow.includes('above_mrp')) return { ok: false, code: 'above_mrp', reason: `store price ₹${price} is above MRP ₹${Math.round(i.mrp)}` };
   if (i.cost && i.cost > 0 && price < i.cost && !allow.includes('below_cost')) return { ok: false, code: 'below_cost', reason: `store price ₹${price} is below cost ₹${Math.round(i.cost)}` };
   return { ok: true, price };
@@ -271,6 +279,7 @@ export function planVariants(erp: ErpVariant[], page: PageVariant[], maxAgeHours
       toApprove.push({ code: pr.code, text: `${e.model}: ${pr.reason}` });
       continue;
     }
+    if (pr.atMrp) notes.push(`${e.model}: no clean store price — listed at its MRP ₹${pr.price.toLocaleString('en-IN')}`);
     out.push({
       erpId: e.id, mem: memLabel(pv?.ram ?? em.ram, pv?.storage ?? em.storage), colour: pv?.colour || ec || 'Standard',
       price: pr.price, compareAt: mrpFor(mrp, pr.price),

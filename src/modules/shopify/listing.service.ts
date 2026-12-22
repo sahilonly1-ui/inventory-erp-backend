@@ -215,9 +215,11 @@ async function runCreate(id: string) {
  * now with those prices, from the page already read. Only the warnings shown are accepted.
  */
 export async function approveJob(id: string, codes: string[], userId: string | null) {
-  const [job] = await q(`SELECT status, approval, page IS NOT NULL AS "hasPage" FROM shopify_listing_jobs WHERE id=$1`, id);
+  const [job] = await q(`SELECT status, approval, error, page IS NOT NULL AS "hasPage" FROM shopify_listing_jobs WHERE id=$1`, id);
   if (!job) throw new Error('Listing request not found');
-  const asked: string[] = job.approval?.codes ?? [];
+  // Older failures ("store price not clean …") carry no warning list yet: that one is "no_price".
+  const legacyNoPrice = !job.approval?.codes?.length && /store price not clean|no price on the store page|store price older than/i.test(job.error ?? '');
+  const asked: string[] = legacyNoPrice ? ['no_price'] : (job.approval?.codes ?? []);
   const ok = codes.filter(c => asked.includes(c));
   if (job.status !== 'failed' || !asked.length || !job.hasPage) throw new Error('Nothing to approve on this listing — press Try again');
   if (ok.length !== asked.length) throw new Error('Accept every warning shown to create this listing');
@@ -432,7 +434,7 @@ export async function createListing(jobId: string): Promise<string> {
     if (plan.approval) err.approval = plan.approval;   // the admin can accept these prices and create it
     throw err;
   }
-  if ((job.allowed ?? []).length) plan.notes.push(`created with prices accepted by ${job.approvedBy ?? 'an admin'} (${(job.allowed as string[]).map(c => c === 'below_cost' ? 'below cost' : 'above MRP').join(', ')})`);
+  if ((job.allowed ?? []).length) plan.notes.push(`created with prices accepted by ${job.approvedBy ?? 'an admin'} (${(job.allowed as string[]).map(c => c === 'below_cost' ? 'below cost' : c === 'no_price' ? 'no store price, listed at MRP' : 'above MRP').join(', ')})`);
   const variants = plan.variants;
 
   const title = familyName(erpRows[0].model) || page.family || job.name;
