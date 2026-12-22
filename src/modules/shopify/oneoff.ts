@@ -11,7 +11,8 @@ import { logger } from '../../config/logger';
 import { gql } from './client';
 import { getSettings } from './sync.service';
 
-const JOBS = [{ key: 'batteries-2026-12-coin-cells-v1', file: 'batteries-2026-12.json' }, { key: 'hearing-aid-2026-12-power-one-v1', file: 'hearing-aid-2026-12.json' }];
+const JOBS = [{ key: 'batteries-2026-12-coin-cells-v1', file: 'batteries-2026-12.json' }, { key: 'hearing-aid-2026-12-power-one-v1', file: 'hearing-aid-2026-12.json' },
+  { key: 'seizaiken-2026-12-watch-cells-v1', file: 'seizaiken-2026-12.json' }];
 // Follow-up fixes to those listings, run once each (see FIXES below).
 const FIX_KEYS = ['batteries-2026-12-pack-names-and-stock-v1', 'batteries-2026-12-warranty-text-v1', 'batteries-2026-12-no-warranty-flag-v1'];
 
