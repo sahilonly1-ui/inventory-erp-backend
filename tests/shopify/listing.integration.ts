@@ -137,6 +137,11 @@ const PAGE = {
   let again = '';
   try { await L.approveJob(j2[0].id, ['above_mrp'], 'u1'); } catch (e: any) { again = e.message; }
   check('nothing to approve twice', /Nothing to approve/.test(again), true);
+  // A second warning after the first was accepted (an older row: first below/above, then "no store price"):
+  // accepting it keeps the first acceptance too.
+  await db(`UPDATE shopify_listing_jobs SET status='failed', approval=$2::jsonb WHERE id=$1`, j2[0].id, JSON.stringify({ codes: ['no_price'], items: ['x'] }));
+  await L.approveJob(j2[0].id, ['no_price'], 'u1');
+  check('a later warning adds to what was accepted', ((await db(`SELECT "allowed" FROM shopify_listing_jobs WHERE id=$1`, j2[0].id)).rows[0]?.allowed ?? []).sort(), ['above_mrp', 'no_price']);
   await db(`UPDATE shopify_listing_jobs SET status='failed'`);
   await db(`UPDATE products SET "sellingPrice"=17999 WHERE id='blue'`);
   await L.retryJob(j2[0].id);

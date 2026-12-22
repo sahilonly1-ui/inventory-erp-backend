@@ -223,9 +223,10 @@ export async function approveJob(id: string, codes: string[], userId: string | n
   const ok = codes.filter(c => asked.includes(c));
   if (job.status !== 'failed' || !asked.length || !job.hasPage) throw new Error('Nothing to approve on this listing — press Try again');
   if (ok.length !== asked.length) throw new Error('Accept every warning shown to create this listing');
-  const n = await x(`UPDATE shopify_listing_jobs SET status='creating', "allowed"=$2::text[], "approvedBy"=$3, approval=NULL, error=NULL, "updatedAt"=now()
+  const n = await x(`UPDATE shopify_listing_jobs SET status='creating', "allowed"=ARRAY(SELECT DISTINCT unnest(COALESCE("allowed", '{}') || $2::text[])), "approvedBy"=$3, approval=NULL, error=NULL, "updatedAt"=now()
                      WHERE id=$1 AND status='failed'`, id, ok, userId);
   if (!n) throw new Error('This listing changed meanwhile — refresh the page');
+  // Accepting adds to what was accepted before (a second warning shown after the first OK keeps the first).
   logger.info({ id, accepted: ok, userId }, 'Shopify listing prices accepted by admin');
   return runCreate(id);
 }
