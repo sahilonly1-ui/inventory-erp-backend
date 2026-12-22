@@ -116,6 +116,8 @@ async function bootstrap() {
   initSocket(server); // live stock updates over websocket
   startScheduler();   // nightly stock-in backup email
   startFestiveSync(); // festival calendar (Drik Panchang) for the ERP's festive look
+  // One-off catalogue imports to the website (each runs once; see shopify/oneoff.ts).
+  setTimeout(() => { import('./modules/shopify/oneoff').then(m => m.runOneOffs()).catch(e => logger.warn({ msg: e?.message }, 'One-off imports failed')); }, 20_000);
 
   const shutdown = async (signal: string) => {
     logger.info(`${signal} received — shutting down`);
