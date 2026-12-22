@@ -597,6 +597,39 @@ async function findOnBrandSite(context, job, domain, bad = []) {
  * that can't be bought ("Get stock alert"). Reading those beats the page, which shows the
  * preselected variant's price even when ours is out of stock.
  */
+/**
+ * Apple buy pages ("Buy iPhone 17") list every colour × capacity in
+ * window.PRODUCT_SELECTION_BOOTSTRAP, each with its own price key. The page text shows the
+ * cheapest capacity first, so a 512GB model read ₹99,900 (the 256GB price): pick ours by
+ * storage (and colour when we have it) instead.
+ */
+async function appleData(page, job) {
+  const data = await page.evaluate(() => {
+    const d = window.PRODUCT_SELECTION_BOOTSTRAP?.productSelectionData;
+    if (!d?.products?.length) return null;
+    const pr = d.displayValues?.prices || {};
+    const colours = {};
+    for (const [k, v] of Object.entries(d.displayValues?.dimensionColor || {})) if (v && typeof v === 'object' && v.value) colours[k] = String(v.value);
+    return { colours, products: d.products.map(p => ({ part: p.partNumber, cap: String(p.dimensionCapacity || ''), colour: String(p.dimensionColor || ''), price: Number(pr[p.fullPrice]?.amountBeforeTradeIn) || null })) };
+  }).catch(() => null);
+  if (!data) return null;
+  const name = [job.name, job.variant].filter(Boolean).join(' ');
+  const capGb = c => { const m = String(c).match(/(\d+(?:\.\d+)?)\s*(gb|tb)/i); return m ? Number(m[1]) * (/tb/i.test(m[2]) ? 1024 : 1) : null; };
+  const tb = name.match(/(\d+)\s*TB/i);
+  const want = tb ? Number(tb[1]) * 1024 : memOf(name).rom;
+  if (!want) return null;
+  const sameCap = data.products.filter(p => capGb(p.cap) === want && p.price);
+  if (!sameCap.length) {
+    const caps = [...new Set(data.products.map(p => p.cap.toUpperCase()))].join(', ');
+    return { missing: true, note: `Apple doesn't sell this storage here (only ${caps})` };
+  }
+  const low = name.toLowerCase();
+  const byColour = sameCap.find(p => { const c = (data.colours[p.colour] || p.colour).toLowerCase(); return c && low.includes(c); });
+  const pick = byColour ?? sameCap.sort((a, b) => a.price - b.price)[0];
+  const colourName = data.colours[pick.colour] || pick.colour;
+  return { price: pick.price, mrp: null, inStock: null, title: `${job.name} — ${pick.cap.toUpperCase()} ${colourName}`.trim(), how: 'store data (Apple)' };
+}
+
 async function samsungData(page, job) {
   const got = await page.evaluate(async () => {
     const P = window.BC_PRODUCTS;
@@ -1330,6 +1363,11 @@ async function scrapeStore(context, job, s) {
       // Our RAM / storage can't be bought in any colour and Samsung shows no price for it.
       if (sm?.soldOut) return { store: s.store, url: page.url(), status: 'not_found', inStock: false, title: sm.title, note: 'Out of stock on Samsung ("Get stock alert") — no price shown for this variant' };
       if (sm?.price) sd = { ...sm, url: page.url() };
+    }
+    if (s.store === 'official' && !sd && /(^|\.)apple\.com$/.test(new URL(page.url()).hostname)) {
+      const ap = await appleData(page, job);
+      if (ap?.missing) return { store: s.store, url: page.url(), status: 'not_found', title: 'Apple', note: ap.note };
+      if (ap?.price) sd = { ...ap, url: page.url() };
     }
     if (s.store === 'official' && !sd) await pickMemoryVariant(page, job).catch(() => null);
     if (process.env.OPPO_API === '1' && oppo.names.size) {
