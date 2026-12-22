@@ -1008,7 +1008,41 @@ export function upscaleImage(url, store) {
   if (/rukminim\d*\.flixcart\.com\/image\/\d+\/\d+\/cms-rpd-img\//.test(u)) return u.replace(/\/image\/\d+\/\d+\//, '/image/1620/910/').replace(/\?.*$/, '?q=90');
   if (/rukminim\d*\.flixcart\.com\/image\/\d+\/\d+\//.test(u)) u = u.replace(/\/image\/\d+\/\d+\//, '/image/832/832/').replace(/\?.*$/, '?q=90');
   if (/m\.media-amazon\.com\/images\/I\//.test(u) || /images-amazon\.com\/images\/I\//.test(u)) u = u.replace(/\._[^/]*?_\.(jpe?g|png|webp)$/i, '._SL1500_.$1');
+  // VTEX stores (Motorola): ".../arquivos/ids/162986-80-80/name.png" is an 80 px thumbnail; without the size it's the original.
+  if (/\/arquivos\/ids\/\d+-\d+-\d+\//.test(u)) u = u.replace(/(\/arquivos\/ids\/\d+)-\d+-\d+\//, '$1/');
   return u;
+}
+
+/**
+ * A whole listing from a VTEX store's catalogue (Motorola): every colour × RAM/storage
+ * item with its own full-size photos, price, MRP and stock, and the brand's showcase
+ * pictures from the product's marketing content — far better than the page's thumbnails.
+ */
+export function vtexListing(product) {
+  if (!product || !Array.isArray(product.items)) return null;
+  const offer = it => it?.sellers?.find(x => x.sellerDefault)?.commertialOffer || it?.sellers?.[0]?.commertialOffer || {};
+  // "PANTONE Capulet Olive (Green)" → "Pantone Capulet Olive (Green)"
+  const nice = c => String(c || '').replace(/\s+/g, ' ').trim().replace(/\b([A-Z]{3,})\b/g, w => w[0] + w.slice(1).toLowerCase());
+  const variants = product.items.map(it => {
+    const memText = `${[].concat(it.Storage || []).join(' ')} ${it.name || ''}`;
+    const m = memText.match(/(\d+(?:\.\d+)?)\s*(?:GB)?\s*[\/+]\s*(\d+(?:\.\d+)?)\s*(GB|TB)/i);
+    let ram = null, storage = null;
+    if (m) { const a = Number(m[1]), b = Number(m[2]) * (/tb/i.test(m[3]) ? 1024 : 1); [ram, storage] = a > b ? [b, a] : [a, b]; }
+    const o = offer(it);
+    const price = Number(o.Price) || null, mrp = Number(o.ListPrice) || null;
+    return {
+      url: `${product.link}?skuId=${it.itemId}`, pid: String(it.itemId), colour: nice([].concat(it.Color || it.Colour || [])[0] || ''), ram, storage,
+      price, mrp: mrp && price && mrp > price ? mrp : null, inStock: (o.AvailableQuantity || 0) > 0,
+      images: (it.images || []).map(i => String(i.imageUrl || '').replace(/\?.*$/, '')).filter(Boolean),
+      family: String(product.productName || '').trim(),
+    };
+  });
+  // Showcase: pictures in the marketing blocks; the desktop copy of each (files ending "-d-"), never logos.
+  const blob = JSON.stringify([product.PdpContent ?? null, product.description ?? '']);
+  const urls = [...blob.matchAll(/https?:\/\/[^"'\\\s)]+?\.(?:png|jpe?g|webp)/gi)].map(x => x[0].replace(/^http:/, 'https:'));
+  // (product photos "/arquivos/ids/…" belong to the gallery, not the showcase)
+  const showcase = [...new Set(urls)].filter(u => !/\/arquivos\/ids\/|logo|icon|badge|-m-\.(png|jpe?g|webp)$|_m\.(png|jpe?g|webp)$|mobile/i.test(u));
+  return { title: String(product.productTitle || product.productName || '').trim(), family: String(product.productName || '').trim(), variants, showcase };
 }
 
 /** Cleans what a store page gave for a listing: full-size, unique photos (max 8) and short highlight lines. */

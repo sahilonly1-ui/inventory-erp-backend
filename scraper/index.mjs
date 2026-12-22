@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { realmeLive, debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, tidyListing, variantFromPage, familyTitle, flipkartSlug } from './lib.mjs';
+import { realmeLive, debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, vtexListing, tidyListing, variantFromPage, familyTitle, flipkartSlug } from './lib.mjs';
 
 const API = process.env.API_BASE || 'https://inventory-erp-backend-iplr.onrender.com/api/v1';
 const KEY = process.env.AGENT_KEY;
@@ -591,6 +591,81 @@ async function findOnBrandSite(context, job, domain, bad = []) {
  * Price / stock straight from the brand store's own product data (Shopify product
  * JSON, VTEX catalogue), for the product's RAM / storage. null when the site has none.
  */
+/**
+ * Samsung buy pages list every colour × storage model code (window.BC_PRODUCTS) with its
+ * storage name; Samsung's shop API answers price and stock per code, and leaves out codes
+ * that can't be bought ("Get stock alert"). Reading those beats the page, which shows the
+ * preselected variant's price even when ours is out of stock.
+ */
+/**
+ * Apple buy pages ("Buy iPhone 17") list every colour × capacity in
+ * window.PRODUCT_SELECTION_BOOTSTRAP, each with its own price key. The page text shows the
+ * cheapest capacity first, so a 512GB model read ₹99,900 (the 256GB price): pick ours by
+ * storage (and colour when we have it) instead.
+ */
+async function appleData(page, job) {
+  const data = await page.evaluate(() => {
+    const d = window.PRODUCT_SELECTION_BOOTSTRAP?.productSelectionData;
+    if (!d?.products?.length) return null;
+    const pr = d.displayValues?.prices || {};
+    const colours = {};
+    for (const [k, v] of Object.entries(d.displayValues?.dimensionColor || {})) if (v && typeof v === 'object' && v.value) colours[k] = String(v.value);
+    return { colours, products: d.products.map(p => ({ part: p.partNumber, cap: String(p.dimensionCapacity || ''), colour: String(p.dimensionColor || ''), price: Number(pr[p.fullPrice]?.amountBeforeTradeIn) || null })) };
+  }).catch(() => null);
+  if (!data) return null;
+  const name = [job.name, job.variant].filter(Boolean).join(' ');
+  const capGb = c => { const m = String(c).match(/(\d+(?:\.\d+)?)\s*(gb|tb)/i); return m ? Number(m[1]) * (/tb/i.test(m[2]) ? 1024 : 1) : null; };
+  const tb = name.match(/(\d+)\s*TB/i);
+  const want = tb ? Number(tb[1]) * 1024 : memOf(name).rom;
+  if (!want) return null;
+  const sameCap = data.products.filter(p => capGb(p.cap) === want && p.price);
+  if (!sameCap.length) {
+    const caps = [...new Set(data.products.map(p => p.cap.toUpperCase()))].join(', ');
+    return { missing: true, note: `Apple doesn't sell this storage here (only ${caps})` };
+  }
+  const low = name.toLowerCase();
+  const byColour = sameCap.find(p => { const c = (data.colours[p.colour] || p.colour).toLowerCase(); return c && low.includes(c); });
+  const pick = byColour ?? sameCap.sort((a, b) => a.price - b.price)[0];
+  const colourName = data.colours[pick.colour] || pick.colour;
+  return { price: pick.price, mrp: null, inStock: null, title: `${job.name} — ${pick.cap.toUpperCase()} ${colourName}`.trim(), how: 'store data (Apple)' };
+}
+
+async function samsungData(page, job) {
+  const got = await page.evaluate(async () => {
+    const P = window.BC_PRODUCTS;
+    if (!P || typeof P !== 'object') return null;
+    const models = Object.values(P).map(m => {
+      const names = {};
+      for (const opt of m.buyingOptions || []) for (const it of opt.optionItems || []) if (it.modelCode === m.modelCode || (m.optionMappings || []).some(x => x.typeCode === opt.typeCode && x.itemId === it.itemId)) names[opt.typeCode] = it.displayName;
+      const storage = Object.values(names).find(n => /\d\s*(gb|tb)/i.test(n || '')) || '';
+      const others = Object.values(names).filter(n => n && !/\d\s*(gb|tb)/i.test(n));
+      const device = others.find(n => /galaxy|samsung/i.test(n)) || '';
+      const colour = others.find(n => n !== device) || '';
+      return { code: m.modelCode, storage, colour, device };
+    });
+    let live = [];
+    try {
+      const r = await fetch(`https://p1-smi-api-cdn.shop.samsung.com/tokocommercewebservices/v2/in/products?productCodes=${models.map(m => m.code).join(',')}&fields=SIMPLE_INFO`);
+      if (r.ok) live = await r.json();
+    } catch {}
+    const byCode = Object.fromEntries((Array.isArray(live) ? live : []).filter(x => x && x.code).map(x => [x.code, x]));
+    return { apiOk: Array.isArray(live) && live.length > 0, models: models.map(m => {
+      const x = byCode[m.code];
+      return { ...m, price: Number(x?.promotionPrice?.value || x?.price?.value) || null, mrp: Number(x?.price?.value) || null,
+        inStock: x ? /instock|lowstock/i.test(String(x.stock?.stockLevelStatus || '')) && String(x.salesStatus || 'PURCHASABLE') === 'PURCHASABLE' : false };
+    }) };
+  }).catch(() => null);
+  if (!got?.apiOk || !got.models.length) return null;
+  const want = memOf([job.name, job.variant].filter(Boolean).join(' '));
+  const ours = got.models.filter(m => memMatch(m.storage, want) !== false);
+  if (!ours.length) return null;
+  const sale = ours.filter(m => m.inStock && m.price).sort((a, b) => a.price - b.price)[0];
+  const pick = sale || ours.find(m => m.price);
+  const title = `${(pick || ours[0]).device} ${(pick || ours[0]).storage} ${(pick || ours[0]).colour}`.replace(/\s+/g, ' ').trim();
+  if (!pick) return { price: null, inStock: false, title, how: 'store data (Samsung)', soldOut: true };
+  return { price: pick.price, mrp: pick.mrp > pick.price ? pick.mrp : null, inStock: !!sale, title, how: 'store data (Samsung)' };
+}
+
 async function brandProductData(context, job, url, s) {
   let u; try { u = new URL(url); } catch { return null; }
   const domain = s.officialSite || u.hostname;
@@ -870,6 +945,26 @@ function readPage(store) {
     res.amazonBuyBox = bbText.slice(0, 90);
   }
 
+  // Where the "Similar products / Customers also viewed" rails start on screen. On an
+  // out-of-stock page (Flipkart "Notify Me") the product shows no price at all and the
+  // rail sits right under it — its prices (₹1,399 for another speaker) must never be read
+  // as ours, and its buttons never count as ours.
+  const RAIL = /^(similar products|customers (also|who) (viewed|bought)[^\n]*|frequently bought together|you may also like|recommended for you|sponsored products[^\n]*|you might be interested in|similar items)$/i;
+  const railTop = (() => {
+    let best = Infinity;
+    for (const el of document.querySelectorAll('h1, h2, h3, h4, div, span, p')) {
+      if (el.childElementCount > 2) continue;
+      const t = txt(el);
+      if (!t || t.length > 60 || !RAIL.test(t)) continue;
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) continue;
+      const top = r.top + window.scrollY;
+      if (top > 150 && top < best) best = top;
+    }
+    return best;
+  })();
+  res.railTop = Number.isFinite(railTop) ? Math.round(railTop) : null;
+
   // Generic: the biggest, un-struck rupee amount near the top of the page is
   // the selling price; a struck-through larger one next to it is the M.R.P.
   if (!res.price && store !== 'amazon') {
@@ -887,7 +982,7 @@ function readPage(store) {
       const r = el.getBoundingClientRect();
       if (!r.width || !r.height) continue;
       const top = r.top + window.scrollY;
-      if (top > 1600) continue;
+      if (top > 1600 || top >= railTop) continue;   // below the page's own product: a rail's price
       const cs = getComputedStyle(el);
       const struck = /line-through/.test(cs.textDecorationLine || cs.textDecoration) || !!el.closest('del, s, strike');
       cands.push({ v: num(t), t, size: parseFloat(cs.fontSize) || 0, top, struck });
@@ -930,7 +1025,7 @@ function readPage(store) {
     // Buttons decide, not words: offer text like "Buy now, pay later" must not
     // make an unavailable product look buyable.
     const btns = [...document.querySelectorAll('button, a, input[type="submit"], [role="button"]')]
-      .filter(b => { const r = b.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.top + window.scrollY < 2500; })
+      .filter(b => { const r = b.getBoundingClientRect(); const top = r.top + window.scrollY; return r.width > 0 && r.height > 0 && top < 2500 && top < railTop; })
       .map(b => ({ t: (b.innerText || b.value || '').replace(/\s+/g, ' ').trim().toLowerCase(),
         // Greyed-out buttons that can't be clicked: disabled, or switched off by style /
         // class (Croma: "disableBuyNow", pointer-events: none).
@@ -945,6 +1040,7 @@ function readPage(store) {
       if (!t || !/^(add to cart|buy now|add to bag|go to cart)( at ₹\s?[\d,]+(\.\d+)?)?$/.test(t)) return false;
       const r = el.getBoundingClientRect();
       if (!(r.width > 0 && r.height > 0)) return false;
+      if (r.top + window.scrollY >= railTop) return false;   // a rail's "Add to cart" is for another product
       if (el.closest('[disabled],[aria-disabled="true"]')) return false;
       const cs = getComputedStyle(el);
       if (cs.visibility === 'hidden' || cs.pointerEvents === 'none') return false;
@@ -954,10 +1050,18 @@ function readPage(store) {
       return op > 0.5;
     };
     const realBtn = btns.some(b => !b.off && BUY.test(b.t) && !/emi|pay later/.test(b.t));
-    const notifyFirst = btns.some(b => /^(notify me|notify when available)$/.test(b.t));
+    const notifyFirst = btns.some(b => /^(notify me|notify when available)$/.test(b.t))
+      || [...document.querySelectorAll('div, span, p')].some(el => el.childElementCount <= 2 && /^(notify me|notify when available)$/i.test(txt(el)));
     // A div that merely reads "Buy now" counts only when the page isn't offering "Notify me".
     const buyable = realBtn || (!notifyFirst && [...document.querySelectorAll('div, span, li')].some(el => el.childElementCount <= 3 && looksBuy(el)));
-    const notifyBtn = btns.some(b => /^(notify me|notify when available)$/.test(b.t));
+    // Flipkart draws "Notify Me" as a plain <div>, not a button: look at short visible
+    // blocks too — above the rails only.
+    const notifyEl = [...document.querySelectorAll('div, span, p')].some(el => {
+      if (el.childElementCount > 2 || !/^(notify me|notify when available)$/i.test(txt(el))) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 && r.top + window.scrollY < railTop && getComputedStyle(el).visibility !== 'hidden';
+    });
+    const notifyBtn = notifyEl || btns.some(b => /^(notify me|notify when available)$/.test(b.t));
     // "Not Available for your pincode" (Croma) means it can't be bought here: out of stock for us.
     const noDelivery = /(not available for (your|this) pin ?code|not deliverable|not serviceable|cannot be delivered|does not deliver)/.test(head);
     const unavailable = notifyBtn || noDelivery || /(currently unavailable|out of stock|sold out|coming soon)/.test(head);
@@ -1254,6 +1358,17 @@ async function scrapeStore(context, job, s) {
       await page.waitForFunction(() => [...document.querySelectorAll('body *')].some(e => e.children.length <= 2 && /^\s*(₹|rs\.?)\s?[\d,]{3,}(\.\d{1,2})?\s*\*?\s*(\/-)?\s*$/i.test(e.textContent || '') && e.getBoundingClientRect().height > 0),
         null, { timeout: 12_000 }).catch(() => {});
     }
+    if (s.store === 'official' && !sd && /(^|\.)samsung\.com$/.test(new URL(page.url()).hostname)) {
+      const sm = await samsungData(page, job);
+      // Our RAM / storage can't be bought in any colour and Samsung shows no price for it.
+      if (sm?.soldOut) return { store: s.store, url: page.url(), status: 'not_found', inStock: false, title: sm.title, note: 'Out of stock on Samsung ("Get stock alert") — no price shown for this variant' };
+      if (sm?.price) sd = { ...sm, url: page.url() };
+    }
+    if (s.store === 'official' && !sd && /(^|\.)apple\.com$/.test(new URL(page.url()).hostname)) {
+      const ap = await appleData(page, job);
+      if (ap?.missing) return { store: s.store, url: page.url(), status: 'not_found', title: 'Apple', note: ap.note };
+      if (ap?.price) sd = { ...ap, url: page.url() };
+    }
     if (s.store === 'official' && !sd) await pickMemoryVariant(page, job).catch(() => null);
     if (process.env.OPPO_API === '1' && oppo.names.size) {
       await sleep(1500);
@@ -1545,7 +1660,11 @@ function listingFromPage(store) {
     const hero = imgs.find(i => wanted.has(file(bestOf(i)))) || imgs.filter(i => (i.width || 0) * (i.height || 0) > 0 && pageY(i) < 1400).sort((a, b) => b.width * b.height - a.width * a.height)[0];
     let box = hero?.parentElement;
     for (let k = 0; box && k < 8 && box.querySelectorAll('img').length < 3; k++) box = box.parentElement;
-    if (box && box.querySelectorAll('img').length <= 30) box.querySelectorAll('img').forEach(i => { if (!otherProductLink(i)) add(images, bestOf(i)); });
+    // Tiny pictures (thumbnail strips, icons) come out blurred on the website: only ones whose
+    // address gives the full size (VTEX "…/ids/123-80-80/…") are kept.
+    const tiny = i => { const w = i.naturalWidth || i.width || 0, h = i.naturalHeight || i.height || 0; return w > 0 && h > 0 && w < 300 && h < 300 && !/\/arquivos\/ids\/\d+-\d+-\d+\//.test(bestOf(i) || '')
+      && !i.getAttribute('srcset') && !i.getAttribute('data-srcset') && !i.getAttribute('data-zoom-image') && !i.getAttribute('data-old-hires'); };
+    if (box && box.querySelectorAll('img').length <= 30) box.querySelectorAll('img').forEach(i => { if (!otherProductLink(i) && !tiny(i)) add(images, bestOf(i)); });
   }
   main.forEach(u => add(images, u));
   if (store !== 'flipkart') add(images, document.querySelector('meta[property="og:image"]')?.content);
@@ -1793,7 +1912,29 @@ async function readListing(context, job) {
   });
   const base = tidyListing({ ...first.raw, images: first.raw.images }, job.store);
   const showcase = tidyListing({ images: [...pages.values()].flatMap(p => p.raw.showcase) }, job.store, 30).images;
+  // VTEX brand stores (Motorola): the catalogue has every colour × RAM/storage with full-size
+  // photos and the showcase — the page itself only shows 80 px thumbnails of one variant.
+  const vt = await vtexCatalogue(context, job.url).catch(e => { console.log(`    (catalogue: ${e.message})`); return null; });
+  if (vt?.variants?.length) {
+    const vv = vt.variants.map(v => ({ ...v, images: tidyListing({ images: v.images }, job.store, 30).images }));
+    console.log(`    catalogue: ${vv.length} variants, ${vv.reduce((n, v) => n + v.images.length, 0)} photos, ${vt.showcase.length} showcase`);
+    return { ok: true, title: vt.title || base.title, family: vt.family || familyTitle(first.raw.docTitle || first.raw.title), highlights: base.highlights, description: base.description,
+      images: vv[0].images, showcase: vt.showcase.length ? tidyListing({ images: vt.showcase }, job.store, 30).images : showcase, variants: vv, specs: first.raw.specs || [] };
+  }
   return { ok: true, title: base.title, family: familyTitle(first.raw.docTitle || first.raw.title), highlights: base.highlights, description: base.description, images: variants[0]?.images ?? base.images, showcase, variants, specs: first.raw.specs || [] };
+}
+
+/** A VTEX store's catalogue entry for a product page ("…/<slug>/p"), or null when the site isn't VTEX. */
+async function vtexCatalogue(context, url) {
+  let u; try { u = new URL(url); } catch { return null; }
+  const domain = u.hostname.replace(/^www\./, '');
+  if (!brandSiteRule(domain)?.vtex) return null;
+  const slug = u.pathname.split('/').filter(Boolean).slice(-2)[0];
+  if (!slug || !/\/p\/?$/.test(u.pathname)) return null;
+  const r = await context.request.get(`${u.origin}/api/catalog_system/pub/products/search/${encodeURIComponent(slug)}/p`, { timeout: 30000 });
+  if (!r.ok()) throw new Error(`catalogue answered ${r.status()}`);
+  const j = await r.json();
+  return Array.isArray(j) && j[0] ? vtexListing(j[0]) : null;
 }
 
 /** Reads every waiting listing page and sends it to the ERP. Returns how many were done. */
