@@ -333,10 +333,18 @@ async function buildItems() {
  * (₹12,999 → ₹13,999 → ₹12,999) after a real cut still shows the cut — the old version
  * only looked at each store's last change and missed it when that change was upward.
  */
+let trackingSince: Date | null = null;
 export async function priceDrops(days = 1) {
   const d = Math.min(90, Math.max(1, Math.round(days)));
+  // A period longer than the price history starts a day after the first reading, so
+  // "90 days" means "since tracking began" instead of finding nothing to compare with.
+  if (!trackingSince) {
+    const r = await q(`SELECT MIN("fetchedAt") AS t FROM price_snapshots WHERE status='ok'`);
+    if (r[0]?.t) trackingSince = new Date(r[0].t);
+  }
+  const t0 = new Date(Math.max(Date.now() - d * 86_400_000, trackingSince ? +trackingSince + 86_400_000 : 0));
   const rows = await q(`
-    WITH t AS (SELECT now() - make_interval(days => $1::int) AS t0),
+    WITH t AS (SELECT $1::timestamptz AS t0),
     cur AS (
       SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, url, "inStock",
              "effectivePrice"::float AS "effectivePrice", "bestOffer", "fetchedAt"
@@ -389,7 +397,7 @@ export async function priceDrops(days = 1) {
     WHERE n.known
       AND r.price - n.price >= GREATEST(20, r.price * 0.01)
       AND n.price > r.price * 0.4                -- a fall of more than 60% is a misread, not a deal
-    LIMIT 3000`, d);
+    LIMIT 3000`, t0);
 
   type P = { store: string; price: number };
   return (rows as any[]).map(r => {

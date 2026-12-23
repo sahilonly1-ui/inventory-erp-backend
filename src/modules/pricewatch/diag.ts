@@ -4,7 +4,7 @@ import { logger } from '../../config/logger';
 import { priceDrops } from './pricewatch.service';
 
 const x = (sql: string, ...p: unknown[]) => prisma.$executeRawUnsafe(sql, ...p);
-const KEY = 'pricewatch-drops-diag-2026-12-23-v2';
+const KEY = 'pricewatch-drops-diag-2026-12-23-v3';
 
 export async function runPriceDiag() {
   await x(`CREATE TABLE IF NOT EXISTS oneoff_runs (key text PRIMARY KEY, "startedAt" timestamptz NOT NULL DEFAULT now(), "finishedAt" timestamptz, result jsonb)`);
