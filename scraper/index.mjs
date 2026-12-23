@@ -1666,6 +1666,19 @@ function listingFromPage(store) {
       && !i.getAttribute('srcset') && !i.getAttribute('data-srcset') && !i.getAttribute('data-zoom-image') && !i.getAttribute('data-old-hires'); };
     if (box && box.querySelectorAll('img').length <= 30) box.querySelectorAll('img').forEach(i => { if (!otherProductLink(i) && !tiny(i)) add(images, bestOf(i)); });
   }
+  // Reliance Digital shows one big photo; the page data holds the whole gallery
+  // (…/pictures/item/free/original/<brand>/<item code>/<n>/…), in order.
+  if (store === 'reliance') {
+    const re = /https:\/\/cdn\.jiostore\.online\/[^"'\s)<>\\]*?\/pictures\/item\/free\/original\/[^/"'\s]+\/(\d+)\/(\d+)\/[^"'\s)<>\\]+?\.(?:jpe?g|png|webp)/gi;
+    const found = [...document.documentElement.innerHTML.matchAll(re)].map(m => ({ u: m[0], code: m[1], n: Number(m[2]) }));
+    const count = {};
+    for (const f of found) count[f.code] = (count[f.code] || 0) + 1;
+    const code = Object.keys(count).sort((a, b) => count[b] - count[a])[0];
+    const byN = new Map();
+    for (const f of found) if (f.code === code && !byN.has(f.n)) byN.set(f.n, f.u);
+    const gallery = [...byN.entries()].sort((a, b) => a[0] - b[0]).map(e => e[1]);
+    if (gallery.length > 1) { images.length = 0; gallery.forEach(u => add(images, u)); }
+  }
   main.forEach(u => add(images, u));
   if (store !== 'flipkart') add(images, document.querySelector('meta[property="og:image"]')?.content);
 

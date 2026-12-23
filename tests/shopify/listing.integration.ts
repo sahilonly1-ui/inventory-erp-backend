@@ -67,8 +67,8 @@ const PAGE = {
   await db(`INSERT INTO spec_entries (key,title,specs) VALUES ('ai+ nova 2 5g 6/128gb','Ai+ Nova 2 5G 6/128GB','{"Display":"6.7 inch"}')`);
 
   console.log('\nRequesting:\n');
-  let r = await L.requestListings(['blue'], null);
-  check('no price rule → refused with reason', [r.queued, /no price rule/.test(r.problems[0]?.reason)], [0, true]);
+  let r = await L.requestListings(['solo'], null);
+  check('model with no store page on Market Prices → refused with reason', [r.queued, /no store page/.test(r.problems[0]?.reason)], [0, true]);
   await sync.setRule('Ai+', 'flipkart', null);
   r = await L.requestListings(['blue', 'black', 'black64', 'solo'], null);
   check('all variants of one model make ONE job; model without a Flipkart page refused', [r.queued, r.problems.map((p: any) => p.name)], [1, ['Ai+ Pulse 2']]);
@@ -148,10 +148,35 @@ const PAGE = {
   check('Try again forgets the accepted prices', (await db(`SELECT "allowed" FROM shopify_listing_jobs WHERE id=$1`, j2[0].id)).rows[0]?.allowed ?? [], []);
   const j3 = await L.botJobs(5);
   const res3 = await L.botResult(j3[0].id, { ok: true, variants: [{ colour: 'Blue', ram: 6, storage: 128, price: 14999, images: [] }] });
-  check('no photos → not created', [res3.status, (await L.listJobs())[0].error], ['failed', 'no product photos found on the page']);
+  check('no photos and no other store page → not created, says why', [res3.status, /no product photos found on the page — no other store page/.test((await L.listJobs())[0].error)], ['failed', true]);
   await L.retryJob(j3[0].id);
   const j4 = await L.botJobs(5);
   check('blocked page → tried again later', (await L.botResult(j4[0].id, { ok: false, error: 'blocked' })).status, 'queued');
+
+  console.log('\nOne store page gives no listing → the next store\'s page is used:\n');
+  await db(`INSERT INTO price_watch_links ("itemId",store,url) VALUES ('nova','amazon','https://www.amazon.in/dp/NOVA'),('nova64','reliance','https://www.reliancedigital.in/product/nova-64'),('nova','croma','https://www.croma.com/nova/p/1')`);
+  await db(`UPDATE price_watch_links SET "notListed"=true WHERE store='croma'`);
+  const j6 = await L.botJobs(5);   // the blocked Flipkart page again
+  check('blocked a second time → moves to Amazon', [(await L.botResult(j6[0].id, { ok: false, error: 'store page blocked (captcha)' })).status, (await L.botJobs(5))[0]?.store], ['queued', 'amazon']);
+  const j7 = (await db(`SELECT id FROM shopify_listing_jobs`)).rows;
+  check('Amazon without photos → moves to Reliance (the 4/64 page of the same model)', [(await L.botResult(j7[0].id, { ok: true, variants: [{ colour: 'Blue', images: [] }] })).status, (await L.botJobs(5))[0]?.url], ['queued', 'https://www.reliancedigital.in/product/nova-64']);
+  const lj = (await L.listJobs())[0];
+  check('the row shows which pages failed and why', /Flipkart: store page blocked .*Amazon: no product photos/.test(lj.history), true);
+  calls.length = 0;
+  const res8 = await L.botResult(j7[0].id, { ...PAGE, variants: PAGE.variants.slice(0, 4) });
+  check('Reliance page gives the listing', [res8.status, res8.error ?? null], ['done', null]);
+  await db(`UPDATE shopify_listing_jobs SET status='failed', store='flipkart', url='https://www.flipkart.com/ai-nova/p/itm1'`);
+  await L.retryJob(j7[0].id);
+  check('Try again starts from the first page again', (await db(`SELECT tried, history FROM shopify_listing_jobs`)).rows[0], { tried: [], history: null });
+  for (const st of ['flipkart', 'amazon', 'reliance']) {
+    const jj = await L.botJobs(5);
+    await L.botResult(jj[0].id, { ok: true, variants: [{ colour: 'Blue', images: [] }] });
+  }
+  const last = (await L.listJobs())[0];
+  check('every page tried (croma not listed is skipped) → failed with each reason', [last.status, /no store page gave a listing — Flipkart: no product photos.*Amazon: no product photos.*Reliance Digital: no product photos/.test(last.error)], ['failed', true]);
+  await db(`UPDATE shopify_listing_jobs SET tried='{}', history=NULL, error='no product photos found on the page', store='flipkart', url='https://www.flipkart.com/ai-nova/p/itm1'`);
+  check('an older row that failed on one page is moved to the next store by itself', (await L.botJobs(5))[0]?.store, 'amazon');
+  await db(`DELETE FROM price_watch_links WHERE store <> 'flipkart'`);
 
   // A product we did NOT create already sits at the same address: never overwritten.
   await db(`DELETE FROM shopify_links`); await db(`DELETE FROM shopify_listing_jobs`);

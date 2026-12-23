@@ -36,6 +36,54 @@ async function itemsOf(productIds: string[]) {
             WHERE p.id = ANY($1::text[])`, productIds);
 }
 
+/** Store order when the brand's own store has no usable page. */
+const STORE_ORDER = ['flipkart', 'amazon', 'reliance', 'croma', 'official'];
+const STORE_LABEL: Record<string, string> = { flipkart: 'Flipkart', amazon: 'Amazon', reliance: 'Reliance Digital', croma: 'Croma', official: 'Brand site' };
+export const storeLabel = (s: string) => STORE_LABEL[s] ?? s;
+
+/**
+ * Every store page on Market Prices for this model (all its colours and RAM/storage),
+ * best first: the brand's price-rule store, then Flipkart, Amazon, Reliance, Croma, brand
+ * site, others; within a store the asked-for variant first. A listing that can't be made
+ * from one page moves on to the next, so one bad page never stops it.
+ */
+async function familyLinks(fk: string, brand: string, preferItemIds: string[], ruleStore: string | null): Promise<{ itemId: string; store: string; url: string }[]> {
+  const famItems = await q(`SELECT DISTINCT COALESCE(g."itemId", i.id) AS "itemId", p.model FROM products p
+                            LEFT JOIN price_watch_group_products g ON g."productId"=p.id LEFT JOIN price_watch_items i ON i."productId"=p.id
+                            WHERE p."isDeleted"=false AND lower(p.brand)=lower($1)`, brand);
+  const ids = [...new Set([...preferItemIds, ...famItems.filter(r => r.itemId && familyKey(brand, r.model) === fk).map(r => r.itemId)])];
+  if (!ids.length) return [];
+  const links = await q(`SELECT "itemId", store, url FROM price_watch_links WHERE "itemId" = ANY($1::text[]) AND url IS NOT NULL AND url <> '' AND "notListed"=false`, ids);
+  const rank = (st: string) => (st === ruleStore ? -1 : STORE_ORDER.indexOf(st) < 0 ? 99 : STORE_ORDER.indexOf(st));
+  const seen = new Set<string>();
+  return links
+    .sort((a, b) => rank(a.store) - rank(b.store) || Number(!preferItemIds.includes(a.itemId)) - Number(!preferItemIds.includes(b.itemId)))
+    .filter(l => !seen.has(l.url) && seen.add(l.url));
+}
+
+/**
+ * The page didn't give a listing (blocked, no photos, mixed models): move the job to the
+ * next store page of the same model. False when every page has been tried.
+ */
+async function tryNextStore(job: any, reason: string): Promise<boolean> {
+  const [it] = await q(`SELECT name, brand FROM price_watch_items WHERE id=$1`, job.itemId);
+  if (!it) return false;
+  const fk = job.familyKey ?? familyKey(it.brand, it.name);
+  const tried = new Set<string>([...(job.tried ?? []), job.url]);
+  const next = (await familyLinks(fk, it.brand, [job.itemId], null)).find(l => !tried.has(l.url));
+  const history = `${job.history ? job.history + ' · ' : ''}${storeLabel(job.store)}: ${reason}`.slice(-1200);
+  if (!next) {
+    await x(`UPDATE shopify_listing_jobs SET status='failed', error=$2, "leasedAt"=NULL, tried=$3::text[], history=$4, "updatedAt"=now() WHERE id=$1`,
+      job.id, tried.size > 1 ? `no store page gave a listing — ${history}` : `${reason} — no other store page for this model on Market Prices (add a link there and press Try again)`, [...tried], history);
+    return false;
+  }
+  await x(`UPDATE shopify_listing_jobs SET store=$2, url=$3, status='queued', attempts=0, error=NULL, "leasedAt"=NULL, page=NULL, tried=$4::text[], history=$5, "updatedAt"=now() WHERE id=$1`,
+    job.id, next.store, next.url, [...tried], history);
+  logger.info({ id: job.id, from: job.store, to: next.store, reason }, 'Shopify listing: trying the next store page');
+  dispatchScraper(true).catch(() => undefined);
+  return true;
+}
+
 /**
  * Admin asked for listings. One job per MODEL (all colours and RAM/storage variants
  * together), whichever of its products were ticked. Returns what was queued and why
@@ -46,14 +94,13 @@ export async function requestListings(productIds: string[], userId: string | nul
   if (!s.shop || !s.locationId) throw new Error('Finish Setup (store and location) first');
   if (!Array.isArray(productIds) || !productIds.length) throw new Error('Nothing selected');
   const rows = await itemsOf(productIds.slice(0, 500));
-  const rules = new Map((await q(`SELECT "brandKey", store FROM shopify_price_rules`)).map(r => [r.brandKey, r.store]));
+  const rules = new Map<string, string>((await q(`SELECT "brandKey", store FROM shopify_price_rules`)).map(r => [r.brandKey, r.store]));
   const ours = await ourProducts(s.shop);
   const problems: { productId: string; name: string; reason: string }[] = [];
   const families = new Map<string, any>();
   for (const r of rows) {
     if (!r.itemId) { problems.push({ productId: r.productId, name: r.model, reason: 'not on Market Prices yet' }); continue; }
-    const store = rules.get(brandKey(r.brand));
-    if (!store) { problems.push({ productId: r.productId, name: r.model, reason: `no price rule for ${r.brand} (tab 3)` }); continue; }
+    const store: string | null = rules.get(brandKey(r.brand)) ?? null;   // no rule: the best store with a page is used
     const fk = familyKey(r.brand, r.model);
     const f = families.get(fk) ?? { fk, store, items: [] as any[], first: r };
     f.items.push(r);
@@ -61,21 +108,11 @@ export async function requestListings(productIds: string[], userId: string | nul
   }
   let queued = 0;
   for (const f of families.values()) {
-    // A store page for this model: the ticked variant's first, else any variant of the model.
-    const itemIds = [...new Set(f.items.map((r: any) => r.itemId))];
-    const famItems = await q(`SELECT DISTINCT COALESCE(g."itemId", i.id) AS "itemId" FROM products p
-                              LEFT JOIN price_watch_group_products g ON g."productId"=p.id LEFT JOIN price_watch_items i ON i."productId"=p.id
-                              WHERE p."isDeleted"=false AND lower(p.brand)=lower($1)`, f.first.brand);
-    const allItems = [...itemIds, ...famItems.map(r => r.itemId).filter((id: string) => id && !itemIds.includes(id))];
-    const links = await q(`SELECT "itemId", url FROM price_watch_links WHERE "itemId" = ANY($1::text[]) AND store=$2 AND url IS NOT NULL AND "notListed"=false`, allItems, f.store);
-    const famLinks = [];
-    for (const l of links) {
-      const [p] = await q(`SELECT p.model, p.brand FROM products p LEFT JOIN price_watch_group_products g ON g."productId"=p.id LEFT JOIN price_watch_items i ON i."productId"=p.id
-                           WHERE COALESCE(g."itemId", i.id)=$1 AND p."isDeleted"=false LIMIT 1`, l.itemId);
-      if (p && familyKey(p.brand, p.model) === f.fk) famLinks.push(l);
-    }
-    const link = famLinks.find(l => itemIds.includes(l.itemId)) ?? famLinks[0];
-    if (!link?.url) { problems.push({ productId: f.first.productId, name: familyName(f.first.model), reason: `no ${f.store} page found on Market Prices` }); continue; }
+    // A store page for this model: the brand's store first (the ticked variant's page, else any
+    // variant's), else any other store with a page; the others are kept as fall-backs.
+    const itemIds = [...new Set(f.items.map((r: any) => r.itemId))] as string[];
+    const link = (await familyLinks(f.fk, f.first.brand, itemIds, f.store))[0];
+    if (!link?.url) { problems.push({ productId: f.first.productId, name: familyName(f.first.model), reason: 'no store page for this model on Market Prices — add a link there first' }); continue; }
     // Colours already on the website as products we did NOT create: don't make a second listing.
     const foreign = await q(`SELECT p.model FROM shopify_links l JOIN products p ON p.id=l."productId"
                              WHERE l.shop=$1 AND p."isDeleted"=false AND lower(p.brand)=lower($2) AND NOT (l."shopifyProductId" = ANY($3::text[]))`, s.shop, f.first.brand, [...ours]);
@@ -86,14 +123,14 @@ export async function requestListings(productIds: string[], userId: string | nul
     }
     const n = await x(`INSERT INTO shopify_listing_jobs ("itemId", "familyKey", shop, store, url, status, attempts, error, "requestedBy", "updatedAt")
                        VALUES ($1,$2,$3,$4,$5,'queued',0,NULL,$6,now())
-                       ON CONFLICT ("familyKey", shop) WHERE "familyKey" IS NOT NULL DO UPDATE SET store=EXCLUDED.store, url=EXCLUDED.url, status='queued', attempts=0, error=NULL,
+                       ON CONFLICT ("familyKey", shop) WHERE "familyKey" IS NOT NULL DO UPDATE SET store=EXCLUDED.store, url=EXCLUDED.url, status='queued', attempts=0, error=NULL, tried='{}', history=NULL,
                          "requestedBy"=EXCLUDED."requestedBy", "leasedAt"=NULL, page=NULL, approval=NULL, "allowed"='{}', "approvedBy"=NULL, "updatedAt"=now()
                        WHERE shopify_listing_jobs.status NOT IN ('queued','scraping','creating')`,
-      link.itemId, f.fk, s.shop, f.store, link.url, userId).catch(async (e: any) => {
+      link.itemId, f.fk, s.shop, link.store, link.url, userId).catch(async (e: any) => {
         // The old one-variant job of the same entry: turn it into this model's job.
         if (!/duplicate key|unique/i.test(String(e?.message))) throw e;
-        return x(`UPDATE shopify_listing_jobs SET "familyKey"=$2, store=$4, url=$5, status='queued', attempts=0, error=NULL, "requestedBy"=$6, "leasedAt"=NULL, page=NULL, approval=NULL, "allowed"='{}', "approvedBy"=NULL, "updatedAt"=now()
-                  WHERE "itemId"=$1 AND shop=$3 AND status NOT IN ('queued','scraping','creating')`, link.itemId, f.fk, s.shop, f.store, link.url, userId);
+        return x(`UPDATE shopify_listing_jobs SET "familyKey"=$2, store=$4, url=$5, status='queued', attempts=0, error=NULL, tried='{}', history=NULL, "requestedBy"=$6, "leasedAt"=NULL, page=NULL, approval=NULL, "allowed"='{}', "approvedBy"=NULL, "updatedAt"=now()
+                  WHERE "itemId"=$1 AND shop=$3 AND status NOT IN ('queued','scraping','creating')`, link.itemId, f.fk, s.shop, link.store, link.url, userId);
       });
     if (n) queued++; else problems.push({ productId: f.first.productId, name: familyName(f.first.model), reason: 'already being created' });
   }
@@ -108,7 +145,7 @@ async function ourProducts(shop: string): Promise<Set<string>> {
 
 export async function listJobs() {
   const s = await getSettings();
-  return q(`SELECT j.id, j."itemId", j.store, j.url, j.status, j.attempts, j.error, j.approval, j."shopifyProductId", j."createdAt", j."updatedAt",
+  return q(`SELECT j.id, j."itemId", j.store, j.url, j.status, j.attempts, j.error, j.approval, j."shopifyProductId", j."createdAt", j."updatedAt", j.history,
                    i.name, i.brand, (SELECT COUNT(*)::int FROM price_watch_group_products g WHERE g."itemId"=j."itemId") AS colours,
                    COALESCE(jsonb_array_length(j.page->'images'), 0) AS photos
             FROM shopify_listing_jobs j JOIN price_watch_items i ON i.id=j."itemId"
@@ -116,7 +153,7 @@ export async function listJobs() {
 }
 
 export async function retryJob(id: string) {
-  const n = await x(`UPDATE shopify_listing_jobs SET status='queued', attempts=0, error=NULL, approval=NULL, "allowed"='{}', "approvedBy"=NULL, "leasedAt"=NULL, "updatedAt"=now() WHERE id=$1 AND (status IN ('failed','done') OR (status='creating' AND "updatedAt" < now() - interval '15 minutes'))`, id);
+  const n = await x(`UPDATE shopify_listing_jobs SET status='queued', attempts=0, error=NULL, approval=NULL, "allowed"='{}', "approvedBy"=NULL, "leasedAt"=NULL, tried='{}', history=NULL, "updatedAt"=now() WHERE id=$1 AND (status IN ('failed','done') OR (status='creating' AND "updatedAt" < now() - interval '15 minutes'))`, id);
   if (!n) throw new Error('This listing is being made right now — wait for it to finish');
   dispatchScraper(true).catch(() => undefined);
   return { ok: true };
@@ -129,6 +166,11 @@ export async function cancelJob(id: string) {
 // ── Scraper side ───────────────────────────────────────────────────────────
 /** Jobs for the scraper. A job taken more than 15 minutes ago and not answered is handed out again. */
 export async function botJobs(limit = 5) {
+  // Listings that failed on their one page before other stores were tried (older rows): try the next store now.
+  const older = await q(`SELECT * FROM shopify_listing_jobs WHERE status='failed' AND cardinality(tried)=0 AND history IS NULL AND approval IS NULL
+                         AND (error ILIKE 'no product photos%' OR error ILIKE '%page could not be read%' OR error ILIKE 'store page blocked%' OR error ILIKE '%timed out%' OR error ILIKE '%variants — more than one model%')
+                         LIMIT 20`);
+  for (const j of older) await tryNextStore(j, j.error);
   const rows = await q(`UPDATE shopify_listing_jobs j SET status='scraping', "leasedAt"=now(), attempts=attempts+1, "updatedAt"=now()
                         FROM (SELECT id FROM shopify_listing_jobs
                               WHERE (status='queued' OR (status='scraping' AND "leasedAt" < now() - interval '15 minutes')) AND attempts < 4
@@ -136,9 +178,9 @@ export async function botJobs(limit = 5) {
                         WHERE j.id=pick.id
                         RETURNING j.id, j.store, j.url, j."itemId"`, Math.min(20, Math.max(1, limit)));
   if (!rows.length) {
-    // Jobs that used up their attempts become failed so the admin sees them.
-    await x(`UPDATE shopify_listing_jobs SET status='failed', error=COALESCE(error, 'store page could not be read after 4 tries'), "updatedAt"=now()
-             WHERE status IN ('queued','scraping') AND attempts >= 4 AND ("leasedAt" IS NULL OR "leasedAt" < now() - interval '15 minutes')`);
+    // Jobs that used up their attempts on one page go on to the next store's page; with none left they fail.
+    const stuck = await q(`SELECT * FROM shopify_listing_jobs WHERE status IN ('queued','scraping') AND attempts >= 4 AND ("leasedAt" IS NULL OR "leasedAt" < now() - interval '15 minutes')`);
+    for (const j of stuck) await tryNextStore(j, j.error || 'page could not be read after 4 tries');
     return [];
   }
   const names = new Map<string, any>((await q(`SELECT id, name, brand FROM price_watch_items WHERE id = ANY($1::text[])`, rows.map(r => r.itemId))).map(r => [r.id, r]));
@@ -172,16 +214,19 @@ export async function botResult(id: string, r: PageResult) {
     logger.warn({ id, otherModels: [...new Set(otherModels)] }, 'Listing: pages of other models dropped');
   }
   if (variants.length > 30) {
-    await x(`UPDATE shopify_listing_jobs SET status='failed', error=$2, "leasedAt"=NULL, "updatedAt"=now() WHERE id=$1`, id, `the store page showed ${variants.length} variants — more than one model mixed in? Not created; check the store link on Market Prices`);
-    return { ok: true, status: 'failed' };
+    const moved = await tryNextStore(job, `the page showed ${variants.length} variants (more than one model mixed in?)`);
+    return { ok: true, status: moved ? 'queued' : 'failed' };
   }
   const photos = variants.reduce((n, v) => n + v.images.length, 0);
   if (!r?.ok || !photos) {
     const err = r?.ok ? 'no product photos found on the page' : String(r?.error || 'page could not be read').slice(0, 300);
-    // Blocked / timed out pages are tried again (up to 4 times); a page without photos is not.
-    const again = !r?.ok && job.attempts < 4;
-    await x(`UPDATE shopify_listing_jobs SET status=$2, error=$3, "leasedAt"=NULL, "updatedAt"=now() WHERE id=$1`, id, again ? 'queued' : 'failed', err);
-    return { ok: true, status: again ? 'queued' : 'failed' };
+    // A blocked / timed-out page gets one more go; then (and for a page without photos) the next store's page.
+    if (!r?.ok && job.attempts < 2) {
+      await x(`UPDATE shopify_listing_jobs SET status='queued', error=$2, "leasedAt"=NULL, "updatedAt"=now() WHERE id=$1`, id, err);
+      return { ok: true, status: 'queued' };
+    }
+    const moved = await tryNextStore(job, err);
+    return { ok: true, status: moved ? 'queued' : 'failed' };
   }
   const page = {
     title: String(r.title ?? '').slice(0, 300),
