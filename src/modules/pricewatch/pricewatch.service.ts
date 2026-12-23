@@ -319,89 +319,93 @@ async function buildItems() {
 }
 
 /**
- * Price drops: store prices that fell at their last change within `days` and are still
- * at the lower price — what is worth buying now. Only clean readings (status ok) count,
- * so a misread page doesn't look like a drop.
- */
-/**
- * Price drops that matter: the product became cheaper than it was ANYWHERE before.
+ * Price drops that matter: the product is cheaper now than the market low at the start
+ * of the period (24 h / 3 / 7 / 30 days ago).
  *
- * Stores keep matching each other — when Amazon already sells at ₹13,999 and Reliance
- * comes down to ₹13,999 too, nothing became cheaper for a buyer, so that is not a drop.
- * A drop counts only when a store's new price is below the market low just before it
- * (the cheapest in-stock price on every store, read within 72 h), and it still is the
- * cheapest today (nobody undercut it since). One row per product: its newest market low.
+ *  - Market low then: the cheapest in-stock price on any store, each store's last clean
+ *    reading in the 7 days before the period began.
+ *  - Market low now: the cheapest in-stock price on any store today. A store that sells
+ *    at the same price as another is not a drop (nothing got cheaper for a buyer).
+ *  - The store setting today's low must have been watched before the period began, so a
+ *    newly found link is not mistaken for a price cut.
+ *
+ * This compares where the price was with where it is, so a store that wobbles
+ * (₹12,999 → ₹13,999 → ₹12,999) after a real cut still shows the cut — the old version
+ * only looked at each store's last change and missed it when that change was upward.
  */
 export async function priceDrops(days = 1) {
   const d = Math.min(90, Math.max(1, Math.round(days)));
   const rows = await q(`
-    WITH s AS (
-      SELECT "itemId", store, price::float AS price, "fetchedAt",
-             LAG(price::float) OVER w AS prev, LAG("fetchedAt") OVER w AS "prevAt"
-      FROM price_snapshots WHERE status='ok' AND price IS NOT NULL AND "fetchedAt" > now() - make_interval(days => $1::int + 45)
-      WINDOW w AS (PARTITION BY "itemId", store ORDER BY "fetchedAt")
-    ),
-    change AS (
-      SELECT DISTINCT ON ("itemId", store) "itemId", store, price, prev, "fetchedAt" AS "droppedAt", "prevAt"
-      FROM s WHERE prev IS NOT NULL AND price <> prev ORDER BY "itemId", store, "fetchedAt" DESC
-    ),
+    WITH t AS (SELECT now() - make_interval(days => $1::int) AS t0),
     cur AS (
-      SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, url, "inStock", "effectivePrice"::float AS "effectivePrice", "bestOffer", "fetchedAt"
-      FROM price_snapshots WHERE status IN ('ok','suspect') AND "fetchedAt" > now() - interval '5 days' ORDER BY "itemId", store, "fetchedAt" DESC
+      SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, url, "inStock",
+             "effectivePrice"::float AS "effectivePrice", "bestOffer", "fetchedAt"
+      FROM price_snapshots WHERE status IN ('ok','suspect') AND "fetchedAt" > now() - interval '5 days'
+      ORDER BY "itemId", store, "fetchedAt" DESC
+    ),
+    live AS (SELECT * FROM cur WHERE status='ok' AND price IS NOT NULL AND "inStock" IS DISTINCT FROM false),
+    ref AS (
+      SELECT DISTINCT ON ("itemId", store) "itemId", store, price::float AS price, "inStock", "fetchedAt"
+      FROM price_snapshots, t
+      WHERE status='ok' AND price IS NOT NULL AND "fetchedAt" <= t.t0 AND "fetchedAt" > t.t0 - interval '7 days'
+      ORDER BY "itemId", store, "fetchedAt" DESC
+    ),
+    reflow AS (
+      SELECT DISTINCT ON ("itemId") "itemId", store, price, "fetchedAt" FROM ref
+      WHERE "inStock" IS DISTINCT FROM false ORDER BY "itemId", price, "fetchedAt" DESC
+    ),
+    low AS (
+      -- today's cheapest store; at a tie, one that was already watched before the period
+      SELECT DISTINCT ON (l."itemId") l.*,
+             EXISTS (SELECT 1 FROM price_snapshots h, t WHERE h."itemId"=l."itemId" AND h.store=l.store AND h.status='ok'
+                       AND h."fetchedAt" <= t.t0 AND h."fetchedAt" > t.t0 - interval '30 days') AS known
+      FROM live l
+      ORDER BY l."itemId", l.price,
+               (EXISTS (SELECT 1 FROM price_snapshots h, t WHERE h."itemId"=l."itemId" AND h.store=l.store AND h.status='ok'
+                          AND h."fetchedAt" <= t.t0 AND h."fetchedAt" > t.t0 - interval '30 days')) DESC
     )
-    SELECT i.id AS "itemId", i.name, i.brand, c.store, c.prev AS "storeWas", c.price AS "now", c."droppedAt", c."prevAt",
+    SELECT i.id AS "itemId", i.name, i.brand, n.store, n.price AS "now", r.price AS was, r.store AS "wasStore", r."fetchedAt" AS "prevAt",
+           rs.price AS "storeWas",
            COALESCE(pc.name, (SELECT c2.name FROM price_watch_group_products g4 JOIN products p4 ON p4.id=g4."productId"
                                 JOIN product_categories c2 ON c2.id=p4."categoryId" WHERE g4."itemId"=i.id LIMIT 1)) AS category,
            pi."sellingPrice"::float AS mrp,
-           cur.url, cur."inStock", cur."effectivePrice", cur."bestOffer", cur."fetchedAt",
+           n.url, n."inStock", n."effectivePrice", n."bestOffer", n."fetchedAt",
+           -- since when this store has been at today's price or lower, without going above it
+           (SELECT MIN(s2."fetchedAt") FROM price_snapshots s2, t
+             WHERE s2."itemId"=n."itemId" AND s2.store=n.store AND s2.status='ok' AND s2.price IS NOT NULL
+               AND s2."fetchedAt" > GREATEST(t.t0, COALESCE((SELECT MAX(s3."fetchedAt") FROM price_snapshots s3
+                     WHERE s3."itemId"=n."itemId" AND s3.store=n.store AND s3.status='ok' AND s3.price::float > n.price + 0.5
+                       AND s3."fetchedAt" > t.t0), t.t0))) AS "droppedAt",
            COALESCE((SELECT SUM(${sellableStockSql('p2')}) FROM price_watch_group_products g2 JOIN products p2 ON p2.id=g2."productId" WHERE g2."itemId"=i.id),
                     (SELECT ${sellableStockSql('p')} FROM products p WHERE p.id=i."productId"), 0)::int AS stock,
-           -- every other store just before the drop: its latest clean reading within 72 h
-           (SELECT COALESCE(json_agg(json_build_object('store', b.store, 'price', b.price)), '[]'::json) FROM (
-              SELECT DISTINCT ON (ps.store) ps.store, ps.price::float AS price, ps."inStock"
-              FROM price_snapshots ps
-              WHERE ps."itemId"=c."itemId" AND ps.store<>c.store AND ps.status='ok' AND ps.price IS NOT NULL
-                AND ps."fetchedAt" < c."droppedAt" AND ps."fetchedAt" > c."droppedAt" - interval '72 hours'
-              ORDER BY ps.store, ps."fetchedAt" DESC) b WHERE b."inStock" IS DISTINCT FROM false) AS before,
-           -- every other store now
            (SELECT COALESCE(json_agg(json_build_object('store', o.store, 'price', o.price)), '[]'::json)
-              FROM cur o WHERE o."itemId"=c."itemId" AND o.store<>c.store AND o.status='ok' AND o."inStock" IS DISTINCT FROM false AND o.price IS NOT NULL) AS others
-    FROM change c
-    JOIN cur ON cur."itemId"=c."itemId" AND cur.store=c.store AND cur.price=c.price
-    JOIN price_watch_items i ON i.id=c."itemId" AND i.dismissed=false
+              FROM live o WHERE o."itemId"=n."itemId" AND o.store<>n.store) AS others
+    FROM low n
+    JOIN reflow r ON r."itemId"=n."itemId"
+    LEFT JOIN ref rs ON rs."itemId"=n."itemId" AND rs.store=n.store
+    JOIN price_watch_items i ON i.id=n."itemId" AND i.dismissed=false
     LEFT JOIN products pi ON pi.id=i."productId"
     LEFT JOIN product_categories pc ON pc.id=pi."categoryId"
-    WHERE c.price < c.prev AND c."droppedAt" > now() - make_interval(days => $1::int)
-      AND cur."inStock" IS DISTINCT FROM false   -- out of stock: can't be bought, so not a deal
-      AND c.price > c.prev * 0.4                -- a fall of more than 60% is a misread, not a deal
-    ORDER BY c."droppedAt" DESC
+    WHERE n.known
+      AND r.price - n.price >= GREATEST(20, r.price * 0.01)
+      AND n.price > r.price * 0.4                -- a fall of more than 60% is a misread, not a deal
     LIMIT 3000`, d);
 
   type P = { store: string; price: number };
-  const best = new Map<string, any>();
-  for (const r of rows as any[]) {
-    const now = Number(r.now);
-    const before: P[] = [{ store: r.store, price: Number(r.storeWas) }, ...((r.before ?? []) as P[]).map(b => ({ store: b.store, price: Number(b.price) }))];
-    const low = before.reduce((m, b) => (b.price < m.price ? b : m));
-    // Not cheaper than what the market already had (a store matching another): not a drop.
-    if (!(low.price - now >= Math.max(20, low.price * 0.01))) continue;
+  return (rows as any[]).map(r => {
+    const now = Number(r.now), was = Number(r.was);
     const others: P[] = ((r.others ?? []) as P[]).map(o => ({ store: o.store, price: Number(o.price) })).sort((a, b) => a.price - b.price);
-    // Someone has gone lower since: this is no longer the market low.
-    if (others.length && others[0].price < now) continue;
-    const matchedBy = others.filter(o => Math.round(o.price) === Math.round(now)).map(o => o.store);
-    const next = others.find(o => o.price > now) ?? null;
-    const row = {
+    return {
       itemId: r.itemId, name: r.name, brand: r.brand, category: r.category, mrp: r.mrp == null ? null : Number(r.mrp),
-      store: r.store, now, was: low.price, wasStore: low.store, storeWas: Number(r.storeWas),
-      drop: low.price - now, pct: Math.round(((low.price - now) / low.price) * 1000) / 10,
-      droppedAt: r.droppedAt, prevAt: r.prevAt, url: r.url, inStock: r.inStock, effectivePrice: r.effectivePrice == null ? null : Number(r.effectivePrice),
-      bestOffer: r.bestOffer, stock: Number(r.stock), matchedBy, nextBest: next,
+      store: r.store, now, was, wasStore: r.wasStore, storeWas: r.storeWas == null ? null : Number(r.storeWas),
+      drop: was - now, pct: Math.round(((was - now) / was) * 1000) / 10,
+      droppedAt: r.droppedAt ?? r.fetchedAt, prevAt: r.prevAt, url: r.url, inStock: r.inStock,
+      effectivePrice: r.effectivePrice == null ? null : Number(r.effectivePrice),
+      bestOffer: r.bestOffer, stock: Number(r.stock),
+      matchedBy: others.filter(o => Math.round(o.price) === Math.round(now)).map(o => o.store),
+      nextBest: others.find(o => o.price > now) ?? null,
     };
-    // One row per product: the store that set the newest market low (cheapest, then newest).
-    const cur = best.get(r.itemId);
-    if (!cur || row.now < cur.now || (row.now === cur.now && +new Date(row.droppedAt) < +new Date(cur.droppedAt))) best.set(r.itemId, row);
-  }
-  return [...best.values()].sort((a, b) => b.pct - a.pct);
+  }).sort((a, b) => b.pct - a.pct);
 }
 
 export async function history(itemId: string, days = 30) {
