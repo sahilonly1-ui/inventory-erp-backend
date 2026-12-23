@@ -9,8 +9,9 @@ import { STORE_KEYS, StoreKey } from './stores';
 import * as svc from './pricewatch.service';
 
 const router = Router();
-// Any change made here (an edit, a scraper result) shows on the next Market Prices load.
-router.use((req, res, next) => { if (req.method !== 'GET') res.on('finish', () => svc.forgetList()); next(); });
+// An admin's change here shows on the next Market Prices load at once; scraper results (which arrive
+// every few seconds while a check runs) show within the list's 15-second refresh.
+router.use((req, res, next) => { if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !req.path.startsWith('/bot/')) res.on('finish', () => svc.forgetList()); next(); });
 
 // ── Scraper bot (GitHub Actions / showroom PC) ─────────────────────────────
 // Authenticated by a shared secret instead of a user login: the PRICE_AGENT_KEY

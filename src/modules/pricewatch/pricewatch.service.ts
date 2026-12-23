@@ -834,6 +834,16 @@ export async function agentSubmit(itemId: string, results: AgentResult[], method
  * Brands with sellable stock, in the watched categories, that the brand list leaves out —
  * so a brand missing from Market Prices is visible on the page instead of just absent.
  */
+// Brands in stock that Market Prices doesn't watch: a count over every product's stock, so it
+// is worked out at most every 10 minutes (and after a settings change) instead of on every load.
+let notWatchedMemo: { at: number; data: { brand: string; products: number }[] } | null = null;
+let notWatchedInflight: Promise<{ brand: string; products: number }[]> | null = null;
+async function notWatchedCached() {
+  if (notWatchedMemo && Date.now() - notWatchedMemo.at < 10 * 60_000) return notWatchedMemo.data;
+  notWatchedInflight ??= notWatchedBrands().then(d => { notWatchedMemo = { at: Date.now(), data: d }; return d; })
+    .catch(() => notWatchedMemo?.data ?? []).finally(() => { notWatchedInflight = null; });
+  return notWatchedMemo ? notWatchedMemo.data : notWatchedInflight;   // an older answer at once, a new one beside it
+}
 export async function notWatchedBrands(): Promise<{ brand: string; products: number }[]> {
   const s = await getSettings();
   if (!s.autoSyncInStock || !s.autoSyncBrands.length) return [];
@@ -856,7 +866,7 @@ export async function status() {
       ${localWorkerOnline() ? 'true' : 'false'} AS "localOnline",
       ${localSeen ? `'${new Date(localSeen).toISOString()}'` : 'NULL'} AS "localSeen",
       (SELECT COUNT(*)::int FROM price_watch_items WHERE requested AND active AND NOT dismissed) AS requested`);
-  return { ...r, notWatchedBrands: await notWatchedBrands().catch(() => []) };
+  return { ...r, notWatchedBrands: await notWatchedCached() };
 }
 
 // ── Housekeeping (sync with stock, prune old snapshots) ─────────────────────
