@@ -12,7 +12,7 @@ import { sellableStockSql } from '../../common/sellableStock';
 import { gql } from './client';
 import { brandKey, websiteMrp, websiteQuantity } from './rules';
 import { memOf, colourOf } from './listing.rules';
-import { getSettings, link, forgetVariantCache, otherVariant } from './sync.service';
+import { getSettings, link, verifyLink, forgetVariantCache, otherVariant } from './sync.service';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
 
@@ -129,6 +129,9 @@ export async function addAsVariant(productId: string, shopifyProductId: string, 
   if (!created) throw new Error('Shopify did not create the variant');
   forgetVariantCache();
   await link(productId, created.id, userId);
+  // The size / colour wording was taken from the website product itself (e.g. Cilantro is "Grey" there):
+  // this link is right by construction, so "Check links" doesn't flag it.
+  await verifyLink(productId, userId, true);
   logger.info({ productId, variant: created.id, price, priceFrom, qty }, 'Shopify: ERP product added to a website product as a new variant');
   return { ok: true, name: created.displayName, price, priceFrom, compareAt, qty, photo: !!sameColour };
 }

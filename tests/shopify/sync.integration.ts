@@ -338,7 +338,7 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   check('new variant: website wording ("12GB+256GB", Cilantro is "Grey" there), EAN, SKU, its colour photo, stock', [nv.optionValues, nv.barcodes, nv.inventoryItem, nv.mediaId, nv.inventoryQuantities[0].availableQuantity],
     [[{ optionName: 'Storage', name: '12GB+256GB' }, { optionName: 'Color', name: 'Grey' }], [{ value: 'G12Cean' }], { sku: 'Moto G67 Power 5G 12/256GB (Pantone Cilantro)', tracked: true }, 'gid://shopify/MediaImage/m12', 1]);
   check('no store price rule for the brand → listed at the ERP MRP, no compare-at above it', [av.price, av.priceFrom, nv.compareAtPrice], [30999, 'MRP', null]);
-  check('and it is linked', (await db(`SELECT "variantId" FROM shopify_links WHERE "productId"='G12C'`)).rows[0]?.variantId, 'gid://shopify/ProductVariant/99');
+  check('and it is linked, marked correct (not flagged by Check links)', (await db(`SELECT "variantId", "verifiedVariantId" FROM shopify_links WHERE "productId"='G12C'`)).rows[0], { variantId: 'gid://shopify/ProductVariant/99', verifiedVariantId: 'gid://shopify/ProductVariant/99' });
   let clashErr = '';
   await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('G8C2','e','s','Moto G67 Power 5G 8/128GB (Pantone Cilantro)','Motorola',1,2)`);
   try { await addAsVariant('G8C2', 'gid://shopify/Product/67', 'u1'); } catch (e: any) { clashErr = e.message; }
