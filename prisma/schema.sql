@@ -726,6 +726,16 @@ CREATE TABLE IF NOT EXISTS shopify_links (
   "linkedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX IF NOT EXISTS shopify_links_variant_uq ON shopify_links(shop, "variantId");
+-- Other ERP products that are the same phone as a linked website item (another EAN): their stock is
+-- added to the website quantity, and the price follows the linked product.
+CREATE TABLE IF NOT EXISTS shopify_link_extras (
+  "productId" TEXT PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+  shop TEXT NOT NULL,
+  "variantId" TEXT NOT NULL,
+  "linkedBy" TEXT,
+  "linkedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS shopify_link_extras_variant ON shopify_link_extras(shop, "variantId");
 -- Brand → which store's price the website follows (amazon, flipkart, reliance, croma, official).
 CREATE TABLE IF NOT EXISTS shopify_price_rules (
   "brandKey" TEXT PRIMARY KEY,

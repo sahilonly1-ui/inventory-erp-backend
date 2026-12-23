@@ -118,7 +118,7 @@ export async function requestListings(productIds: string[], userId: string | nul
                              WHERE l.shop=$1 AND p."isDeleted"=false AND lower(p.brand)=lower($2) AND NOT (l."shopifyProductId" = ANY($3::text[]))`, s.shop, f.first.brand, [...ours]);
     const foreignNames = foreign.filter(r => familyKey(f.first.brand, r.model) === f.fk).map(r => r.model);
     if (foreignNames.length) {
-      problems.push({ productId: f.first.productId, name: familyName(f.first.model), reason: `already on the website (${foreignNames.slice(0, 2).join(', ')}) — link the other colours to it with Choose…` });
+      problems.push({ productId: f.first.productId, name: familyName(f.first.model), reason: `already on the website (${foreignNames.slice(0, 2).join(', ')}) — use “➕ Add to …” on its row to add this size / colour to that website product, or link it with Choose…` });
       continue;
     }
     const n = await x(`INSERT INTO shopify_listing_jobs ("itemId", "familyKey", shop, store, url, status, attempts, error, "requestedBy", "updatedAt")

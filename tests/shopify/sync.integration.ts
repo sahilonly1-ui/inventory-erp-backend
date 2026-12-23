@@ -13,7 +13,7 @@ const pool = new Pool({ host: '/tmp/pg', port: 55432, user: 'postgres', database
 // Replace the Prisma client with pg for raw SQL (Prisma engines can't be downloaded here).
 const prismaPath = require.resolve(B + '/src/config/prisma.ts');
 const shim = { $queryRawUnsafe: async (sql: string, ...p: any[]) => (await pool.query(sql, p)).rows, $executeRawUnsafe: async (sql: string, ...p: any[]) => (await pool.query(sql, p)).rowCount };
-require.cache[prismaPath] = { id: prismaPath, filename: prismaPath, loaded: true, exports: { prisma: shim, inTransaction: () => false, inOneTransaction: (f: any) => f() } } as any;
+require.cache[prismaPath] = { id: prismaPath, filename: prismaPath, loaded: true, exports: { prisma: shim, inTransaction: () => false, inOneTransaction: (f: any) => f(), outsideTransaction: (f: any) => f() } } as any;
 
 const calls: { query: string; variables: any }[] = [];
 let shop: any = {};
@@ -26,6 +26,8 @@ let shop: any = {};
   if (qy.includes('orders(first: 50')) return json({ orders: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: shop.orders } });
   if (qy.includes('inventorySetQuantities')) return json({ inventorySetQuantities: { userErrors: shop.invErrors ?? [] } });
   if (qy.includes('productVariantsBulkUpdate')) return json({ productVariantsBulkUpdate: { userErrors: [] } });
+  if (qy.includes('product(id: $id)')) return json({ product: shop.product });
+  if (qy.includes('productVariantsBulkCreate')) { shop.created = body.variables; return json({ productVariantsBulkCreate: { productVariants: [{ id: 'gid://shopify/ProductVariant/99', displayName: 'Moto G67 - new' }], userErrors: [] } }); }
   if (qy.includes('productVariant(id')) return json({ productVariant: { id: body.variables.id, displayName: 'X', product: { id: 'gid://shopify/Product/9' }, inventoryItem: { id: 'gid://shopify/InventoryItem/9' } } });
   throw new Error('unexpected query ' + qy.slice(0, 60));
 };
@@ -38,7 +40,7 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   const svc = require(B + '/src/modules/shopify/sync.service.ts');
   const { seal } = require(B + '/src/modules/shopify/client.ts');
   const db = (s: string, ...p: any[]) => pool.query(s, p);
-  for (const t of ['shopify_sync_log', 'shopify_price_holds', 'shopify_links', 'shopify_price_rules', 'shopify_settings', 'shopify_auth', 'price_snapshots', 'price_watch_group_products', 'price_watch_items', 'imei_inventory', 'stock_levels', 'products', 'warehouses']) await db(`DELETE FROM ${t}`);
+  for (const t of ['shopify_sync_log', 'shopify_price_holds', 'shopify_link_extras', 'shopify_links', 'shopify_price_rules', 'shopify_settings', 'shopify_auth', 'price_snapshots', 'price_watch_group_products', 'price_watch_items', 'imei_inventory', 'stock_levels', 'products', 'warehouses']) await db(`DELETE FROM ${t}`);
   await db(`INSERT INTO warehouses (id, code, name) VALUES ('w1','W1','Main')`).catch(async e => { console.log('wh', e.message); });
   const prod = (id: string, model: string, brand: string, mrp: number, cost: number, del = false) => db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice", "isDeleted") VALUES ($1,$1,$1,$2,$3,$5,$4,$6)`, id, model, brand, mrp, cost, del);
   await prod('A', 'Galaxy A', 'Samsung', 25000, 17000);
@@ -290,6 +292,58 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   let oldErr = '';
   try { await svc.approveHold('A'); } catch (e: any) { oldErr = e.message; }
   check('store read too long ago → approve refused', /read \d+ h ago/.test(oldErr), true);
+
+  console.log('\nSame phone under two EANs → both stocks count on the website:\n');
+  await db(`DELETE FROM shopify_price_holds`); await db(`DELETE FROM shopify_links`);
+  for (const [id, model, mrp, cost, qty] of [['G8B', 'Moto G67 Power 5G 8/128GB (Pantone Curacao Blue)', 26999, 21800, 1], ['G8B2', 'Moto G67 Power 5G 8/128GB (Pantone Curacao Blue)', 18999, 14000, 2],
+    ['G8C', 'Moto G67 Power 5G 8/128GB (Pantone Cilantro)', 18999, 14353, 0], ['G12C', 'Moto G67 Power 5G 12/256GB (Pantone Cilantro)', 30999, 20490, 1]] as const) {
+    await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ($1,$1||'ean',CASE WHEN $1='G8B2' THEN 'second-box' ELSE $2 END,$2,'Motorola',$4,$3)`, id, model, mrp, cost);
+    await db(`INSERT INTO stock_levels ("productId","warehouseId",quantity) VALUES ($1,'w1',$2)`, id, qty);
+  }
+  const G = (n: number, avail: number, title: string) => ({ ...V(n, avail, 27999, 'Motorola'), displayName: `Motorola G67 Power 5G - ${title}`, product: { id: 'gid://shopify/Product/67', title: 'Motorola G67 Power 5G', vendor: 'Motorola', status: 'ACTIVE', handle: 'g67' } });
+  shop.variants = [G(11, 1, '8GB+128GB / Pantone Curacao Blue'), G(12, 0, '8GB+128GB / Grey')];
+  shop.orders = [];
+  for (const [pid, n] of [['G8B', 11], ['G8C', 12]] as const) await db(`INSERT INTO shopify_links ("productId",shop,"variantId","inventoryItemId","shopifyProductId") VALUES ($1,'t.myshopify.com',$2,$3,'gid://shopify/Product/67')`, pid, `gid://shopify/ProductVariant/${n}`, `gid://shopify/InventoryItem/${n}`);
+  svc.forgetVariantCache();
+  let extraErr = '';
+  try { await svc.addExtra('G8B2', 'gid://shopify/ProductVariant/77', null); } catch (e: any) { extraErr = e.message; }
+  check('adding stock to a website item nobody is linked to → refused', /No ERP product is linked/.test(extraErr), true);
+  await svc.addExtra('G8B2', 'gid://shopify/ProductVariant/11', null);
+  calls.length = 0;
+  const exRun = await svc.run({ dry: false, price: false, productIds: ['G8B2'], trigger: 'test' });
+  const exInv = writes().find(c => c.query.includes('inventorySetQuantities'));
+  check('a stock change on the second EAN updates the website item: 1 + 2 = 3', [exRun.stockChanges, exInv?.variables.input.quantities.map((q: any) => q.quantity)], [1, [3]]);
+  const exLog = (await svc.runLog(exRun.runId)).find((r: any) => r.productId === 'G8B');
+  check('the log says where the stock comes from', /ERP sellable 3 \(1 \+ 2 under Moto G67 Power 5G 8\/128GB/.test(exLog?.reason), true);
+  const cand = await svc.candidates({ fresh: true });
+  const cB = cand.products.find((p: any) => p.productId === 'G8B'), cB2 = cand.products.find((p: any) => p.productId === 'G8B2');
+  check('Link page: linked row lists the extra and the total; the extra row says where it counts', [cB.linked.totalStock, cB.linked.extras.length, cB2.linked, cB2.alsoIn?.main?.productId], [3, 1, null, 'G8B']);
+  shop.variants = [G(11, 3, '8GB+128GB / Pantone Curacao Blue'), G(12, 0, '8GB+128GB / Grey')];
+  const mmEx = await svc.mismatches({ fresh: true });
+  check('Mismatches: no "in stock, not on website" for the second EAN, and no stock mismatch (3 = 3)', mmEx.rows.filter((r: any) => ['G8B', 'G8B2'].includes(r.productId) && ['stock', 'erp_only'].includes(r.type)).map((r: any) => r.type), []);
+  check('Link page: the 12/256 Cilantro can be added to the website product of the same model', cand.products.find((p: any) => p.productId === 'G12C').addTo, { shopifyProductId: 'gid://shopify/Product/67', title: 'Motorola G67 Power 5G' });
+  await svc.unlink('G8B');
+  check('main product unlinked → the second EAN becomes the linked one', [(await db(`SELECT "productId" FROM shopify_links WHERE "variantId"='gid://shopify/ProductVariant/11'`)).rows[0]?.productId, (await db(`SELECT COUNT(*)::int n FROM shopify_link_extras`)).rows[0].n], ['G8B2', 0]);
+
+  console.log('\nA size the website product doesn\'t have → added there as a new variant:\n');
+  const { addAsVariant, memValueLike } = require(B + '/src/modules/shopify/addVariant.ts');
+  check('memory written like the website does', [memValueLike({ value: '8GB+128GB', ram: 8, storage: 128 }, 12, 256), memValueLike({ value: '8 GB RAM + 128 GB', ram: 8, storage: 128 }, 12, 256), memValueLike(null, 6, 1024)], ['12GB+256GB', '12 GB RAM + 256 GB', '6GB+1TB']);
+  shop.product = { id: 'gid://shopify/Product/67', title: 'Motorola G67 Power 5G', status: 'ACTIVE',
+    options: [{ name: 'Storage', values: ['8GB+128GB'] }, { name: 'Color', values: ['Pantone Curacao Blue', 'Grey'] }],
+    variants: { nodes: [
+      { id: 'gid://shopify/ProductVariant/11', title: '8GB+128GB / Pantone Curacao Blue', sku: 'x', selectedOptions: [{ name: 'Storage', value: '8GB+128GB' }, { name: 'Color', value: 'Pantone Curacao Blue' }], media: { nodes: [{ id: 'gid://shopify/MediaImage/m11' }] } },
+      { id: 'gid://shopify/ProductVariant/12', title: '8GB+128GB / Grey', sku: 'y', selectedOptions: [{ name: 'Storage', value: '8GB+128GB' }, { name: 'Color', value: 'Grey' }], media: { nodes: [{ id: 'gid://shopify/MediaImage/m12' }] } }] } };
+  const av = await addAsVariant('G12C', 'gid://shopify/Product/67', 'u1');
+  const nv = shop.created.variants[0];
+  check('new variant: website wording ("12GB+256GB", Cilantro is "Grey" there), EAN, SKU, its colour photo, stock', [nv.optionValues, nv.barcodes, nv.inventoryItem, nv.mediaId, nv.inventoryQuantities[0].availableQuantity],
+    [[{ optionName: 'Storage', name: '12GB+256GB' }, { optionName: 'Color', name: 'Grey' }], [{ value: 'G12Cean' }], { sku: 'Moto G67 Power 5G 12/256GB (Pantone Cilantro)', tracked: true }, 'gid://shopify/MediaImage/m12', 1]);
+  check('no store price rule for the brand → listed at the ERP MRP, no compare-at above it', [av.price, av.priceFrom, nv.compareAtPrice], [30999, 'MRP', null]);
+  check('and it is linked', (await db(`SELECT "variantId" FROM shopify_links WHERE "productId"='G12C'`)).rows[0]?.variantId, 'gid://shopify/ProductVariant/99');
+  let clashErr = '';
+  await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('G8C2','e','s','Moto G67 Power 5G 8/128GB (Pantone Cilantro)','Motorola',1,2)`);
+  try { await addAsVariant('G8C2', 'gid://shopify/Product/67', 'u1'); } catch (e: any) { clashErr = e.message; }
+  check('size + colour already on the website → refused, says to link it or add the stock', /already on the website: link it with Choose… \(or add this product’s stock to it\)/.test(clashErr), true);
+
   console.log(failures ? `\n${failures} FAILED\n` : '\nAll passed\n');
   await pool.end();
   process.exit(failures ? 1 : 0);

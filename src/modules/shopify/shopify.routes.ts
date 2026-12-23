@@ -6,6 +6,7 @@ import { authenticate } from '../../middlewares/authenticate';
 import { WILDCARD } from '../../constants/permissions';
 import crypto from 'crypto';
 import * as svc from './sync.service';
+import { addAsVariant } from './addVariant';
 import * as listing from './listing.service';
 
 const router = Router();
@@ -52,6 +53,11 @@ router.put('/links/:productId', h(async (req, res) => {
   const variantId = String(req.body?.variantId ?? '');
   ok(res, await svc.link(req.params.productId, variantId, req.user?.id ?? null, req.body?.move === true));
 }));
+// Same phone under another ERP product (other EAN): add its stock to the website item.
+router.post('/links/:productId/extra', h(async (req, res) => ok(res, await svc.addExtra(req.params.productId, String(req.body?.variantId ?? ''), req.user?.id ?? null))));
+router.delete('/links/:productId/extra', h(async (req, res) => ok(res, await svc.removeExtra(req.params.productId))));
+// A size / colour the website product doesn't have yet: add it there as a new variant and link it.
+router.post('/links/:productId/add-variant', h(async (req, res) => ok(res, await addAsVariant(req.params.productId, String(req.body?.shopifyProductId ?? ''), req.user?.id ?? null))));
 router.patch('/links/:productId', h(async (req, res) => ok(res, await svc.setLinkFlags(req.params.productId, req.body ?? {}))));
 router.delete('/links/:productId', h(async (req, res) => ok(res, await svc.unlink(req.params.productId))));
 router.post('/links/:productId/verify', h(async (req, res) => ok(res, await svc.verifyLink(req.params.productId, req.user?.id ?? null, req.body?.ok !== false))));

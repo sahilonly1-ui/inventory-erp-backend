@@ -21,7 +21,7 @@ import { STORE_KEYS } from '../pricewatch/stores';
 import { gql, installedShops } from './client';
 import { SHOPIFY_SCOPES, REQUIRED_SCOPES } from './oauth';
 import { brandKey, compareAtFor, decidePrice, websiteMrp, websiteQuantity } from './rules';
-import { memOf } from './listing.rules';
+import { memOf, familyKey } from './listing.rules';
 import { suggest, isExact, linkLooksWrong, linkProblem, VariantLite } from './match';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
@@ -246,29 +246,50 @@ async function buildCandidates(opts: { fresh?: boolean } = {}) {
     SELECT p.id, p.model, p.sku, p.brand, p.ean, p."isDeleted" AS deleted, c.name AS category,
            (CASE WHEN COALESCE(u.total, 0) > 0 OR COALESCE(u.held, 0) > 0 THEN u.total ELSE COALESCE(sl.q, 0) END)::int AS stock,
            l."variantId" AS "linkedVariantId", l."syncStock", l."syncPrice",
-           (l."verifiedVariantId" IS NOT NULL AND l."verifiedVariantId" = l."variantId") AS verified
+           (l."verifiedVariantId" IS NOT NULL AND l."verifiedVariantId" = l."variantId") AS verified,
+           e."variantId" AS "extraVariantId"
     FROM products p
     LEFT JOIN product_categories c ON c.id=p."categoryId"
     LEFT JOIN shopify_links l ON l."productId"=p.id AND l.shop=$1
+    LEFT JOIN shopify_link_extras e ON e."productId"=p.id AND e.shop=$1
     LEFT JOIN u ON u."productId"=p.id
     LEFT JOIN sl ON sl."productId"=p.id
     WHERE p."isDeleted"=false OR l."productId" IS NOT NULL
     ORDER BY p.brand, p.model`, s.shop);
   const taken = new Set<string>(products.filter(p => p.linkedVariantId).map(p => String(p.linkedVariantId)));
+  // Other ERP products (other EANs of the same phone) whose stock is added to a website item.
+  const extrasOf = new Map<string, { productId: string; model: string; stock: number }[]>();
+  for (const p of products) if (p.extraVariantId) extrasOf.set(p.extraVariantId, [...(extrasOf.get(p.extraVariantId) ?? []), { productId: p.id, model: p.model, stock: p.deleted ? 0 : Number(p.stock) }]);
+  const mainOf = new Map<string, { productId: string; model: string }>(products.filter(p => p.linkedVariantId).map(p => [String(p.linkedVariantId), { productId: p.id, model: p.model }]));
+  // Where a model already is on the website (a product other colours / sizes are linked to): a missing
+  // size or colour can be added there as a new variant instead of a second listing.
+  const famProduct = new Map<string, { shopifyProductId: string; title: string }>();
+  for (const p of products) {
+    const v = p.linkedVariantId ? variants.get(p.linkedVariantId) : null;
+    if (v) famProduct.set(familyKey(p.brand, p.model), { shopifyProductId: v.shopifyProductId, title: v.productTitle });
+  }
   const rows = products.map(p => {
     const linked = p.linkedVariantId ? variants.get(p.linkedVariantId) : null;
-    const all = p.linkedVariantId ? [] : suggestCached(p, vlist);
+    const extra = !p.linkedVariantId && p.extraVariantId ? variants.get(p.extraVariantId) : null;
+    const all = p.linkedVariantId || p.extraVariantId ? [] : suggestCached(p, vlist);
     const sug = all.filter(g => !taken.has(g.variantId)).slice(0, 3);
     // Its best match is already linked to another ERP product: say so (instead of "not on the website").
     const t = all.find(g => taken.has(g.variantId) && g.score >= 60);
     const takenBy = t ? products.find(o => String(o.linkedVariantId) === t.variantId) : null;
     return {
       productId: p.id, model: p.deleted ? `${p.model} (deleted in ERP)` : p.model, brand: p.brand, ean: p.ean, category: p.category, stock: p.deleted ? 0 : p.stock, deleted: !!p.deleted,
+      /** This product's stock is added to another product's website item (same phone, other EAN). */
+      alsoIn: p.extraVariantId && !p.linkedVariantId ? { variantId: p.extraVariantId, name: extra?.displayName ?? '(deleted on Shopify)', main: mainOf.get(p.extraVariantId) ?? null } : null,
+      /** The website product of this model, when this size / colour isn't on it yet. */
+      addTo: !p.linkedVariantId && !p.extraVariantId && !p.deleted ? famProduct.get(familyKey(p.brand, p.model)) ?? null : null,
       linked: p.linkedVariantId ? { variantId: p.linkedVariantId, name: linked?.displayName ?? '(deleted on Shopify)', missing: !linked, check: !!linked && !p.verified && linkLooksWrong(p.model, linked.displayName, linked.sku), verified: !!p.verified,
         // where the linked item can be opened: Shopify admin (variant page) and the store page
         adminUrl: linked ? `https://admin.shopify.com/store/${s.shop.replace(/\.myshopify\.com$/, '')}/products/${linked.shopifyProductId.split('/').pop()}/variants/${linked.variantId.split('/').pop()}` : null,
         websiteUrl: linked?.handle && storefront?.shop === s.shop ? `${storefront.url}/products/${linked.handle}?variant=${linked.variantId.split('/').pop()}` : null,
-        sku: linked?.sku ?? null, barcode: linked?.barcodes?.[0] ?? null, syncStock: p.syncStock, syncPrice: p.syncPrice } : null,
+        sku: linked?.sku ?? null, barcode: linked?.barcodes?.[0] ?? null, syncStock: p.syncStock, syncPrice: p.syncPrice,
+        extras: extrasOf.get(String(p.linkedVariantId)) ?? [],
+        /** Website quantity is worked out from this: own stock + the extras' stock. */
+        totalStock: (p.deleted ? 0 : Number(p.stock)) + (extrasOf.get(String(p.linkedVariantId)) ?? []).reduce((n, e) => n + e.stock, 0) } : null,
       suggestions: sug.map(g => ({ ...g, name: variants.get(g.variantId)!.displayName, sku: variants.get(g.variantId)!.sku, status: variants.get(g.variantId)!.status })),
       takenMatch: t && takenBy ? { variantId: t.variantId, name: variants.get(t.variantId)?.displayName ?? '', why: t.why, score: t.score, linkedTo: { productId: takenBy.id, model: takenBy.model } } : null,
     };
@@ -291,6 +312,7 @@ export async function link(productId: string, variantId: string, userId: string 
     : (await gql<any>(s.shop, `query($id: ID!) { productVariant(id: $id) { id displayName product { id } inventoryItem { id } } }`, { id: variantId })).productVariant;
   if (!v) throw new Error('That variant does not exist on Shopify any more');
   const [other] = await q(`SELECT "productId" FROM shopify_links WHERE shop=$1 AND "variantId"=$2 AND "productId"<>$3`, s.shop, variantId, productId);
+  const [before] = await q(`SELECT "variantId" FROM shopify_links WHERE "productId"=$1`, productId);
   if (other && !move) throw new Error('That Shopify variant is already linked to another ERP product — unlink it there first');
   // The admin chose to move it: the other ERP product loses its link (it stops syncing until linked again).
   if (other) { await x(`DELETE FROM shopify_links WHERE "productId"=$1`, other.productId); await x(`DELETE FROM shopify_price_holds WHERE "productId"=$1`, other.productId); }
@@ -301,7 +323,52 @@ export async function link(productId: string, variantId: string, userId: string 
              "verifiedVariantId"=NULL, "verifiedBy"=NULL, "verifiedAt"=NULL`,
     productId, s.shop, v.id, v.inventoryItem.id, v.product.id, v.displayName, userId);
   await x(`DELETE FROM shopify_price_holds WHERE "productId"=$1`, productId);
+  await x(`DELETE FROM shopify_link_extras WHERE "productId"=$1`, productId);
+  if (before?.variantId && before.variantId !== v.id) await promoteExtra(s.shop, before.variantId);
   return { ok: true, name: v.displayName };
+}
+
+// ── One website item, more than one ERP product ────────────────────────────
+/**
+ * The same phone can sit in the ERP under two products (two EANs — an old and a new box, a
+ * second import). A website item is linked to ONE ERP product (its price follows that one);
+ * the others are attached as "extras": their stock is added to the website quantity.
+ */
+export async function addExtra(productId: string, variantId: string, userId: string | null) {
+  const s = await requireShop();
+  const [p] = await q(`SELECT id, model FROM products WHERE id=$1 AND "isDeleted"=false`, productId);
+  if (!p) throw new Error('ERP product not found');
+  const [main] = await q(`SELECT l."productId", p.model FROM shopify_links l JOIN products p ON p.id=l."productId" WHERE l.shop=$1 AND l."variantId"=$2`, s.shop, variantId);
+  if (!main) throw new Error('No ERP product is linked to that website item — link this one to it normally');
+  if (main.productId === productId) throw new Error('This product is already the one linked there');
+  const [mine] = await q(`SELECT "variantId" FROM shopify_links WHERE "productId"=$1`, productId);
+  if (mine) {   // it was linked somewhere itself: that link goes (its extras get a new main product)
+    await x(`DELETE FROM shopify_links WHERE "productId"=$1`, productId);
+    await x(`DELETE FROM shopify_price_holds WHERE "productId"=$1`, productId);
+    await promoteExtra(s.shop, mine.variantId);
+  }
+  await x(`INSERT INTO shopify_link_extras ("productId", shop, "variantId", "linkedBy", "linkedAt") VALUES ($1,$2,$3,$4,now())
+           ON CONFLICT ("productId") DO UPDATE SET shop=EXCLUDED.shop, "variantId"=EXCLUDED."variantId", "linkedBy"=EXCLUDED."linkedBy", "linkedAt"=now()`,
+    productId, s.shop, variantId, userId);
+  stockChanged(main.productId);   // website quantity = both products' stock, pushed shortly
+  return { ok: true, addedTo: main.model };
+}
+
+export async function removeExtra(productId: string) {
+  const [e] = await q(`SELECT e."variantId", l."productId" AS main FROM shopify_link_extras e LEFT JOIN shopify_links l ON l."variantId"=e."variantId" AND l.shop=e.shop WHERE e."productId"=$1`, productId);
+  await x(`DELETE FROM shopify_link_extras WHERE "productId"=$1`, productId);
+  if (e?.main) stockChanged(e.main);
+  return { ok: true };
+}
+
+/** The main link of a website item went: the oldest extra of it becomes the linked product. */
+async function promoteExtra(shop: string, variantId: string) {
+  const [has] = await q(`SELECT 1 FROM shopify_links WHERE shop=$1 AND "variantId"=$2`, shop, variantId);
+  if (has) return;
+  const [ex] = await q(`SELECT "productId", "linkedBy" FROM shopify_link_extras WHERE shop=$1 AND "variantId"=$2 ORDER BY "linkedAt" LIMIT 1`, shop, variantId);
+  if (!ex) return;
+  await x(`DELETE FROM shopify_link_extras WHERE "productId"=$1`, ex.productId);
+  await link(ex.productId, variantId, ex.linkedBy ?? null).catch(e => logger.warn({ err: e?.message, variantId }, 'Shopify: could not move an extra product up to the main link'));
 }
 
 /**
@@ -317,8 +384,10 @@ export async function verifyLink(productId: string, userId: string | null, ok = 
 }
 
 export async function unlink(productId: string) {
+  const [cur] = await q(`SELECT shop, "variantId" FROM shopify_links WHERE "productId"=$1`, productId);
   await x(`DELETE FROM shopify_links WHERE "productId"=$1`, productId);
   await x(`DELETE FROM shopify_price_holds WHERE "productId"=$1`, productId);
+  if (cur) await promoteExtra(cur.shop, cur.variantId);
   return { ok: true };
 }
 
@@ -333,7 +402,7 @@ export async function linkAllExact(userId: string | null) {
   const { products, variantMap, shop } = await buildCandidates();
   const claims = new Map<string, string[]>();
   for (const p of products) {
-    if (p.linked) continue;
+    if (p.linked || p.alsoIn) continue;
     const ex = p.suggestions.filter(isExact);
     if (ex.length !== 1) continue; // two exact candidates (e.g. same barcode on two colours): admin decides
     claims.set(ex[0].variantId, [...(claims.get(ex[0].variantId) ?? []), p.productId]);
@@ -374,7 +443,7 @@ export async function linkMany(pairs: { productId: string; variantId: string }[]
                        SELECT $1,$2,$3,$4,$5,$6,$7,now() WHERE EXISTS (SELECT 1 FROM products WHERE id=$1 AND "isDeleted"=false)
                        ON CONFLICT DO NOTHING`,
       productId, s.shop, variantId, v.inventoryItemId, v.shopifyProductId, v.displayName, userId);
-    if (n) result.linked++; else skip('already linked (product or website item)');
+    if (n) { result.linked++; await x(`DELETE FROM shopify_link_extras WHERE "productId"=$1`, productId); } else skip('already linked (product or website item)');
   }
   return result;
 }
@@ -588,16 +657,18 @@ export async function mismatches(opts: { fresh?: boolean } = {}) {
         if (!v.tracked) out.push({ ...m, type: 'not_tracked', detail: 'Shopify is not counting stock for this item — turn on "Track quantity" or the website can oversell' });
         else if (v.available === null) out.push({ ...m, type: 'not_at_location', detail: 'Not stocked at the sync location on Shopify' });
         else {
-          const target = websiteQuantity(p.deleted ? 0 : p.stock, m.openOrders);
-          if (v.available !== target) out.push({ ...m, type: 'stock', target,
-            detail: `Website shows ${v.available}, inventory has ${p.stock}${m.openOrders ? ` (${m.openOrders} in open website orders)` : ''} → should be ${target}${p.linked.syncStock === false ? ' · stock sync is off for this product' : ''}` });
+          const total = p.linked.totalStock;
+          const target = websiteQuantity(total, m.openOrders);
+          const parts = p.linked.extras.length ? ` (${p.deleted ? 0 : p.stock} + ${p.linked.extras.map(e => `${e.stock} under ${e.model}`).join(' + ')})` : '';
+          if (v.available !== target) out.push({ ...m, erpStock: total, type: 'stock', target,
+            detail: `Website shows ${v.available}, inventory has ${total}${parts}${m.openOrders ? ` (${m.openOrders} in open website orders)` : ''} → should be ${target}${p.linked.syncStock === false ? ' · stock sync is off for this product' : ''}` });
         }
       }
       if (!p.deleted && v.price != null) {
         if (m.cost && v.price < m.cost) out.push({ ...m, type: 'price_below_cost', detail: `Website price ₹${v.price} is below cost ₹${Math.round(m.cost)}` });
         if (m.mrp && v.price > Math.round(m.mrp)) out.push({ ...m, type: 'price_above_mrp', detail: `Website price ₹${v.price} is above MRP ₹${Math.round(m.mrp)}` });
       }
-    } else if (!p.deleted && p.stock > 0) {
+    } else if (!p.deleted && p.stock > 0 && !p.alsoIn) {
       const g = p.suggestions[0];
       out.push({ ...base(p, null), type: 'erp_only', variantId: null, websiteName: null,
         detail: g ? `In stock (${p.stock}) but not attached to the website — looks like "${variantMap.get(g.variantId)?.displayName}"` : `In stock (${p.stock}) but not on the website`,
@@ -666,6 +737,10 @@ async function runOnce(opts: RunOptions) {
   const doPrice = opts.price ?? s.price;
   const started = Date.now();
 
+  if (opts.productIds?.length) {
+    const mains = await q(`SELECT l."productId" FROM shopify_link_extras e JOIN shopify_links l ON l.shop=e.shop AND l."variantId"=e."variantId" WHERE e."productId" = ANY($1::text[])`, opts.productIds);
+    if (mains.length) opts = { ...opts, productIds: [...new Set([...opts.productIds, ...mains.map(r => r.productId)])] };
+  }
   const links = await q(`
     SELECT l.*, p.model, p.brand, p."isDeleted", p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost,
            ${sellableStockSql('p')}::int AS sellable,
@@ -677,6 +752,11 @@ async function runOnce(opts: RunOptions) {
     WHERE l.shop=$1 ${opts.productIds?.length ? `AND l."productId" = ANY($2::text[])` : ''}`,
     ...[s.shop, ...(opts.productIds?.length ? [opts.productIds] : [])]);
 
+  // Other EANs of the same phone attached to a website item: their stock is added to it.
+  const extraRows = await q(`SELECT e."variantId", p.model, (CASE WHEN p."isDeleted" THEN 0 ELSE ${sellableStockSql('p')} END)::int AS sellable
+                             FROM shopify_link_extras e JOIN products p ON p.id=e."productId" WHERE e.shop=$1`, s.shop);
+  const extrasOf = new Map<string, { model: string; sellable: number }[]>();
+  for (const r of extraRows) extrasOf.set(r.variantId, [...(extrasOf.get(r.variantId) ?? []), { model: r.model, sellable: Number(r.sellable) }]);
   const summary = { runId, dry: opts.dry, trigger: opts.trigger, at: new Date().toISOString(), linked: links.length,
     stockChanges: 0, priceChanges: 0, held: 0, failed: 0, skipped: 0, ms: 0, error: null as string | null };
   if (!links.length) { summary.ms = Date.now() - started; await setMeta('lastRun', summary); return summary; }
@@ -707,13 +787,16 @@ async function runOnce(opts: RunOptions) {
     if (!v) { log.push({ kind: 'stock', productId: l.productId, variantId: l.variantId, name, oldValue: '', newValue: '', status: 'failed', reason: 'linked variant no longer exists on Shopify — link it again' }); summary.failed++; continue; }
 
     if (doStock && l.syncStock) {
-      const target = websiteQuantity(l.isDeleted ? 0 : Number(l.sellable), orders.get(v.variantId) ?? 0);
+      const ex = extrasOf.get(l.variantId) ?? [];
+      const own = l.isDeleted ? 0 : Number(l.sellable);
+      const sellable = own + ex.reduce((n, e) => n + e.sellable, 0);
+      const target = websiteQuantity(sellable, orders.get(v.variantId) ?? 0);
       const pending = orders.get(v.variantId) ?? 0;
       if (!v.tracked) { log.push({ kind: 'stock', productId: l.productId, variantId: v.variantId, name, oldValue: '', newValue: String(target), status: 'skipped', reason: 'Shopify is not tracking stock for this variant (turn on "Track quantity")' }); summary.skipped++; }
       else if (v.available === null) { log.push({ kind: 'stock', productId: l.productId, variantId: v.variantId, name, oldValue: '', newValue: String(target), status: 'skipped', reason: 'variant is not stocked at the chosen location' }); summary.skipped++; }
       else if (v.available !== target) {
         stockPlan.push({ link: l, v, target });
-        log.push({ kind: 'stock', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.available), newValue: String(target), status: opts.dry ? 'planned' : 'pending', reason: `ERP sellable ${l.isDeleted ? 0 : l.sellable}${pending ? `, ${pending} in open website orders` : ''}` });
+        log.push({ kind: 'stock', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.available), newValue: String(target), status: opts.dry ? 'planned' : 'pending', reason: `ERP sellable ${sellable}${ex.length ? ` (${own} + ${ex.map(e => `${e.sellable} under ${e.model}`).join(' + ')})` : ''}${pending ? `, ${pending} in open website orders` : ''}` });
       }
     }
 
