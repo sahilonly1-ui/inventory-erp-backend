@@ -272,7 +272,7 @@ async function buildItems() {
     lastOf(false), lastOf(true),
     q(`SELECT * FROM price_watch_links WHERE "itemId" = ANY($1::text[])`, ids),
   ]);
-  const byKey = <T extends { itemId: string; store: string }>(rows: T[]) => new Map(rows.map(r => [`${r.itemId}|${r.store}`, r]));
+  const byKey = (rows: any[]) => new Map<string, any>(rows.map(r => [`${r.itemId}|${r.store}`, r]));
   const latestOf = byKey(latest), goodOf = byKey(good), linkOf = byKey(links);
   const num = (v: any) => (v === null || v === undefined ? null : Number(v));
   // Best offer worked out again from the stored offers, so a change in how offers are
