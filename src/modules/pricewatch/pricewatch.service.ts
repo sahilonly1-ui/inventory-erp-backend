@@ -335,15 +335,26 @@ async function buildItems() {
  * (₹12,999 → ₹13,999 → ₹12,999) after a real cut still shows the cut — the old version
  * only looked at each store's last change and missed it when that change was upward.
  */
+// Each product's first clean reading, which never changes: read once and refreshed now and then,
+// because working it out scans every snapshot.
+let firstSeen: { at: number; ids: string[]; times: Date[] } | null = null;
+async function firstReadings() {
+  if (firstSeen && Date.now() - firstSeen.at < 3 * 3_600_000) return firstSeen;
+  const r = await q(`SELECT "itemId", MIN("fetchedAt") AS f FROM price_snapshots WHERE status='ok' AND price IS NOT NULL GROUP BY "itemId"`);
+  firstSeen = { at: Date.now(), ids: r.map((x: any) => x.itemId), times: r.map((x: any) => new Date(x.f)) };
+  return firstSeen;
+}
+
 export async function priceDrops(days = 1) {
   const d = Math.min(90, Math.max(1, Math.round(days)));
   const t0 = new Date(Date.now() - d * 86_400_000);
+  const fs = await firstReadings();
   const rows = await q(`
     WITH it0 AS (
       -- the period starts at "days ago", or a day after this product's first reading when it is
       -- watched for less time than that ("90 days" = since tracking began)
-      SELECT "itemId", GREATEST($1::timestamptz, MIN("fetchedAt") + interval '1 day') AS t0
-      FROM price_snapshots WHERE status='ok' AND price IS NOT NULL GROUP BY "itemId"
+      SELECT f."itemId", GREATEST($1::timestamptz, f.first + interval '1 day') AS t0
+      FROM unnest($2::text[], $3::timestamptz[]) AS f("itemId", first)
     ),
     cur AS (
       SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, url, "inStock",
@@ -401,7 +412,7 @@ export async function priceDrops(days = 1) {
     WHERE n.known
       AND r.price - n.price >= GREATEST(20, r.price * 0.01)
       AND n.price > r.price * 0.4                -- a fall of more than 60% is a misread, not a deal
-    LIMIT 3000`, t0);
+    LIMIT 3000`, t0, fs.ids, fs.times);
 
   type P = { store: string; price: number };
   return (rows as any[]).map(r => {
