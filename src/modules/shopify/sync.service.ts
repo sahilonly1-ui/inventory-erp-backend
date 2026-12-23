@@ -102,9 +102,11 @@ let variantCache: { key: string; at: number; data: Map<string, ShopVariant> } | 
 const VARIANT_CACHE_MS = 10 * 60_000;
 export function forgetVariantCache() { variantCache = null; }
 
-export async function loadVariants(shop: string, locationId: string | null, opts: { fresh?: boolean } = {}): Promise<Map<string, ShopVariant>> {
+export async function loadVariants(shop: string, locationId: string | null, opts: { fresh?: boolean; stale?: boolean } = {}): Promise<Map<string, ShopVariant>> {
   const key = `${shop}|${locationId ?? ''}`;
   if (!opts.fresh && variantCache && variantCache.key === key && Date.now() - variantCache.at < VARIANT_CACHE_MS) return variantCache.data;
+  // A screen that only shows website prices takes the last copy at once and a new one is read beside it.
+  if (opts.stale && variantCache && variantCache.key === key) { loadVariants(shop, locationId, { fresh: true }).catch(() => undefined); return variantCache.data; }
   // Two screens asking at once share one Shopify read.
   if (!inflight || inflight.key !== key) {
     const mine: { key: string; p: Promise<Map<string, ShopVariant>> } = { key, p: null as any };
@@ -459,7 +461,7 @@ async function detectOnce(shop: string, variants: Map<string, ShopVariant>): Pro
  * stock and the page. From the cached Shopify read (at most 10 minutes old). Nothing when the
  * store isn't connected or can't be read.
  */
-export async function websiteListing(productIds: string[]) {
+export async function websiteListing(productIds: string[], opts: { stale?: boolean } = {}) {
   const out = new Map<string, { variantId: string; price: number | null; compareAt: number | null; available: number | null; status: string; adminUrl: string; websiteUrl: string | null }>();
   if (!productIds.length) return out;
   const s = await getSettings();
@@ -467,7 +469,7 @@ export async function websiteListing(productIds: string[]) {
   const links = await q(`SELECT "productId", "variantId" FROM shopify_links WHERE shop=$1 AND "productId" = ANY($2::text[])`, s.shop, productIds);
   if (!links.length) return out;
   let variants: Map<string, ShopVariant>, base: string | null = null;
-  try { [variants, base] = await Promise.all([loadVariants(s.shop, s.locationId), storefrontUrl(s.shop).catch(() => null)]); }
+  try { [variants, base] = await Promise.all([loadVariants(s.shop, s.locationId, { stale: opts.stale }), storefrontUrl(s.shop).catch(() => null)]); }
   catch (e: any) { logger.warn({ err: e?.message }, 'Website prices not read'); return out; }
   const store = s.shop.replace(/\.myshopify\.com$/, '');
   for (const l of links) {

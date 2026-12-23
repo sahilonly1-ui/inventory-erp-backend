@@ -218,8 +218,28 @@ export async function syncFromInventory(): Promise<{ added: number; paused: numb
 
 // ── Reading ─────────────────────────────────────────────────────────────────
 
-export async function listItems() {
-  await maybeSync();
+// The list is costly (every store's latest reading of every product, the website prices):
+// it is kept for a short while and shared by screens asking at the same time. Any change
+// through Market Prices (or a scraper result) clears it; stock and price edits elsewhere show
+// within LIST_FRESH_MS. An older copy is answered at once while a new one is made.
+const LIST_FRESH_MS = 15_000, LIST_STALE_MS = 5 * 60_000;
+let listCache: { at: number; data: any[] } | null = null;
+let listInflight: Promise<any[]> | null = null;
+export function forgetList() { listCache = null; }
+export async function listItems(): Promise<any[]> {
+  const age = listCache ? Date.now() - listCache.at : Infinity;
+  if (age < LIST_FRESH_MS) return listCache!.data;
+  if (!listInflight) {
+    const mine = buildItems().then(d => { if (listInflight === mine) listCache = { at: Date.now(), data: d }; return d; })
+      .finally(() => { if (listInflight === mine) listInflight = null; });
+    listInflight = mine;
+  }
+  if (listCache && age < LIST_STALE_MS) { listInflight.catch(() => undefined); return listCache.data; }
+  return listInflight;
+}
+
+async function buildItems() {
+  maybeSync().catch(() => undefined);   // the 30-minute catalogue sync runs beside, never in the way of the screen
   const items = await q(`
     SELECT i.*, p.ean, p."sellingPrice"::float AS "ourPrice",
            COALESCE((SELECT MIN(sp2.price) FROM price_watch_group_products g2 JOIN spec_prices sp2 ON sp2."productId"=g2."productId" WHERE g2."itemId"=i.id), sp.price)::float AS "specPrice",
@@ -241,13 +261,19 @@ export async function listItems() {
   const productsOf = new Map<string, string[]>();
   for (const m of members) productsOf.set(m.itemId, [...(productsOf.get(m.itemId) ?? []), m.productId]);
   for (const i of items) if (!productsOf.has(i.id) && i.productId) productsOf.set(i.id, [i.productId]);
-  const web = await import('../shopify/sync.service').then(m => m.websiteListing([...new Set([...productsOf.values()].flat())]))
-    .catch(() => new Map<string, any>());
-  const [latest, good, links] = await Promise.all([
-    q(`SELECT DISTINCT ON ("itemId", store) id, "itemId", store, url, status, price, mrp, "inStock", title, offers, "effectivePrice", "bestOffer", "priceText", notes, method, "fetchedAt" FROM price_snapshots WHERE "itemId" = ANY($1::text[]) ORDER BY "itemId", store, "fetchedAt" DESC`, ids),
-    q(`SELECT DISTINCT ON ("itemId", store) id, "itemId", store, url, status, price, mrp, "inStock", title, offers, "effectivePrice", "bestOffer", "priceText", notes, method, "fetchedAt" FROM price_snapshots WHERE "itemId" = ANY($1::text[]) AND status IN ('ok','suspect') ORDER BY "itemId", store, "fetchedAt" DESC`, ids),
+  // Latest reading (and latest good one) of every product × store: one index lookup each,
+  // instead of sorting the whole 90-day history.
+  const COLS = `id, "itemId", store, url, status, price, mrp, "inStock", title, offers, "effectivePrice", "bestOffer", "priceText", notes, method, "fetchedAt"`;
+  const lastOf = (good: boolean) => q(`SELECT s.* FROM unnest($1::text[]) AS it(id) CROSS JOIN unnest($2::text[]) AS st(store)
+      CROSS JOIN LATERAL (SELECT ${COLS} FROM price_snapshots ps WHERE ps."itemId"=it.id AND ps.store=st.store ${good ? `AND ps.status IN ('ok','suspect')` : ''}
+                          ORDER BY ps."fetchedAt" DESC LIMIT 1) s`, ids, STORE_KEYS);
+  const [web, latest, good, links] = await Promise.all([
+    import('../shopify/sync.service').then(m => m.websiteListing([...new Set([...productsOf.values()].flat())], { stale: true })).catch(() => new Map<string, any>()),
+    lastOf(false), lastOf(true),
     q(`SELECT * FROM price_watch_links WHERE "itemId" = ANY($1::text[])`, ids),
   ]);
+  const byKey = <T extends { itemId: string; store: string }>(rows: T[]) => new Map(rows.map(r => [`${r.itemId}|${r.store}`, r]));
+  const latestOf = byKey(latest), goodOf = byKey(good), linkOf = byKey(links);
   const num = (v: any) => (v === null || v === undefined ? null : Number(v));
   // Best offer worked out again from the stored offers, so a change in how offers are
   // ranked shows at once (not only after the next scan).
@@ -266,9 +292,9 @@ export async function listItems() {
   return items.map(i => {
     const stores: Record<string, any> = {};
     for (const k of STORE_KEYS) {
-      const l = links.find(r => r.itemId === i.id && r.store === k);
-      const last = latest.find(r => r.itemId === i.id && r.store === k);
-      const g = good.find(r => r.itemId === i.id && r.store === k);
+      const l = linkOf.get(`${i.id}|${k}`);
+      const last = latestOf.get(`${i.id}|${k}`);
+      const g = goodOf.get(`${i.id}|${k}`);
       stores[k] = { link: l ?? null, latest: clean(last) ?? null, lastGood: clean(g) ?? null };
     }
     // Ai+: the brand site's Buy button opens Flipkart, so it is in stock when Flipkart is.
