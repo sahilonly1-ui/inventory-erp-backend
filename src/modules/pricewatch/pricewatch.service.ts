@@ -326,25 +326,25 @@ async function buildItems() {
  *    reading in the 7 days before the period began.
  *  - Market low now: the cheapest in-stock price on any store today. A store that sells
  *    at the same price as another is not a drop (nothing got cheaper for a buyer).
- *  - The store setting today's low must have been watched before the period began, so a
- *    newly found link is not mistaken for a price cut.
+ *  - The store setting today's low must have been watched before the period began, or
+ *    have been dearer when first found, so a newly found cheap link is not taken for a cut.
+ *  - A product watched for less time than the period is compared from a day after its
+ *    first reading (so "90 days" means "since we started watching it").
  *
  * This compares where the price was with where it is, so a store that wobbles
  * (₹12,999 → ₹13,999 → ₹12,999) after a real cut still shows the cut — the old version
  * only looked at each store's last change and missed it when that change was upward.
  */
-let trackingSince: Date | null = null;
 export async function priceDrops(days = 1) {
   const d = Math.min(90, Math.max(1, Math.round(days)));
-  // A period longer than the price history starts a day after the first reading, so
-  // "90 days" means "since tracking began" instead of finding nothing to compare with.
-  if (!trackingSince) {
-    const r = await q(`SELECT MIN("fetchedAt") AS t FROM price_snapshots WHERE status='ok'`);
-    if (r[0]?.t) trackingSince = new Date(r[0].t);
-  }
-  const t0 = new Date(Math.max(Date.now() - d * 86_400_000, trackingSince ? +trackingSince + 86_400_000 : 0));
+  const t0 = new Date(Date.now() - d * 86_400_000);
   const rows = await q(`
-    WITH t AS (SELECT $1::timestamptz AS t0),
+    WITH it0 AS (
+      -- the period starts at "days ago", or a day after this product's first reading when it is
+      -- watched for less time than that ("90 days" = since tracking began)
+      SELECT "itemId", GREATEST($1::timestamptz, MIN("fetchedAt") + interval '1 day') AS t0
+      FROM price_snapshots WHERE status='ok' AND price IS NOT NULL GROUP BY "itemId"
+    ),
     cur AS (
       SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, url, "inStock",
              "effectivePrice"::float AS "effectivePrice", "bestOffer", "fetchedAt"
@@ -353,24 +353,28 @@ export async function priceDrops(days = 1) {
     ),
     live AS (SELECT * FROM cur WHERE status='ok' AND price IS NOT NULL AND "inStock" IS DISTINCT FROM false),
     ref AS (
-      SELECT DISTINCT ON ("itemId", store) "itemId", store, price::float AS price, "inStock", "fetchedAt"
-      FROM price_snapshots, t
-      WHERE status='ok' AND price IS NOT NULL AND "fetchedAt" <= t.t0 AND "fetchedAt" > t.t0 - interval '7 days'
-      ORDER BY "itemId", store, "fetchedAt" DESC
+      SELECT DISTINCT ON (s."itemId", s.store) s."itemId", s.store, s.price::float AS price, s."inStock", s."fetchedAt"
+      FROM price_snapshots s JOIN it0 ON it0."itemId"=s."itemId"
+      WHERE s.status='ok' AND s.price IS NOT NULL AND s."fetchedAt" <= it0.t0 AND s."fetchedAt" > it0.t0 - interval '7 days'
+      ORDER BY s."itemId", s.store, s."fetchedAt" DESC
     ),
     reflow AS (
       SELECT DISTINCT ON ("itemId") "itemId", store, price, "fetchedAt" FROM ref
       WHERE "inStock" IS DISTINCT FROM false ORDER BY "itemId", price, "fetchedAt" DESC
     ),
+    cand AS (
+      -- A store counts when it was watched before the period, or when it was dearer than today
+      -- when first found (it fell while watched). A link found already at a low price is no cut.
+      SELECT l.*, it0.t0,
+             (EXISTS (SELECT 1 FROM price_snapshots h WHERE h."itemId"=l."itemId" AND h.store=l.store AND h.status='ok'
+                        AND h."fetchedAt" <= it0.t0 AND h."fetchedAt" > it0.t0 - interval '30 days')
+              OR (SELECT f.price::float FROM price_snapshots f WHERE f."itemId"=l."itemId" AND f.store=l.store AND f.status='ok' AND f.price IS NOT NULL
+                    ORDER BY f."fetchedAt" LIMIT 1) > l.price + 0.5) AS known
+      FROM live l JOIN it0 ON it0."itemId"=l."itemId"
+    ),
     low AS (
-      -- today's cheapest store; at a tie, one that was already watched before the period
-      SELECT DISTINCT ON (l."itemId") l.*,
-             EXISTS (SELECT 1 FROM price_snapshots h, t WHERE h."itemId"=l."itemId" AND h.store=l.store AND h.status='ok'
-                       AND h."fetchedAt" <= t.t0 AND h."fetchedAt" > t.t0 - interval '30 days') AS known
-      FROM live l
-      ORDER BY l."itemId", l.price,
-               (EXISTS (SELECT 1 FROM price_snapshots h, t WHERE h."itemId"=l."itemId" AND h.store=l.store AND h.status='ok'
-                          AND h."fetchedAt" <= t.t0 AND h."fetchedAt" > t.t0 - interval '30 days')) DESC
+      -- today's cheapest store; at a tie, one that counts
+      SELECT DISTINCT ON ("itemId") * FROM cand ORDER BY "itemId", price, known DESC
     )
     SELECT i.id AS "itemId", i.name, i.brand, n.store, n.price AS "now", r.price AS was, r.store AS "wasStore", r."fetchedAt" AS "prevAt",
            rs.price AS "storeWas",
@@ -379,11 +383,11 @@ export async function priceDrops(days = 1) {
            pi."sellingPrice"::float AS mrp,
            n.url, n."inStock", n."effectivePrice", n."bestOffer", n."fetchedAt",
            -- since when this store has been at today's price or lower, without going above it
-           (SELECT MIN(s2."fetchedAt") FROM price_snapshots s2, t
+           (SELECT MIN(s2."fetchedAt") FROM price_snapshots s2
              WHERE s2."itemId"=n."itemId" AND s2.store=n.store AND s2.status='ok' AND s2.price IS NOT NULL
-               AND s2."fetchedAt" > GREATEST(t.t0, COALESCE((SELECT MAX(s3."fetchedAt") FROM price_snapshots s3
+               AND s2."fetchedAt" > GREATEST(n.t0, COALESCE((SELECT MAX(s3."fetchedAt") FROM price_snapshots s3
                      WHERE s3."itemId"=n."itemId" AND s3.store=n.store AND s3.status='ok' AND s3.price::float > n.price + 0.5
-                       AND s3."fetchedAt" > t.t0), t.t0))) AS "droppedAt",
+                       AND s3."fetchedAt" > n.t0), n.t0))) AS "droppedAt",
            COALESCE((SELECT SUM(${sellableStockSql('p2')}) FROM price_watch_group_products g2 JOIN products p2 ON p2.id=g2."productId" WHERE g2."itemId"=i.id),
                     (SELECT ${sellableStockSql('p')} FROM products p WHERE p.id=i."productId"), 0)::int AS stock,
            (SELECT COALESCE(json_agg(json_build_object('store', o.store, 'price', o.price)), '[]'::json)
