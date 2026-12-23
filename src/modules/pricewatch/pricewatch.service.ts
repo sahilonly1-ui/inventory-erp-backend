@@ -295,7 +295,9 @@ async function buildItems() {
       const l = linkOf.get(`${i.id}|${k}`);
       const last = latestOf.get(`${i.id}|${k}`);
       const g = goodOf.get(`${i.id}|${k}`);
-      stores[k] = { link: l ?? null, latest: clean(last) ?? null, lastGood: clean(g) ?? null };
+      // The last good reading is only shown when the latest one isn't usable: not sent twice otherwise (keeps the list small).
+      const latestUsable = last && ['ok', 'suspect'].includes(last.status);
+      stores[k] = { link: l ?? null, latest: clean(last) ?? null, lastGood: latestUsable ? null : clean(g) ?? null };
     }
     // Ai+: the brand site's Buy button opens Flipkart, so it is in stock when Flipkart is.
     const via = soldVia(i.brand);
