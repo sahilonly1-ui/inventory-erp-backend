@@ -338,10 +338,17 @@ async function buildItems() {
 // Each product's first clean reading, which never changes: read once and refreshed now and then,
 // because working it out scans every snapshot.
 let firstSeen: { at: number; ids: string[]; times: Date[] } | null = null;
-async function firstReadings() {
-  if (firstSeen && Date.now() - firstSeen.at < 3 * 3_600_000) return firstSeen;
-  const r = await q(`SELECT "itemId", MIN("fetchedAt") AS f FROM price_snapshots WHERE status='ok' AND price IS NOT NULL GROUP BY "itemId"`);
-  firstSeen = { at: Date.now(), ids: r.map((x: any) => x.itemId), times: r.map((x: any) => new Date(x.f)) };
+let firstSeenLoading: Promise<NonNullable<typeof firstSeen>> | null = null;
+function loadFirstReadings() {
+  firstSeenLoading ??= q(`SELECT "itemId", MIN("fetchedAt") AS f FROM price_snapshots WHERE status='ok' AND price IS NOT NULL GROUP BY "itemId"`)
+    .then(r => (firstSeen = { at: Date.now(), ids: r.map((x: any) => x.itemId), times: r.map((x: any) => new Date(x.f)) }))
+    .finally(() => { firstSeenLoading = null; });
+  return firstSeenLoading;
+}
+/** Read at start-up; afterwards a stale copy is used while a fresh one loads in the background. */
+export async function firstReadings() {
+  if (!firstSeen) return loadFirstReadings();
+  if (Date.now() - firstSeen.at > 3 * 3_600_000) void loadFirstReadings().catch(() => undefined);
   return firstSeen;
 }
 
