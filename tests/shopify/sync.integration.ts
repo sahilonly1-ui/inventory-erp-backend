@@ -244,8 +244,8 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   check('filter: changed by hand on Shopify (earlier test steps also edited the fake store)', [mh[0].newValue, mh.every((r: any) => r.trigger === 'shopify-manual')], ['1099', true]);
   check('filter: done by the ERP has no hand edits', (await svc.history({ who: 'erp', limit: 500 })).rows.some((r: any) => r.trigger === 'shopify-manual'), false);
 
-  console.log('\nStore out of stock:\n');
-  await svc.saveSettings({ mode: 'live' });
+  console.log('\nStore out of stock (setting "follow out-of-stock prices" off):\n');
+  await svc.saveSettings({ mode: 'live', followOutOfStock: false });
   await db(`INSERT INTO shopify_price_holds ("productId","currentPrice","proposedPrice",store,reason,status) VALUES ('A',27000,15000,'flipkart','below cost','pending')
             ON CONFLICT ("productId") DO UPDATE SET status='pending', "proposedPrice"=15000`);
   await db(`INSERT INTO price_snapshots ("itemId",store,status,price,"inStock","fetchedAt") VALUES ('iA','flipkart','ok',12000,false, now())`);
@@ -253,6 +253,12 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   calls.length = 0;
   const oos = await svc.run({ dry: false, stock: false, trigger: 'test' });
   check('store out of stock: website price not touched, waiting price dropped', [oos.priceChanges, oos.held, writes().length, (await svc.listHolds()).length], [0, 0, 0, 0]);
+  await svc.saveSettings({ followOutOfStock: true });
+  calls.length = 0;
+  const oos2 = await svc.run({ dry: false, stock: false, trigger: 'test' });
+  const oosHold = (await svc.listHolds())[0];
+  check('setting on: the out-of-stock store price is followed — below cost still waits for OK, and says the store is out of stock', [oos2.held, writes().length, /store shows it out of stock/.test(oosHold?.reason ?? '')], [1, 0, true]);
+  await db(`DELETE FROM shopify_price_holds`);
   console.log('\nMoving a link:\n');
   await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('M1','M1','M1','Speaker M (Black)','Marshall',1,2),('M2','M2','M2','Speaker M (Black&Brass)','Marshall',1,2)`);
   shop.variants = [{ ...V(20, 1, 100, 'Marshall'), displayName: 'Speaker M - Black', sku: 'Speaker M (Black & Brass)' }];

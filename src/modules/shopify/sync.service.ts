@@ -36,8 +36,10 @@ export interface Settings {
   price: boolean;
   maxChangePct: number;
   maxAgeHours: number;
+  /** Follow the store price even when the store shows the product out of stock. */
+  followOutOfStock: boolean;
 }
-const DEFAULTS: Settings = { shop: null, locationId: null, mode: 'off', stock: true, price: true, maxChangePct: 15, maxAgeHours: 36 };
+const DEFAULTS: Settings = { shop: null, locationId: null, mode: 'off', stock: true, price: true, maxChangePct: 15, maxAgeHours: 36, followOutOfStock: true };
 
 export async function getSettings(): Promise<Settings> {
   const [r] = await q(`SELECT value FROM shopify_settings WHERE key='settings'`);
@@ -60,6 +62,7 @@ export async function saveSettings(patch: Partial<Settings>): Promise<Settings> 
   }
   if (typeof patch.stock === 'boolean') next.stock = patch.stock;
   if (typeof patch.price === 'boolean') next.price = patch.price;
+  if (typeof patch.followOutOfStock === 'boolean') next.followOutOfStock = patch.followOutOfStock;
   if (patch.maxChangePct !== undefined) {
     const n = Number(patch.maxChangePct);
     if (!(n >= 1 && n <= 50)) throw new Error('Price change limit must be 1–50%');
@@ -822,7 +825,7 @@ async function runOnce(opts: RunOptions) {
       const d = decidePrice({
         current: v.price, market: snap?.price ?? null, marketStatus: snap?.status ?? null,
         marketAgeHours: snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : null,
-        marketInStock: snap?.inStock ?? null,
+        marketInStock: snap?.inStock ?? null, followOutOfStock: s.followOutOfStock,
         mrp: l.mrp, cost: l.cost, maxChangePct: s.maxChangePct, maxAgeHours: s.maxAgeHours,
       });
       if (d.action === 'none') { settled.push(l.productId); continue; }
@@ -1121,7 +1124,7 @@ export async function approveHold(productId: string) {
                           ORDER BY "fetchedAt" DESC LIMIT 1`, h.store, productId);
   if (snap && snap.price != null && Math.round(snap.price) !== Math.round(h.proposed))
     throw new Error(`The ${h.store} price changed since (now ₹${Math.round(snap.price)}) — press Refresh`);
-  if (snap?.inStock === false) throw new Error(`${h.store} now shows it out of stock — press Refresh`);
+  if (snap?.inStock === false && !s.followOutOfStock) throw new Error(`${h.store} now shows it out of stock — press Refresh`);
   const ageH = snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : Infinity;
   if (ageH > s.maxAgeHours) throw new Error(`The ${h.store} price was read ${Number.isFinite(ageH) ? Math.round(ageH) + ' h' : 'too long'} ago — press Refresh to read it again`);
   // Price above the ERP MRP (the brand raised it): the website MRP follows the store page's MRP.
@@ -1246,7 +1249,7 @@ export async function chain(productId: string) {
     else {
       const d = decidePrice({
         current: v.price, market: snap?.price ?? null, marketStatus: snap?.status ?? null,
-        marketAgeHours: snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : null, marketInStock: snap?.inStock ?? null,
+        marketAgeHours: snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : null, marketInStock: snap?.inStock ?? null, followOutOfStock: s.followOutOfStock,
         mrp: p.mrp, cost: p.cost, maxChangePct: s.maxChangePct, maxAgeHours: s.maxAgeHours,
       });
       next = d.action === 'none' ? { action: 'none', text: `Website already at the ${rule.store} price.` }

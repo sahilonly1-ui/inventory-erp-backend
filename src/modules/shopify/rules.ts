@@ -26,6 +26,8 @@ export interface PriceInput {
   marketStatus: string | null;     // snapshot status ('ok' required)
   marketAgeHours: number | null;   // how old the reading is
   marketInStock?: boolean | null;  // false = the store shows it out of stock
+  /** Follow the store price even while the store shows it out of stock (owner's setting). */
+  followOutOfStock?: boolean;
   mrp: number | null;              // ERP MRP (products.sellingPrice)
   cost: number | null;             // ERP cost price
   maxChangePct: number;            // above this the change is held for approval
@@ -41,11 +43,17 @@ export type PriceDecision =
 const good = (n: number | null | undefined): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
 
 export function decidePrice(i: PriceInput): PriceDecision {
+  const d = decideInner(i);
+  // A price taken from a store showing the product out of stock says so (log, approvals, chain).
+  if (i.marketInStock === false && i.followOutOfStock && (d.action === 'apply' || d.action === 'hold')) return { ...d, reason: `${d.reason} · store shows it out of stock` };
+  return d;
+}
+function decideInner(i: PriceInput): PriceDecision {
   if (i.marketStatus !== 'ok') return { action: 'skip', reason: `store reading not clean (${i.marketStatus ?? 'none'})` };
   if (!good(i.market)) return { action: 'skip', reason: 'no price on the store page' };
   if (i.marketAgeHours === null || !(i.marketAgeHours <= i.maxAgeHours)) return { action: 'skip', reason: `store reading older than ${i.maxAgeHours}h` };
   // Out of stock on the store: its price is not a real selling price — the website keeps its own.
-  if (i.marketInStock === false) return { action: 'skip', reason: 'out of stock on the store — website price kept' };
+  if (i.marketInStock === false && !i.followOutOfStock) return { action: 'skip', reason: 'out of stock on the store — website price kept' };
   const price = Math.round(i.market);
   if (price < 1) return { action: 'skip', reason: 'price rounds to zero' };
   if (good(i.current) && Math.round(i.current) === price) return { action: 'none', reason: 'already this price' };

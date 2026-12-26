@@ -97,7 +97,7 @@ export async function addAsVariant(productId: string, shopifyProductId: string, 
     const [snap] = await q(`SELECT price::float AS price, mrp::float AS mrp, "inStock", status, title, "fetchedAt" FROM price_snapshots
                             WHERE "itemId"=$1 AND store=$2 ORDER BY "fetchedAt" DESC LIMIT 1`, p.itemId, rule.store);
     const fresh = snap && (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 <= s.maxAgeHours;
-    if (snap && snap.status === 'ok' && fresh && snap.inStock !== false && snap.price > 0 && !otherVariant(p.model, snap.title)
+    if (snap && snap.status === 'ok' && fresh && (snap.inStock !== false || s.followOutOfStock) && snap.price > 0 && !otherVariant(p.model, snap.title)
         && (!cost || snap.price >= cost) && (!mrp || snap.price <= mrp)) { price = Math.round(snap.price); priceFrom = rule.store; storeMrp = snap.mrp ?? null; }
   }
   if (price == null) {
