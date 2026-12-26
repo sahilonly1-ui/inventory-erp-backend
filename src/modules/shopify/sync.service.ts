@@ -297,7 +297,13 @@ async function buildCandidates(opts: { fresh?: boolean } = {}) {
   logger.info({ shopifyMs: t1 - t0, totalMs: Date.now() - t0, products: products.length, variants: vlist.length }, 'Shopify link candidates built');
   // Every website item for "Choose…" — linked ones say to which ERP product (they can be moved).
   const owner = new Map<string, { productId: string; model: string }>(products.filter(p => p.linkedVariantId).map(p => [String(p.linkedVariantId), { productId: p.id, model: p.model }]));
-  const unlinkedVariants = vlist.map(v => ({ variantId: v.variantId, name: v.displayName, sku: v.sku, vendor: v.vendor, status: v.status, barcode: v.barcodes?.[0] ?? null, linkedTo: owner.get(v.variantId) ?? null }));
+  // Also what the "Website products" view needs: its product, price, stock, Shopify page and the
+  // other ERP products (other EANs) whose stock it counts.
+  const adminBase = `https://admin.shopify.com/store/${s.shop.replace(/\.myshopify\.com$/, '')}/products/`;
+  const unlinkedVariants = vlist.map(v => ({ variantId: v.variantId, name: v.displayName, sku: v.sku, vendor: v.vendor, status: v.status, barcode: v.barcodes?.[0] ?? null, linkedTo: owner.get(v.variantId) ?? null,
+    productId: v.shopifyProductId, product: v.productTitle, price: v.price, available: v.available,
+    adminUrl: `${adminBase}${v.shopifyProductId.split('/').pop()}/variants/${v.variantId.split('/').pop()}`,
+    extras: (extrasOf.get(v.variantId) ?? []).map(e => ({ productId: e.productId, model: e.model })) }));
   return { products: rows, variants: unlinkedVariants, variantMap: variants, shop: s.shop, shopifyReadAt: variantCache?.at ?? Date.now() };
 }
 
