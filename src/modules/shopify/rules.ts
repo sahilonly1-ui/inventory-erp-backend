@@ -44,8 +44,12 @@ const good = (n: number | null | undefined): n is number => typeof n === 'number
 
 export function decidePrice(i: PriceInput): PriceDecision {
   const d = decideInner(i);
-  // A price taken from a store showing the product out of stock says so (log, approvals, chain).
-  if (i.marketInStock === false && i.followOutOfStock && (d.action === 'apply' || d.action === 'hold')) return { ...d, reason: `${d.reason} · store shows it out of stock` };
+  if (i.marketInStock === false && i.followOutOfStock && (d.action === 'apply' || d.action === 'hold')) {
+    // Out of stock on the store: nobody can buy it there at that price, so a LOWER price is not
+    // followed and not sent for approval either. A higher one is followed (and says so).
+    if (i.current != null && d.price != null && d.price < i.current) return { action: 'skip', reason: 'out of stock on the store — a lower price is not followed' };
+    return { ...d, reason: `${d.reason} · store shows it out of stock` };
+  }
   return d;
 }
 function decideInner(i: PriceInput): PriceDecision {

@@ -1124,7 +1124,7 @@ export async function approveHold(productId: string) {
                           ORDER BY "fetchedAt" DESC LIMIT 1`, h.store, productId);
   if (snap && snap.price != null && Math.round(snap.price) !== Math.round(h.proposed))
     throw new Error(`The ${h.store} price changed since (now ₹${Math.round(snap.price)}) — press Refresh`);
-  if (snap?.inStock === false && !s.followOutOfStock) throw new Error(`${h.store} now shows it out of stock — press Refresh`);
+  if (snap?.inStock === false && (!s.followOutOfStock || Number(h.proposedPrice) < Number(h.currentPrice))) throw new Error(`${h.store} now shows it out of stock — a lower price from an out-of-stock store is not used. Press Refresh`);
   const ageH = snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : Infinity;
   if (ageH > s.maxAgeHours) throw new Error(`The ${h.store} price was read ${Number.isFinite(ageH) ? Math.round(ageH) + ' h' : 'too long'} ago — press Refresh to read it again`);
   // Price above the ERP MRP (the brand raised it): the website MRP follows the store page's MRP.

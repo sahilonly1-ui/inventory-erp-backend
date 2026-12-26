@@ -257,7 +257,14 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   calls.length = 0;
   const oos2 = await svc.run({ dry: false, stock: false, trigger: 'test' });
   const oosHold = (await svc.listHolds())[0];
-  check('setting on: the out-of-stock store price is followed — below cost still waits for OK, and says the store is out of stock', [oos2.held, writes().length, /store shows it out of stock/.test(oosHold?.reason ?? '')], [1, 0, true]);
+  check('setting on: a LOWER price from an out-of-stock store is not sent for approval (and an old waiting one goes)', [oos2.held, writes().length, oosHold ?? null], [0, 0, null]);
+  await db(`INSERT INTO price_snapshots ("itemId",store,status,price,"inStock","fetchedAt") VALUES ('iA','flipkart','ok',28000,false, now() + interval '1 second')`);
+  calls.length = 0;
+  const oos3 = await svc.run({ dry: false, stock: false, trigger: 'test' });
+  const oosLog = (await svc.runLog(oos3.runId)).find((r: any) => r.kind === 'price' && r.status === 'applied');
+  check('a HIGHER price from an out-of-stock store is applied, and the log says so', [oos3.priceChanges, /store shows it out of stock/.test(oosLog?.reason ?? '')], [1, true]);
+  await db(`DELETE FROM price_snapshots WHERE "itemId"='iA' AND price=28000`);
+  shop.variants = [V(1, 2, 27000)];
   await db(`DELETE FROM shopify_price_holds`);
   console.log('\nMoving a link:\n');
   await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('M1','M1','M1','Speaker M (Black)','Marshall',1,2),('M2','M2','M2','Speaker M (Black&Brass)','Marshall',1,2)`);
