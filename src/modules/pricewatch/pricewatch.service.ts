@@ -316,9 +316,19 @@ async function buildItemsNow() {
   // Latest reading (and latest good one) of every product × store: one index lookup each,
   // instead of sorting the whole 90-day history.
   const COLS = `id, "itemId", store, url, status, price, mrp, "inStock", title, offers, "effectivePrice", "bestOffer", "priceText", notes, method, "fetchedAt"`;
-  const lastOf = (good: boolean) => q(`SELECT s.* FROM unnest($1::text[]) AS it(id) CROSS JOIN unnest($2::text[]) AS st(store)
-      CROSS JOIN LATERAL (SELECT ${COLS} FROM price_snapshots ps WHERE ps."itemId"=it.id AND ps.store=st.store ${good ? `AND ps.status IN ('ok','suspect')` : ''}
+  const lastOf = () => q(`SELECT s.* FROM unnest($1::text[]) AS it(id) CROSS JOIN unnest($2::text[]) AS st(store)
+      CROSS JOIN LATERAL (SELECT ${COLS} FROM price_snapshots ps WHERE ps."itemId"=it.id AND ps.store=st.store
                           ORDER BY ps."fetchedAt" DESC LIMIT 1) s`, ids, STORE_KEYS);
+  // The last good reading is wanted only where the latest one is not usable (an error, not
+  // listed…): looked up for those pairs alone, after the latest readings, instead of for every
+  // product × store (that search walks back past every failed reading and was most of the wait).
+  const lastGoodOf = async (latestRows: any[]) => {
+    const need = latestRows.filter(r => !['ok', 'suspect'].includes(r.status));
+    if (!need.length) return [];
+    return q(`SELECT s.* FROM unnest($1::text[], $2::text[]) AS pr(id, store)
+      CROSS JOIN LATERAL (SELECT ${COLS} FROM price_snapshots ps WHERE ps."itemId"=pr.id AND ps.store=pr.store AND ps.status IN ('ok','suspect')
+                          ORDER BY ps."fetchedAt" DESC LIMIT 1) s`, need.map(r => r.itemId), need.map(r => r.store));
+  };
   // Website prices: from the Shopify copy when there is one. A cold read of the whole catalogue
   // (after a restart) takes several seconds; the list is not held up longer than 4 s for it —
   // it is built without website prices and built again as soon as they arrive.
@@ -330,9 +340,9 @@ async function buildItemsNow() {
   });
   const timed = (k: string, p: Promise<any>): Promise<any> => { const t = Date.now(); return p.then(v => { phase[k] = Date.now() - t; return v; }); };
   phase.items = tItems - tStart;
-  const [web, latest, good, links] = await Promise.all([
+  const [web, [latest, good], links] = await Promise.all([
     timed('web', webOrLater),
-    timed('latest', lastOf(false)), timed('good', lastOf(true)),
+    timed('latest', lastOf()).then(async l => [l, await timed('good', lastGoodOf(l))] as [any[], any[]]),
     timed('links', q(`SELECT * FROM price_watch_links WHERE "itemId" = ANY($1::text[])`, ids)),
   ]);
   const byKey = (rows: any[]) => new Map<string, any>(rows.map(r => [`${r.itemId}|${r.store}`, r]));

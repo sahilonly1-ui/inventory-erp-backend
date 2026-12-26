@@ -595,6 +595,8 @@ CREATE TABLE IF NOT EXISTS price_snapshots (
   "fetchedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS price_snapshots_item_store_time ON price_snapshots("itemId", store, "fetchedAt" DESC);
+-- Latest good reading per product and store (Market Prices list, price drops): skips failed readings.
+CREATE INDEX IF NOT EXISTS price_snapshots_good_item_store_time ON price_snapshots("itemId", store, "fetchedAt" DESC) WHERE status IN ('ok','suspect');
 
 CREATE TABLE IF NOT EXISTS price_watch_settings (
   key TEXT PRIMARY KEY,
