@@ -289,9 +289,11 @@ async function buildItems() {
 }
 const phase: Record<string, number> = {};
 async function buildItemsNow() {
-  const tStart = Date.now();
   maybeSync().catch(() => undefined);   // the 30-minute catalogue sync runs beside, never in the way of the screen
-  const items = await q(`
+  // The entries first (a quick read), so the slower reads below can all run at the same time.
+  const ids = (await q(`SELECT id FROM price_watch_items WHERE dismissed=false`)).map((r: any) => r.id as string);
+  if (!ids.length) return [];
+  const itemsP = q(`
     SELECT i.*, p.ean, p."sellingPrice"::float AS "ourPrice",
            COALESCE((SELECT MIN(sp2.price) FROM price_watch_group_products g2 JOIN spec_prices sp2 ON sp2."productId"=g2."productId" WHERE g2."itemId"=i.id), sp.price)::float AS "specPrice",
            c.name AS category,
@@ -302,17 +304,10 @@ async function buildItemsNow() {
     LEFT JOIN products p ON p.id=i."productId"
     LEFT JOIN product_categories c ON c.id=p."categoryId"
     LEFT JOIN spec_prices sp ON sp."productId"=i."productId"
-    WHERE i.dismissed=false
-    ORDER BY i.priority DESC, i.active DESC, i.name`);
-  const tItems = Date.now();
-  const ids = items.map(i => i.id);
-  if (!ids.length) return [];
-
+    WHERE i.id = ANY($1::text[])
+    ORDER BY i.priority DESC, i.active DESC, i.name`, ids);
   // The ERP products behind each entry (every colour of a group), for the website price.
-  const members = await q(`SELECT "itemId", "productId" FROM price_watch_group_products WHERE "itemId" = ANY($1::text[])`, ids);
-  const productsOf = new Map<string, string[]>();
-  for (const m of members) productsOf.set(m.itemId, [...(productsOf.get(m.itemId) ?? []), m.productId]);
-  for (const i of items) if (!productsOf.has(i.id) && i.productId) productsOf.set(i.id, [i.productId]);
+  const membersP = q(`SELECT "itemId", "productId" FROM price_watch_group_products WHERE "itemId" = ANY($1::text[])`, ids);
   // Latest reading (and latest good one) of every product × store: one index lookup each,
   // instead of sorting the whole 90-day history.
   const COLS = `id, "itemId", store, url, status, price, mrp, "inStock", title, offers, "effectivePrice", "bestOffer", "priceText", notes, method, "fetchedAt"`;
@@ -332,15 +327,21 @@ async function buildItemsNow() {
   // Website prices: from the Shopify copy when there is one. A cold read of the whole catalogue
   // (after a restart) takes several seconds; the list is not held up longer than 4 s for it —
   // it is built without website prices and built again as soon as they arrive.
-  const webP = import('../shopify/sync.service').then(m => m.websiteListing([...new Set([...productsOf.values()].flat())], { stale: true })).catch(() => new Map<string, any>());
-  const webOrLater = Promise.race([webP, new Promise<null>(r => setTimeout(() => r(null), 4000))]).then(w => {
+  const productsOf = new Map<string, string[]>();
+  const membersReady = Promise.all([itemsP, membersP]).then(([items, members]) => {
+    for (const m of members as any[]) productsOf.set(m.itemId, [...(productsOf.get(m.itemId) ?? []), m.productId]);
+    for (const i of items as any[]) if (!productsOf.has(i.id) && i.productId) productsOf.set(i.id, [i.productId]);
+  });
+  const webP = membersReady.then(() => import('../shopify/sync.service'))
+    .then(m => m.websiteListing([...new Set([...productsOf.values()].flat())], { stale: true })).catch(() => new Map<string, any>());
+  const webOrLater = membersReady.catch(() => undefined).then(() => Promise.race([webP, new Promise<null>(r => setTimeout(() => r(null), 4000))])).then(w => {
     if (w) return w;
     webP.then(() => { listDirty = true; rebuildList().catch(() => undefined); }).catch(() => undefined);
     return new Map<string, any>();
   });
   const timed = (k: string, p: Promise<any>): Promise<any> => { const t = Date.now(); return p.then(v => { phase[k] = Date.now() - t; return v; }); };
-  phase.items = tItems - tStart;
-  const [web, [latest, good], links] = await Promise.all([
+  const [items, web, [latest, good], links] = await Promise.all([
+    timed('items', itemsP),
     timed('web', webOrLater),
     timed('latest', lastOf()).then(async l => [l, await timed('good', lastGoodOf(l))] as [any[], any[]]),
     timed('links', q(`SELECT * FROM price_watch_links WHERE "itemId" = ANY($1::text[])`, ids)),
