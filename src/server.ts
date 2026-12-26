@@ -118,7 +118,7 @@ async function bootstrap() {
   startFestiveSync(); // festival calendar (Drik Panchang) for the ERP's festive look
   // One-off catalogue imports to the website (each runs once; see shopify/oneoff.ts).
   // Price drops need each product's first reading; load it now so the first visit is quick.
-  setTimeout(() => { import('./modules/pricewatch/pricewatch.service').then(m => m.firstReadings()).catch(e => logger.warn({ msg: e?.message }, 'Price history warm-up failed')); }, 15_000);
+  setTimeout(() => { import('./modules/pricewatch/pricewatch.service').then(m => Promise.all([m.firstReadings(), m.warmList()])).catch(e => logger.warn({ msg: e?.message }, 'Price watch warm-up failed')); }, 15_000);
   setTimeout(() => { import('./modules/shopify/oneoff').then(m => m.runOneOffs()).catch(e => logger.warn({ msg: e?.message }, 'One-off imports failed')); }, 20_000);
 
   const shutdown = async (signal: string) => {

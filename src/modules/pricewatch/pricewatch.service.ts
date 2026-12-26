@@ -218,27 +218,76 @@ export async function syncFromInventory(): Promise<{ added: number; paused: numb
 
 // ── Reading ─────────────────────────────────────────────────────────────────
 
-// The list is costly (every store's latest reading of every product, the website prices):
-// it is kept for a short while and shared by screens asking at the same time. Any change
-// through Market Prices (or a scraper result) clears it; stock and price edits elsewhere show
-// within LIST_FRESH_MS. An older copy is answered at once while a new one is made.
-const LIST_FRESH_MS = 15_000, LIST_STALE_MS = 5 * 60_000;
+// The list is costly (every store's latest reading of every product, the website prices), so
+// the screen is never made to wait for it if a copy exists:
+//  - a copy is kept in memory and answered at once; when older than LIST_FRESH_MS a new one is
+//    made beside it (up to LIST_STALE_MS old; past that the screen waits for a new one). The
+//    answer says when its copy was made, so the screen asks again soon after an old one;
+//  - while someone has looked at Market Prices in the last half hour, the copy is renewed every
+//    minute in the background, so the next visit is fresh and instant;
+//  - the last copy is also saved in the database and read back after a restart (Render restarts
+//    on every deploy), so the first visit after a deploy is instant too.
+// A change made through Market Prices marks the copy dirty: the next read waits for a new one, so
+// the change shows at once.
+const LIST_FRESH_MS = 15_000, LIST_STALE_MS = 12 * 3_600_000, KEEP_WARM_MS = 30 * 60_000;
 let listCache: { at: number; data: any[] } | null = null;
+let listDirty = false;
 let listInflight: Promise<any[]> | null = null;
-export function forgetList() { listCache = null; }
-export async function listItems(): Promise<any[]> {
-  const age = listCache ? Date.now() - listCache.at : Infinity;
-  if (age < LIST_FRESH_MS) return listCache!.data;
+let lastListAsk = 0, lastSaved = 0;
+export function forgetList() { listDirty = true; }
+/** When the list last answered was made (ms), so the screen can ask again soon after an old copy. */
+export function listBuiltAt() { return listCache?.at ?? Date.now(); }
+function rebuildList() {
   if (!listInflight) {
-    const mine = buildItems().then(d => { if (listInflight === mine) listCache = { at: Date.now(), data: d }; return d; })
-      .finally(() => { if (listInflight === mine) listInflight = null; });
+    listDirty = false;
+    const mine = buildItems().then(d => {
+      if (listInflight === mine) listCache = { at: Date.now(), data: d };
+      saveListCopy(d).catch(() => undefined);
+      return d;
+    }).finally(() => { if (listInflight === mine) listInflight = null; });
     listInflight = mine;
   }
-  if (listCache && age < LIST_STALE_MS) { listInflight.catch(() => undefined); return listCache.data; }
   return listInflight;
+}
+export async function listItems(): Promise<any[]> {
+  lastListAsk = Date.now();
+  if (!listCache) await loadListCopy().catch(() => undefined);
+  const age = listCache ? Date.now() - listCache.at : Infinity;
+  if (listDirty && listInflight) await listInflight.catch(() => undefined);   // a build already under way may predate the change
+  if (listDirty || !listCache || age >= LIST_STALE_MS) return rebuildList();
+  if (age >= LIST_FRESH_MS) rebuildList().catch(() => undefined);
+  return listCache.data;
+}
+/** Saved at most every 2 minutes: one row, the list as text. */
+async function saveListCopy(d: any[]) {
+  if (Date.now() - lastSaved < 120_000) return;
+  lastSaved = Date.now();
+  await x(`CREATE TABLE IF NOT EXISTS price_watch_list_copy (id int PRIMARY KEY, at timestamptz NOT NULL, data text NOT NULL)`);
+  await x(`INSERT INTO price_watch_list_copy (id, at, data) VALUES (1, now(), $1) ON CONFLICT (id) DO UPDATE SET at=now(), data=EXCLUDED.data`, JSON.stringify(d));
+}
+let copyTried = false;
+async function loadListCopy() {
+  if (copyTried) return;
+  copyTried = true;
+  const r = await q(`SELECT at, data FROM price_watch_list_copy WHERE id=1`).catch(() => []);
+  if (r[0] && !listCache) listCache = { at: new Date(r[0].at).getTime(), data: JSON.parse(r[0].data) };
+}
+/** Start-up: read the saved copy, then make a new one; afterwards keep it warm while in use. */
+export async function warmList() {
+  await loadListCopy().catch(() => undefined);
+  await rebuildList().catch(() => undefined);
+  setInterval(() => {
+    if (Date.now() - lastListAsk > KEEP_WARM_MS) return;
+    if (listCache && Date.now() - listCache.at < 45_000) return;
+    rebuildList().catch(() => undefined);
+  }, 60_000).unref?.();
 }
 
 async function buildItems() {
+  const t0 = Date.now();
+  try { return await buildItemsNow(); } finally { logger.info({ ms: Date.now() - t0 }, 'price-watch: list built'); }
+}
+async function buildItemsNow() {
   maybeSync().catch(() => undefined);   // the 30-minute catalogue sync runs beside, never in the way of the screen
   const items = await q(`
     SELECT i.*, p.ean, p."sellingPrice"::float AS "ourPrice",
@@ -267,8 +316,17 @@ async function buildItems() {
   const lastOf = (good: boolean) => q(`SELECT s.* FROM unnest($1::text[]) AS it(id) CROSS JOIN unnest($2::text[]) AS st(store)
       CROSS JOIN LATERAL (SELECT ${COLS} FROM price_snapshots ps WHERE ps."itemId"=it.id AND ps.store=st.store ${good ? `AND ps.status IN ('ok','suspect')` : ''}
                           ORDER BY ps."fetchedAt" DESC LIMIT 1) s`, ids, STORE_KEYS);
+  // Website prices: from the Shopify copy when there is one. A cold read of the whole catalogue
+  // (after a restart) takes several seconds; the list is not held up longer than 4 s for it —
+  // it is built without website prices and built again as soon as they arrive.
+  const webP = import('../shopify/sync.service').then(m => m.websiteListing([...new Set([...productsOf.values()].flat())], { stale: true })).catch(() => new Map<string, any>());
+  const webOrLater = Promise.race([webP, new Promise<null>(r => setTimeout(() => r(null), 4000))]).then(w => {
+    if (w) return w;
+    webP.then(() => { listDirty = true; rebuildList().catch(() => undefined); }).catch(() => undefined);
+    return new Map<string, any>();
+  });
   const [web, latest, good, links] = await Promise.all([
-    import('../shopify/sync.service').then(m => m.websiteListing([...new Set([...productsOf.values()].flat())], { stale: true })).catch(() => new Map<string, any>()),
+    webOrLater,
     lastOf(false), lastOf(true),
     q(`SELECT * FROM price_watch_links WHERE "itemId" = ANY($1::text[])`, ids),
   ]);
