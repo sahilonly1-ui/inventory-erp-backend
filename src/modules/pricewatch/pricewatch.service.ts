@@ -285,9 +285,11 @@ export async function warmList() {
 
 async function buildItems() {
   const t0 = Date.now();
-  try { return await buildItemsNow(); } finally { logger.info({ ms: Date.now() - t0 }, 'price-watch: list built'); }
+  try { return await buildItemsNow(); } finally { logger.info({ ms: Date.now() - t0, ...phase }, 'price-watch: list built'); }
 }
+const phase: Record<string, number> = {};
 async function buildItemsNow() {
+  const tStart = Date.now();
   maybeSync().catch(() => undefined);   // the 30-minute catalogue sync runs beside, never in the way of the screen
   const items = await q(`
     SELECT i.*, p.ean, p."sellingPrice"::float AS "ourPrice",
@@ -302,6 +304,7 @@ async function buildItemsNow() {
     LEFT JOIN spec_prices sp ON sp."productId"=i."productId"
     WHERE i.dismissed=false
     ORDER BY i.priority DESC, i.active DESC, i.name`);
+  const tItems = Date.now();
   const ids = items.map(i => i.id);
   if (!ids.length) return [];
 
@@ -325,10 +328,12 @@ async function buildItemsNow() {
     webP.then(() => { listDirty = true; rebuildList().catch(() => undefined); }).catch(() => undefined);
     return new Map<string, any>();
   });
+  const timed = (k: string, p: Promise<any>): Promise<any> => { const t = Date.now(); return p.then(v => { phase[k] = Date.now() - t; return v; }); };
+  phase.items = tItems - tStart;
   const [web, latest, good, links] = await Promise.all([
-    webOrLater,
-    lastOf(false), lastOf(true),
-    q(`SELECT * FROM price_watch_links WHERE "itemId" = ANY($1::text[])`, ids),
+    timed('web', webOrLater),
+    timed('latest', lastOf(false)), timed('good', lastOf(true)),
+    timed('links', q(`SELECT * FROM price_watch_links WHERE "itemId" = ANY($1::text[])`, ids)),
   ]);
   const byKey = (rows: any[]) => new Map<string, any>(rows.map(r => [`${r.itemId}|${r.store}`, r]));
   const latestOf = byKey(latest), goodOf = byKey(good), linkOf = byKey(links);
