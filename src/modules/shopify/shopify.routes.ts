@@ -53,6 +53,8 @@ router.put('/links/:productId', h(async (req, res) => {
   const variantId = String(req.body?.variantId ?? '');
   ok(res, await svc.link(req.params.productId, variantId, req.user?.id ?? null, req.body?.move === true));
 }));
+// The whole chain of one product: ERP → website item → Market Prices → price rule store → page → next price.
+router.get('/chain/:productId', h(async (req, res) => ok(res, await svc.chain(req.params.productId))));
 // Same phone under another ERP product (other EAN): add its stock to the website item.
 router.post('/links/:productId/extra', h(async (req, res) => ok(res, await svc.addExtra(req.params.productId, String(req.body?.variantId ?? ''), req.user?.id ?? null))));
 router.delete('/links/:productId/extra', h(async (req, res) => ok(res, await svc.removeExtra(req.params.productId))));

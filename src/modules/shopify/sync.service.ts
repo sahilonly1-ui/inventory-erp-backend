@@ -1182,3 +1182,80 @@ export async function tick() {
   await run({ dry: false, stock: s.stock, price: doPrice, trigger: 'schedule' });
   await x(`DELETE FROM shopify_sync_log WHERE "createdAt" < now() - interval '90 days'`);
 }
+
+// ── The whole chain of one ERP product ─────────────────────────────────────
+/**
+ * Everything that decides what the website shows for one ERP product, in order:
+ * ERP product (+ other EANs adding stock) → website item → Market Prices entry (the group of its
+ * colours) → the brand's price rule store → that store's page and its last reading → what the
+ * next sync does with the price. Each link can be changed from the Link products page.
+ */
+export async function chain(productId: string) {
+  const s = await requireShop();
+  const [p] = await q(`SELECT p.id, p.model, p.brand, p.ean, p."isDeleted", p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost,
+                              ${sellableStockSql('p')}::int AS stock, COALESCE(g."itemId", i.id) AS "itemId"
+                       FROM products p LEFT JOIN price_watch_group_products g ON g."productId"=p.id LEFT JOIN price_watch_items i ON i."productId"=p.id
+                       WHERE p.id=$1 LIMIT 1`, productId);
+  if (!p) throw new Error('ERP product not found');
+  const [l] = await q(`SELECT * FROM shopify_links WHERE "productId"=$1`, productId);
+  const [asExtra] = await q(`SELECT e."variantId", m.model AS "mainModel", m.id AS "mainId" FROM shopify_link_extras e
+                             LEFT JOIN shopify_links ml ON ml.shop=e.shop AND ml."variantId"=e."variantId" LEFT JOIN products m ON m.id=ml."productId" WHERE e."productId"=$1`, productId);
+  const variantId = l?.variantId ?? asExtra?.variantId ?? null;
+  const extras = variantId ? await q(`SELECT p.id, p.model, p.ean, (CASE WHEN p."isDeleted" THEN 0 ELSE ${sellableStockSql('p')} END)::int AS stock
+                                      FROM shopify_link_extras e JOIN products p ON p.id=e."productId" WHERE e.shop=$1 AND e."variantId"=$2`, s.shop, variantId) : [];
+  const [variants, base] = await Promise.all([loadVariants(s.shop, s.locationId), storefrontUrl(s.shop).catch(() => null)]);
+  const v = variantId ? variants.get(variantId) : null;
+  const store = s.shop.replace(/\.myshopify\.com$/, '');
+  const website = variantId ? {
+    variantId, name: v?.displayName ?? '(no longer on Shopify — link it again)', missing: !v,
+    price: v?.price ?? null, compareAt: v?.compareAt ?? null, available: v?.available ?? null, status: v?.status ?? null,
+    sku: v?.sku ?? null, barcode: v?.barcodes?.[0] ?? null,
+    adminUrl: v ? `https://admin.shopify.com/store/${store}/products/${v.shopifyProductId.split('/').pop()}/variants/${v.variantId.split('/').pop()}` : null,
+    websiteUrl: v && base && v.handle ? `${base}/products/${v.handle}?variant=${v.variantId.split('/').pop()}` : null,
+    linkedAt: l?.linkedAt ?? null, verified: !!l && l.verifiedVariantId === l.variantId,
+    syncStock: l?.syncStock ?? null, syncPrice: l?.syncPrice ?? null,
+  } : null;
+
+  // Market Prices entry: the group this product's colours share (made from the product name).
+  const item = p.itemId ? (await q(`SELECT i.id, i.name, i.active, i.dismissed FROM price_watch_items i WHERE i.id=$1`, p.itemId))[0] ?? null : null;
+  const members = item ? await q(`SELECT p.id, p.model, (p.id=$2) AS me FROM price_watch_group_products g JOIN products p ON p.id=g."productId" WHERE g."itemId"=$1 ORDER BY p.model`, item.id, productId) : [];
+  const [rule] = await q(`SELECT store, brand FROM shopify_price_rules WHERE "brandKey"=$1`, brandKey(p.brand));
+  const pages = item ? await q(`SELECT store, url, "notListed" FROM price_watch_links WHERE "itemId"=$1 ORDER BY store`, item.id) : [];
+  const [snap] = item && rule ? await q(`SELECT status, price::float AS price, mrp::float AS mrp, "inStock", title, "fetchedAt", url FROM price_snapshots
+                                         WHERE "itemId"=$1 AND store=$2 ORDER BY "fetchedAt" DESC LIMIT 1`, item.id, rule.store) : [];
+  const [hold] = await q(`SELECT "proposedPrice"::float AS price, status, reason FROM shopify_price_holds WHERE "productId"=$1`, productId);
+
+  // What the next sync does with the price — the same checks the sync makes.
+  let next: { action: string; text: string };
+  if (!l) next = { action: 'none', text: asExtra ? `This product only adds stock to the website item; its price follows ${asExtra.mainModel ?? 'the linked product'}.` : 'Not linked to the website — nothing is changed.' };
+  else if (p.isDeleted) next = { action: 'none', text: 'Deleted in the ERP — price left alone.' };
+  else if (!l.syncPrice) next = { action: 'none', text: 'Price sync is off for this product — the website price is left alone.' };
+  else if (!s.price) next = { action: 'none', text: 'Price sync is switched off in Settings.' };
+  else if (!rule) next = { action: 'none', text: `${p.brand || 'This brand'} has no price rule — the website price is left alone. Pick a store below.` };
+  else if (!item) next = { action: 'none', text: 'Not on Market Prices yet — no store price to follow.' };
+  else if (!v) next = { action: 'none', text: 'The website item is gone — link the product again.' };
+  else {
+    const other = snap ? otherVariant(p.model, snap.title) : null;
+    if (other) next = { action: 'skip', text: `The ${rule.store} page shows another variant (${other}) — fix the ${rule.store} page below.` };
+    else {
+      const d = decidePrice({
+        current: v.price, market: snap?.price ?? null, marketStatus: snap?.status ?? null,
+        marketAgeHours: snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : null, marketInStock: snap?.inStock ?? null,
+        mrp: p.mrp, cost: p.cost, maxChangePct: s.maxChangePct, maxAgeHours: s.maxAgeHours,
+      });
+      next = d.action === 'none' ? { action: 'none', text: `Website already at the ${rule.store} price.` }
+        : d.action === 'skip' ? { action: 'skip', text: `Left alone: ${d.reason}.` }
+        : d.action === 'hold' ? { action: 'hold', text: `Waits for your OK (Price approvals): ₹${Math.round(d.price!)} — ${d.reason}.` }
+        : { action: 'set', text: `Next sync sets the website to ₹${Math.round(d.price!)} (${d.reason}).` };
+    }
+  }
+  return {
+    erp: { id: p.id, model: p.model, brand: p.brand, ean: p.ean, mrp: p.mrp, cost: p.cost, stock: Number(p.stock), deleted: !!p.isDeleted },
+    asExtra: asExtra ? { variantId: asExtra.variantId, mainId: asExtra.mainId, mainModel: asExtra.mainModel } : null,
+    extras: extras.map(e => ({ id: e.id, model: e.model, ean: e.ean, stock: Number(e.stock) })),
+    websiteStockTarget: l ? websiteQuantity((p.isDeleted ? 0 : Number(p.stock)) + extras.reduce((n, e) => n + Number(e.stock), 0), 0) : null,
+    website, item: item ? { ...item, members } : null,
+    rule: rule ? { store: rule.store } : null, stores: STORE_KEYS,
+    pages, reading: snap ?? null, hold: hold ?? null, next, maxAgeHours: s.maxAgeHours,
+  };
+}

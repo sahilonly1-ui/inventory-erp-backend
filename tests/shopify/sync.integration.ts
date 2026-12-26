@@ -344,6 +344,11 @@ const V = (n: number, avail: number, price: number, vendor = 'Samsung') => ({ id
   try { await addAsVariant('G8C2', 'gid://shopify/Product/67', 'u1'); } catch (e: any) { clashErr = e.message; }
   check('size + colour already on the website → refused, says to link it or add the stock', /already on the website: link it with Choose… \(or add this product’s stock to it\)/.test(clashErr), true);
 
+  console.log('\nThe chain of one product:\n');
+  const ch = await svc.chain('G12C');
+  check('chain: ERP → website item → no price rule for the brand (price left alone)', [ch.erp.model, !!ch.website?.variantId, ch.rule, /no price rule/.test(ch.next.text)], ['Moto G67 Power 5G 12/256GB (Pantone Cilantro)', true, null, true]);
+  const ch2 = await svc.chain('A');
+  check('chain: Market Prices entry, rule store and what the next sync does', [!!ch2.item, ch2.rule?.store, typeof ch2.next.text], [true, 'flipkart', 'string']);
   console.log(failures ? `\n${failures} FAILED\n` : '\nAll passed\n');
   await pool.end();
   process.exit(failures ? 1 : 0);
