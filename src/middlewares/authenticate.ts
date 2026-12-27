@@ -1,12 +1,17 @@
 import { asyncHandler } from '../common/asyncHandler';
-import { UnauthorizedError } from '../common/errors';
+import { AppError, UnauthorizedError } from '../common/errors';
+import { securityState, setupPending } from '../modules/auth/security.service';
 import { verifyAccessToken } from '../utils/jwt.util';
 import { prisma } from '../config/prisma';
 
 // Verifies the access token and loads the user's live roles + permissions.
 // Permissions are resolved from the DB (not the JWT) so revocations take effect
 // immediately rather than waiting for token expiry.
-const userCache = new Map<string, { at: number; id: string; email: string; roles: string[]; permissions: Set<string> }>();
+const userCache = new Map<string, { at: number; id: string; email: string; roles: string[]; permissions: Set<string>; blocked: boolean }>();
+// Only signing in and setting up may be reached before the required set-up is done.
+const mustSetUp = (blocked: boolean, baseUrl: string) => {
+  if (blocked && !baseUrl.endsWith('/auth')) throw new AppError('Finish setting up your sign-in first: open the ERP again and follow the steps', 403, 'SETUP_NEEDED');
+};
 /** Drop cached access (call after changing a user's roles). */
 export const forgetUserAccess = (id?: string) => { if (id) userCache.delete(id); else userCache.clear(); };
 
@@ -28,6 +33,7 @@ export const authenticate = asyncHandler(async (req, _res, next) => {
   // takes effect within half a minute.
   const hit = userCache.get(payload.sub);
   if (hit && hit.at > Date.now() - 30_000) {
+    mustSetUp(hit.blocked, req.baseUrl);
     req.user = { id: hit.id, email: hit.email, roles: hit.roles, permissions: hit.permissions };
     return next();
   }
@@ -44,7 +50,9 @@ export const authenticate = asyncHandler(async (req, _res, next) => {
     for (const perm of role.permissions) permissions.add(perm.code);
   }
 
-  userCache.set(user.id, { at: Date.now(), id: user.id, email: user.email, roles, permissions });
+  const blocked = setupPending(await securityState(user.id));
+  userCache.set(user.id, { at: Date.now(), id: user.id, email: user.email, roles, permissions, blocked });
+  mustSetUp(blocked, req.baseUrl);
   req.user = { id: user.id, email: user.email, roles, permissions };
   next();
 });

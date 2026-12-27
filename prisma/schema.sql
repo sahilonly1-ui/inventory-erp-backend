@@ -900,3 +900,23 @@ CREATE TABLE IF NOT EXISTS amazon_shipments (
   "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS amazon_shipments_time ON amazon_shipments("createdAt" DESC);
+
+-- Sign-in security: one row per person with their authenticator app and the date
+-- their password was last chosen under the 12-character rule. The secret is stored
+-- encrypted and recovery codes only as hashes.
+CREATE TABLE IF NOT EXISTS user_security (
+  "userId" TEXT PRIMARY KEY,
+  "totpSecret" TEXT,
+  "pendingSecret" TEXT,
+  "mfaEnabledAt" TIMESTAMPTZ,
+  "lastStep" BIGINT NOT NULL DEFAULT 0,
+  "recoveryCodes" JSONB NOT NULL DEFAULT '[]',
+  "failedCodes" INTEGER NOT NULL DEFAULT 0,
+  "lockedUntil" TIMESTAMPTZ,
+  "passwordChangedAt" TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS security_settings (
+  key TEXT PRIMARY KEY,
+  value JSONB NOT NULL,
+  "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);

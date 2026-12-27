@@ -1,8 +1,9 @@
 import { z } from 'zod';
+import { newPassword } from '../auth/password.policy';
 
 export const createUserSchema = z.object({
   email: z.string().email().toLowerCase(),
-  password: z.string().min(8).max(128),
+  password: newPassword,
   fullName: z.string().min(2).max(120),
   roleIds: z.array(z.string().uuid()).default([]),
 });
@@ -12,7 +13,7 @@ export const updateUserSchema = z
     fullName: z.string().min(2).max(120).optional(),
     isActive: z.boolean().optional(),
     // Reset Password on the Users page. Without this line zod dropped the field.
-    password: z.string().min(8, 'Password must be at least 8 characters').max(128).optional(),
+    password: newPassword.optional(),
   })
   .refine((v) => Object.keys(v).length > 0, { message: 'No fields to update' });
 

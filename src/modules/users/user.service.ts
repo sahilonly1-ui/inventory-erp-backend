@@ -2,6 +2,7 @@ import { prisma } from '../../config/prisma';
 import { ForbiddenError, ConflictError, NotFoundError } from '../../common/errors';
 import { writeAudit } from '../../common/audit.service';
 import { hashPassword } from '../../utils/password.util';
+import { passwordWasSet } from '../auth/security.service';
 import { userRepository } from './user.repository';
 import { PaginatedUsers } from './user.dto';
 import { CreateUserInput, UpdateUserInput, ListUsersInput } from './user.validator';
@@ -75,7 +76,7 @@ export const userService = {
     if (password && !actorIsAdmin) throw new ForbiddenError('Only an administrator can reset a password');
     const passwordHash = password ? await hashPassword(password) : undefined; // outside the transaction, it is slow
 
-    return prisma.$transaction(async (tx) => {
+    const saved = await prisma.$transaction(async (tx) => {
       const updated = await tx.user.update({
         where: { id },
         data: { ...fields, ...(passwordHash ? { passwordHash } : {}), updatedBy: actorId },
@@ -96,6 +97,8 @@ export const userService = {
       }
       return toListItem(updated);
     });
+    if (password) await passwordWasSet(id, id === actorId);
+    return saved;
   },
 
   async assignRoles(id: string, roleIds: string[], actorId: string, ip: string | null) {

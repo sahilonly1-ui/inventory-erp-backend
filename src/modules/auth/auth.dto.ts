@@ -9,6 +9,7 @@ export interface AuthUserView {
   fullName: string;
   roles: string[];
   permissions: string[];
+  security: { required: boolean; twoStep: boolean; passwordOk: boolean };
 }
 
 export interface TokenPair {

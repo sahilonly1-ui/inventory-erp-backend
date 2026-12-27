@@ -7,6 +7,7 @@ import { writeAudit } from '../../common/audit.service';
 import { hashPassword, verifyPassword, dummyVerify } from '../../utils/password.util';
 import { signAccessToken } from '../../utils/jwt.util';
 import { generateOpaqueToken, hashToken } from '../../utils/token.util';
+import { endSessions, newSession, passwordWasSet, secondStep, securityState } from './security.service';
 import { authRepository } from './auth.repository';
 import { LoginResult, RequestContext, TokenPair, AuthUserView } from './auth.dto';
 
@@ -14,7 +15,7 @@ const refreshExpiry = () => new Date(Date.now() + REFRESH_TOKEN_TTL_DAYS * 86_40
 const resetExpiry = () => new Date(Date.now() + env.PASSWORD_RESET_TTL_MIN * 60_000);
 
 export const authService = {
-  async login(email: string, password: string, ctx: RequestContext): Promise<LoginResult> {
+  async login(email: string, password: string, ctx: RequestContext, code?: string): Promise<LoginResult> {
     const user = await authRepository.findActiveUserByEmail(email);
 
     // Always run a verify to keep timing constant for unknown users.
@@ -25,28 +26,23 @@ export const authService = {
       await dummyVerify(password); // keep timing constant for unknown users
     }
 
-    await authRepository.createLoginAudit({
-      userId: user?.id ?? null,
-      email,
-      success: Boolean(valid),
-      ipAddress: ctx.ip,
-      userAgent: ctx.userAgent,
+    const audit = (success: boolean) => authRepository.createLoginAudit({
+      userId: user?.id ?? null, email, success, ipAddress: ctx.ip, userAgent: ctx.userAgent,
     });
 
-    if (!user || !valid) throw new UnauthorizedError('Invalid credentials');
+    if (!user || !valid) { await audit(false); throw new UnauthorizedError('Invalid credentials'); }
 
-    const { token, tokenHash } = generateOpaqueToken();
-    await prisma.$transaction(async (tx) => {
-      await tx.refreshToken.create({
-        data: { userId: user.id, tokenHash, expiresAt: refreshExpiry() },
-      });
-      await tx.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
-    });
+    // Asking for the code is not a failed sign-in, a wrong code is.
+    try { await secondStep(user.id, code); }
+    catch (e: any) { if (e?.code !== 'CODE_NEEDED') await audit(false); throw e; }
+    await audit(true);
+
+    const tokens = await newSession(user);
+    await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
 
     return {
       user: { id: user.id, email: user.email, fullName: user.fullName },
-      accessToken: signAccessToken({ sub: user.id, email: user.email }),
-      refreshToken: token,
+      ...tokens,
     };
   },
 
@@ -122,7 +118,7 @@ export const authService = {
     const passwordHash = await hashPassword(newPassword); // hash outside tx (CPU heavy)
     const tokenHash = hashToken(rawToken);
 
-    await prisma.$transaction(async (tx) => {
+    const userId = await prisma.$transaction(async (tx) => {
       const rec = await tx.passwordResetToken.findUnique({ where: { tokenHash } });
       if (!rec || rec.usedAt || rec.expiresAt < new Date()) {
         throw new BadRequestError('Invalid or expired reset token');
@@ -140,14 +136,17 @@ export const authService = {
         entityId: rec.userId,
         newValue: { event: 'PASSWORD_RESET' },
       });
+      return rec.userId;
     });
+    await passwordWasSet(userId, true);
   },
 
-  async changePassword(userId: string, current: string, next: string): Promise<void> {
+  async changePassword(userId: string, current: string, next: string): Promise<TokenPair> {
     const user = await prisma.user.findFirstOrThrow({ where: { id: userId, isDeleted: false } });
     if (!(await verifyPassword(user.passwordHash, current))) {
       throw new BadRequestError('Current password is incorrect');
     }
+    if (current === next) throw new BadRequestError('Choose a password different from the current one');
     const passwordHash = await hashPassword(next);
     await prisma.$transaction(async (tx) => {
       await tx.user.update({ where: { id: userId }, data: { passwordHash } });
@@ -163,6 +162,9 @@ export const authService = {
         newValue: { event: 'PASSWORD_CHANGE' },
       });
     });
+    await passwordWasSet(userId, true);
+    await endSessions(userId);
+    return newSession(user);   // this browser stays signed in, every other one does not
   },
 
   async me(userId: string): Promise<AuthUserView> {
@@ -180,6 +182,7 @@ export const authService = {
       fullName: user.fullName,
       roles,
       permissions: [...permissions],
+      security: await securityState(user.id),
     };
   },
 };

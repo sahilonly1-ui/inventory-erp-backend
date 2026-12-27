@@ -1,3 +1,4 @@
+import { emergencyReset } from './modules/auth/security.service';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -91,6 +92,7 @@ async function bootstrap() {
     new Promise(r => setTimeout(() => { logger.warn('Schema migration still running after 60s — starting server anyway'); r(null); }, 60_000)),
   ]);
 
+  await emergencyReset().catch(e => logger.warn({ msg: e?.message }, 'MFA_RESET_EMAIL could not be handled'));
   const app = createApp();
   const server = http.createServer(app);
 

@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const db = vi.hoisted(() => ({ update: vi.fn(), revoke: vi.fn(), audit: vi.fn() }));
 vi.mock('../config/prisma', () => {
   const tx = { user: { update: db.update }, refreshToken: { updateMany: db.revoke }, auditLog: { create: db.audit } };
-  return { prisma: { $transaction: (fn: any) => fn(tx), user: { findFirst: async () => ({ id: 'u1', fullName: 'A', isActive: true, roles: [] }) } } };
+  return { prisma: { $executeRawUnsafe: async () => 1, $queryRawUnsafe: async () => [], $transaction: (fn: any) => fn(tx), user: { findFirst: async () => ({ id: 'u1', fullName: 'A', isActive: true, roles: [] }) } } };
 });
 import { userService } from '../modules/users/user.service';
 import { updateUserSchema } from '../modules/users/user.validator';
@@ -14,7 +14,7 @@ describe('Reset Password on the Users page', () => {
     vi.clearAllMocks();
     db.update.mockResolvedValue({ id: 'u1', email: 'a@b.c', fullName: 'A', isActive: true, createdAt: new Date(), roles: [] });
   });
-  const body = { password: 'a-new-pass-123' };
+  const body = { password: 'a-new-pass-123!' };
 
   it('accepts a password and refuses a short one or an empty request', () => {
     expect(updateUserSchema.parse(body)).toEqual(body);
