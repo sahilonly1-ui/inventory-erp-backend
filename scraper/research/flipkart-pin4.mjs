@@ -8,16 +8,19 @@ const before = (await context.cookies('https://www.flipkart.com')).map(c => c.na
 let first = true;
 for (const it of LIST) {
   const page = await context.newPage();
+  let xua = null;
+  page.on('request', r => { const h = r.headers()['x-user-agent']; if (h && /rome\.api/.test(r.url())) xua = h; });
   await page.goto(it.url, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForTimeout(6000);
   if (first) {
     first = false;
-    const r = await page.evaluate(async () => {
+    P('xua', xua);
+    const r = await page.evaluate(async xua => {
       const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', { method: 'POST', credentials: 'include',
-        headers: { 'Content-Type': 'application/json', 'X-User-Agent': navigator.userAgent + ' FKUA/website/42/website/Desktop' },
+        headers: { 'Content-Type': 'application/json', 'X-User-Agent': xua || (navigator.userAgent + ' FKUA/website/42/website/Desktop') },
         body: JSON.stringify({ pageUri: location.pathname + location.search, locationContext: { pincode: '160022' }, isReloadRequest: true }) });
       return res.status;
-    }).catch(e => 'ERR ' + e.message);
+    }, xua).catch(e => 'ERR ' + e.message);
     P('set', r);
     const after = (await context.cookies('https://www.flipkart.com')).map(c => c.name + '=' + String(c.value).slice(0, 20));
     P('cookie-diff', after.filter(c => !before.includes(c)));
