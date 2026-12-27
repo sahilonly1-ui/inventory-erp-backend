@@ -1,5 +1,4 @@
 -- Seed: permissions, roles, admin user
--- Password hash for "Harbans@1073" (argon2id)
 
 -- Permissions
 INSERT INTO permissions (id, code, description) VALUES
@@ -58,8 +57,7 @@ WHERE r.name='STAFF' AND p.code IN (
 )
 ON CONFLICT DO NOTHING;
 
--- Admin user (harbans22@gmail.com / Harbans@1073)
--- This argon2id hash was generated from the password "Harbans@1073"
+-- Admin user (placeholder hash: cannot be signed in with; prisma/seed-pg.mjs makes the real one)
 INSERT INTO users (id, email, "passwordHash", "fullName", "isActive")
 VALUES (
   gen_random_uuid()::text,

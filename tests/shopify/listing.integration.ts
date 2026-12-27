@@ -5,7 +5,7 @@
  */
 process.env.DATABASE_URL = 'postgresql://postgres@localhost:55432/postgres';
 process.env.JWT_ACCESS_SECRET = 'x'.repeat(40); process.env.JWT_REFRESH_SECRET = 'y'.repeat(40);
-process.env.NODE_ENV = 'production'; process.env.SHOPIFY_API_SECRET = 'test-secret-0123456789'; process.env.SHOPIFY_API_KEY = 'k';
+process.env.PRICE_WATCH_AMAZON = 'on'; process.env.NODE_ENV = 'production'; process.env.SHOPIFY_API_SECRET = 'test-secret-0123456789'; process.env.SHOPIFY_API_KEY = 'k';
 const B = require('path').join(__dirname, '..', '..');
 const { Pool } = require(B + '/node_modules/pg');
 const pool = new Pool({ host: '/tmp/pg', port: 55432, user: 'postgres', database: 'postgres' });

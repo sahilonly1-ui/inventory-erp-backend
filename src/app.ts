@@ -41,17 +41,6 @@ export function createApp(): Application {
   app.use(globalLimiter);
   app.use('/api/v1', apiRoutes);
 
-  // ── One-time DB setup endpoint ──────────────────────────────────────────────
-  app.get('/db-setup', async (_req, res) => {
-    try {
-      const { ensureSchema } = require('./server') as typeof import('./server');
-      await ensureSchema();
-      return res.json({ ok: true, message: 'Schema migration ran — check server logs for the applied/skipped/error counts.' });
-    } catch (e: any) {
-      return res.json({ ok: false, error: e?.message || String(e) });
-    }
-  });
-
   // Shopify app install (OAuth) — token stored encrypted, never logged.
   app.use(oauthRouter);
 

@@ -11,6 +11,7 @@
  * and at least one photo. A listing is never created twice for the same entry
  * (tag erp:<itemId> is looked up before creating).
  */
+import { storePaused } from '../pricewatch/stores';
 import crypto from 'crypto';
 import { prisma } from '../../config/prisma';
 import { logger } from '../../config/logger';
@@ -57,6 +58,7 @@ async function familyLinks(fk: string, brand: string, preferItemIds: string[], r
   const rank = (st: string) => (st === ruleStore ? -1 : STORE_ORDER.indexOf(st) < 0 ? 99 : STORE_ORDER.indexOf(st));
   const seen = new Set<string>();
   return links
+    .filter(l => !storePaused(l.store))
     .sort((a, b) => rank(a.store) - rank(b.store) || Number(!preferItemIds.includes(a.itemId)) - Number(!preferItemIds.includes(b.itemId)))
     .filter(l => !seen.has(l.url) && seen.add(l.url));
 }
@@ -171,6 +173,8 @@ export async function botJobs(limit = 5) {
                          AND (error ILIKE 'no product photos%' OR error ILIKE '%page could not be read%' OR error ILIKE 'store page blocked%' OR error ILIKE '%timed out%' OR error ILIKE '%variants — more than one model%')
                          LIMIT 20`);
   for (const j of older) await tryNextStore(j, j.error);
+  // Jobs waiting on a store that is switched off go on to the next store's page.
+  for (const j of (await q(`SELECT * FROM shopify_listing_jobs WHERE status='queued'`)).filter(j => storePaused(j.store))) await tryNextStore(j, 'this store is switched off');
   const rows = await q(`UPDATE shopify_listing_jobs j SET status='scraping', "leasedAt"=now(), attempts=attempts+1, "updatedAt"=now()
                         FROM (SELECT id FROM shopify_listing_jobs
                               WHERE (status='queued' OR (status='scraping' AND "leasedAt" < now() - interval '15 minutes')) AND attempts < 4

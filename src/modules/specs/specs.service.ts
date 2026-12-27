@@ -86,7 +86,7 @@ function specPrompt(title: string, categoryName: string, fields: SpecField[], ex
     `Find the official specifications of this product sold in India: "${title}" (category: ${categoryName}).`,
     extra,
     `Use only authentic sources: the manufacturer's official website first, then GSMArena, 91mobiles, Smartprix,`,
-    `or the official Amazon.in / Flipkart listing. Match the exact model and the RAM/storage variant in the name.`,
+    `or the official Flipkart listing. Match the exact model and the RAM/storage variant in the name.`,
     `Do not guess. If you cannot confirm the exact model, set "found": false.`,
     `Write each value briefly (one line, the key facts a salesman tells a customer), e.g. display: `,
     `"6.7\\" HD+ LCD, 90Hz", battery: "5000 mAh, 25W fast charging", os: "Android 15, One UI 7 — 6 OS updates".`,

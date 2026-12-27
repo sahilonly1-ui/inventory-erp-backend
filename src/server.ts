@@ -24,33 +24,18 @@ export async function ensureSchema() {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { Client } = require('pg') as typeof import('pg');
 
-  const PROJECT = 'xukbgkwagjtzxoobcyuk';
-
-  const dbUrl = process.env.DATABASE_URL || process.env.DIRECT_URL ||
-    `postgresql://postgres:Harbans_1073@db.${PROJECT}.supabase.co:5432/postgres`;
-
-  const parsed = (() => {
-    try {
-      const u = new URL(dbUrl);
-      return { host: u.hostname, port: parseInt(u.port||'5432'), user: u.username, password: u.password, database: u.pathname.slice(1) };
-    } catch { return null; }
-  })();
-
-  const configs = [
-    ...(parsed ? [{ ...parsed, ssl:{rejectUnauthorized:false} }] : []),
-    { host:`db.${PROJECT}.supabase.co`, port:5432, user:'postgres', password:'Harbans_1073', database:'postgres', ssl:{rejectUnauthorized:false} },
-    { host:'aws-1-ap-northeast-1.pooler.supabase.com', port:5432, user:`postgres.${PROJECT}`, password:'Harbans_1073', database:'postgres', ssl:{rejectUnauthorized:false} },
-    { host:'aws-1-ap-northeast-1.pooler.supabase.com', port:6543, user:`postgres.${PROJECT}`, password:'Harbans_1073', database:'postgres', ssl:{rejectUnauthorized:false} },
-  ];
-
-  let client: InstanceType<typeof Client> | null = null;
-  for (const cfg of configs) {
-    const c = new Client({ ...cfg, connectionTimeoutMillis: 10_000, statement_timeout: 30_000, query_timeout: 35_000 });
-    try { await c.connect(); client = c; logger.info(`Schema migration: connected via ${cfg.host}:${cfg.port}`); break; }
-    catch (e) { try { await c.end(); } catch {} }
-  }
-
-  if (!client) { logger.warn('Schema migration: could not connect — skipping'); return; }
+  // The database address and password come only from DATABASE_URL (set on Render).
+  let u: URL;
+  try { u = new URL(process.env.DATABASE_URL ?? ''); }
+  catch { logger.warn('Schema migration: DATABASE_URL is missing or not a valid address — skipping'); return; }
+  const local = ['localhost', '127.0.0.1'].includes(u.hostname);
+  const client = new Client({
+    host: u.hostname, port: parseInt(u.port || '5432'), user: decodeURIComponent(u.username), password: decodeURIComponent(u.password),
+    database: u.pathname.slice(1) || 'postgres', ssl: local ? false : { rejectUnauthorized: false },
+    connectionTimeoutMillis: 10_000, statement_timeout: 30_000, query_timeout: 35_000,
+  });
+  try { await client.connect(); }
+  catch (e: any) { logger.warn({ err: e?.message }, 'Schema migration: could not connect — skipping'); try { await client.end(); } catch { /* never opened */ } return; }
 
   // Find schema.sql regardless of ts-node vs compiled dist, and regardless
   // of the process's working directory.
