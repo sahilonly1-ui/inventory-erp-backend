@@ -163,14 +163,20 @@ async function flipkartPincode(page) {
     const unset = await page.evaluate(() => /location not set/i.test(document.body?.innerText || '')).catch(() => false);
     if (!unset) return false;
   }
-  const status = await page.evaluate(async pin => {
+  // Flipkart's API answers 406 until the page's own scripts have set up the visitor session:
+  // wait a little and try a few times.
+  let status = 0;
+  for (let k = 0; k < 4 && status !== 200; k++) {
+    await sleep(k === 0 ? 2500 : 2000);
+    status = await page.evaluate(async pin => {
     const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', {
       method: 'POST', credentials: 'include',
       headers: { 'Content-Type': 'application/json', 'X-User-Agent': navigator.userAgent + ' FKUA/website/42/website/Desktop' },
       body: JSON.stringify({ pageUri: location.pathname + location.search, locationContext: { pincode: pin }, isReloadRequest: true }),
     });
     return res.status;
-  }, PIN).catch(() => 0);
+    }, PIN).catch(() => 0);
+  }
   if (status !== 200) { console.log(`  flipkart: could not set pincode ${PIN} (status ${status})`); return false; }
   fkPinSet.add(ctx);
   await page.reload({ waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
