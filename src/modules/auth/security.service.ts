@@ -43,7 +43,7 @@ const open = (sealed: string | null): string | null => {
     const b = Buffer.from(sealed, 'base64'); const d = crypto.createDecipheriv('aes-256-gcm', key(), b.subarray(0, 12));
     d.setAuthTag(b.subarray(12, 28));
     return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8');
-  } catch { return null; }   // the server key was changed: recovery codes still work
+  } catch { return null; }   // the server key was changed
 };
 
 const row = async (userId: string) => (await q(`SELECT * FROM user_security WHERE "userId"=$1`, userId))[0] ?? null;
@@ -97,6 +97,9 @@ async function useCode(userId: string, r: any, code: string): Promise<void> {
 export async function secondStep(userId: string, code?: string): Promise<void> {
   const r = await row(userId);
   if (!r?.mfaEnabledAt) return;
+  // JWT_REFRESH_SECRET was changed on the server (only its owner can do that), so no app code can be
+  // checked any more. Start over with two-step sign-in instead of locking everyone out.
+  if (open(r.totpSecret) === null) { await clearTwoStep(userId); logger.warn({ userId }, 'Two-step sign-in cleared: the server key was changed'); return; }
   if (!code?.trim()) throw new AppError('Enter the 6-digit code from your authenticator app', 401, 'CODE_NEEDED');
   await useCode(userId, r, code);
 }

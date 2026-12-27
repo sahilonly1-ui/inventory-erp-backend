@@ -63,7 +63,7 @@ const ok = (name: string, cond: unknown) => { if (!cond) fails++; console.log(`$
   const ch = await call('POST', '/auth/change-password', { currentPassword: 'oldpass1', newPassword: 'GoodPassword12!' }, at);
   ok('a strong one is saved and this browser stays signed in', ch.s === 200 && ch.d.accessToken && (await call('POST', '/auth/refresh', { refreshToken: ch.d.refreshToken })).s === 200);
   ok('not again within a day', /less than a day/.test((await call('POST', '/auth/change-password', { currentPassword: 'GoodPassword12!', newPassword: 'OtherWord1234!' }, ch.d.accessToken)).msg));
-  await rows(`UPDATE user_security SET "passwordChangedAt"=now() - interval '2 days'`);
+  await rows(`UPDATE user_security SET "passwordChangedAt"=now() - interval '2 days' WHERE "userId"=$1`, adminId);
   ok('nor one used before', /last 10/.test((await call('POST', '/auth/change-password', { currentPassword: 'GoodPassword12!', newPassword: 'GoodPassword12!' }, ch.d.accessToken)).msg));
   ok('nor one with the own name', /name/.test((await call('POST', '/auth/change-password', { currentPassword: 'GoodPassword12!', newPassword: 'Admin-Word-1234!' }, ch.d.accessToken)).msg));
   for (let i = 1; i <= 11; i++) await security.passwordWasSet(adminId, true, await hashPassword(`Earlier-${i}-Word!`));
@@ -124,6 +124,11 @@ const ok = (name: string, cond: unknown) => { if (!cond) fails++; console.log(`$
   ok('one set by an administrator must be replaced', (await call('GET', '/products', undefined, c2.d.accessToken)).code === 'SETUP_NEEDED');
   ok('admin cannot clear their own that way', (await call('DELETE', `/auth/two-step/${adminId}`, undefined, at)).s === 400);
   ok('admin helps with a lost phone', (await call('DELETE', `/auth/two-step/${staffId}`, undefined, at)).s === 200 && (await login('staff@sec.test', 'ShopFloor-99#x')).s === 200 && (await call('POST', '/auth/refresh', { refreshToken: c2.d.refreshToken })).s === 401);
+  const keep = (await rows(`SELECT "totpSecret" t FROM user_security WHERE "userId"=$1`, adminId))[0].t;
+  ok('two-step is still asked before the key change', (await login('admin@sec.test', 'GoodPassword12!')).code === 'CODE_NEEDED');
+  await rows(`UPDATE user_security SET "totpSecret"='AAAA' || substr("totpSecret", 5) WHERE "userId"=$1`, adminId);
+  ok('after a server key change people start over instead of being locked out', (await login('admin@sec.test', 'GoodPassword12!')).s === 200 && !(await security.securityState(adminId)).twoStep);
+  await rows(`UPDATE user_security SET "totpSecret"=$2, "mfaEnabledAt"=now() WHERE "userId"=$1`, adminId, keep);
   process.env.MFA_RESET_EMAIL = 'Admin@sec.test'; await security.emergencyReset();
   ok('the emergency way back in works', (await login('admin@sec.test', 'GoodPassword12!')).s === 200);
   ok('audit log has the events and no secrets', audits.some(x => x.newValue.event === 'TWO_STEP_ON') && !JSON.stringify(audits).includes(s1.d.secret) && !JSON.stringify(audits).includes('Password12'));
