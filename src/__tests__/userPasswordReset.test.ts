@@ -5,6 +5,7 @@ vi.mock('../config/prisma', () => {
   const tx = { user: { update: db.update }, refreshToken: { updateMany: db.revoke }, auditLog: { create: db.audit } };
   return { prisma: { $executeRawUnsafe: async () => 1, $queryRawUnsafe: async () => [], $transaction: (fn: any) => fn(tx), user: { findFirst: async () => ({ id: 'u1', fullName: 'A', isActive: true, roles: [] }) } } };
 });
+vi.mock('../config/logger', () => ({ logger: { warn: () => {}, info: () => {}, error: () => {} } }));
 import { userService } from '../modules/users/user.service';
 import { updateUserSchema } from '../modules/users/user.validator';
 import { verifyPassword } from '../utils/password.util';
