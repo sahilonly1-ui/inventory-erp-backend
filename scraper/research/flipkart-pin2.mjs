@@ -20,7 +20,7 @@ const snip = async page => page.evaluate(() => {
 }).catch(e => 'ERR ' + e.message);
 const buttons = page => page.evaluate(() => [...new Set([...document.querySelectorAll('button,a,div,span')]
   .filter(e => e.childElementCount <= 1 && e.offsetParent && (e.textContent || '').trim().length > 1 && (e.textContent || '').trim().length < 40 && !/imagery|BESbswy/i.test(e.textContent))
-  .map(e => (e.textContent || '').trim()))].slice(0, 50)));
+  .map(e => (e.textContent || '').trim()))].slice(0, 50));
 for (const it of LIST) {
   const page = await context.newPage();
   await page.goto(it.url, { waitUntil: 'domcontentloaded', timeout: 60000 });
