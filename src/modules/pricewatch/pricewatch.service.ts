@@ -81,6 +81,7 @@ export async function saveSettings(patch: Partial<Settings>): Promise<Settings> 
      ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,"updatedAt"=now()`,
     JSON.stringify(next),
   );
+  notWatchedMemo = null; notWatchedCatMemo = null;   // the "not watched" lists follow the new settings at once
   return next;
 }
 
@@ -969,6 +970,35 @@ export async function notWatchedBrands(): Promise<{ brand: string; products: num
   return rows;
 }
 
+/** In-stock products that no watch item covers because their category is not on the list:
+ *  category, how many products, and a few of their names — shown on Market Prices with a
+ *  one-tap "Watch" so an Air Purifier in stock is never silently left out. */
+export async function notWatchedCategories(): Promise<{ category: string; products: number; examples: string[] }[]> {
+  const s = await getSettings();
+  if (!s.autoSyncInStock || !s.autoSyncCategories.length) return [];
+  return q<{ category: string; products: number; examples: string[] }>(
+    `SELECT COALESCE(NULLIF(c.name, ''), 'No category') AS category, COUNT(*)::int AS products,
+            (array_agg(p.model ORDER BY ${sellableStockSql('p')} DESC))[1:4] AS examples
+     FROM products p LEFT JOIN product_categories c ON c.id=p."categoryId"
+     WHERE p."isDeleted"=false
+       AND NOT (lower(COALESCE(c.name, '')) = ANY($1::text[]))
+       AND (cardinality($2::text[])=0 OR lower(p.brand) = ANY($2::text[]))
+       AND ${sellableStockSql('p')} > 0
+       AND NOT EXISTS (SELECT 1 FROM price_watch_group_products g JOIN price_watch_items i ON i.id=g."itemId" WHERE g."productId"=p.id AND NOT i.dismissed)
+       AND NOT EXISTS (SELECT 1 FROM price_watch_items i WHERE i."productId"=p.id AND NOT i.dismissed)
+     GROUP BY 1 ORDER BY COUNT(*) DESC, 1`,
+    s.autoSyncCategories.map(c => c.toLowerCase()), s.autoSyncBrands.map(b => b.toLowerCase()));
+}
+let notWatchedCatMemo: { at: number; data: { category: string; products: number; examples: string[] }[] } | null = null;
+let notWatchedCatInflight: Promise<{ category: string; products: number; examples: string[] }[]> | null = null;
+async function notWatchedCatCached() {
+  if (notWatchedCatMemo && Date.now() - notWatchedCatMemo.at < 10 * 60_000) return notWatchedCatMemo.data;
+  notWatchedCatInflight ??= notWatchedCategories().then(d => { notWatchedCatMemo = { at: Date.now(), data: d }; return d; })
+    .catch(e => { console.error('[pricewatch] notWatchedCategories', e?.message); return notWatchedCatMemo?.data ?? []; })
+    .finally(() => { notWatchedCatInflight = null; });
+  return notWatchedCatMemo ? notWatchedCatMemo.data : notWatchedCatInflight;
+}
+
 export async function status() {
   const [r] = await q(`SELECT
       (SELECT value->>'at' FROM price_watch_settings WHERE key='lastAgentRun') AS "lastAgentRun",
@@ -976,7 +1006,8 @@ export async function status() {
       ${localWorkerOnline() ? 'true' : 'false'} AS "localOnline",
       ${localSeen ? `'${new Date(localSeen).toISOString()}'` : 'NULL'} AS "localSeen",
       (SELECT COUNT(*)::int FROM price_watch_items WHERE requested AND active AND NOT dismissed) AS requested`);
-  return { ...r, notWatchedBrands: await notWatchedCached() };
+  const [brands, cats] = await Promise.all([notWatchedCached(), notWatchedCatCached()]);
+  return { ...r, notWatchedBrands: brands, notWatchedCategories: cats };
 }
 
 // ── Housekeeping (sync with stock, prune old snapshots) ─────────────────────
