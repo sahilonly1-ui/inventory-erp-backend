@@ -25,7 +25,7 @@ require.cache[pp] = { id: pp, filename: pp, loaded: true, exports: { prisma: db 
 
 const express = require('express');
 const { codeAt, stepNow, matchingStep } = require(B + '/src/utils/totp.util');
-const { hashPassword } = require(B + '/src/utils/password.util');
+const { hashPassword, verifyPassword } = require(B + '/src/utils/password.util');
 const { authenticate, forgetUserAccess } = require(B + '/src/middlewares/authenticate');
 const security = require(B + '/src/modules/auth/security.service');
 let fails = 0;
@@ -57,11 +57,23 @@ const ok = (name: string, cond: unknown) => { if (!cond) fails++; console.log(`$
   const st = await login('staff@sec.test', 'staffpass1');
   ok('staff cannot see or change the switch', (await call('GET', '/auth/security', undefined, st.d.accessToken)).s === 403 && (await call('PUT', '/auth/security', { required: true }, st.d.accessToken)).s === 403 && (await call('DELETE', `/auth/two-step/${adminId}`, undefined, st.d.accessToken)).s === 403);
 
-  for (const weak of ['Short1!', 'longbutnodigits!', '123456789012!', 'NoSpecial12345'])
+  for (const weak of ['Short1!', 'longbutnodigits!', '123456789012!', 'NoSpecial12345', 'nocapitals123!'])
     ok(`refuses the password "${weak}"`, (await call('POST', '/auth/change-password', { currentPassword: 'oldpass1', newPassword: weak }, at)).s === 400);
   ok('wrong current password is refused', (await call('POST', '/auth/change-password', { currentPassword: 'nope', newPassword: 'GoodPassword12!' }, at)).s === 400);
   const ch = await call('POST', '/auth/change-password', { currentPassword: 'oldpass1', newPassword: 'GoodPassword12!' }, at);
   ok('a strong one is saved and this browser stays signed in', ch.s === 200 && ch.d.accessToken && (await call('POST', '/auth/refresh', { refreshToken: ch.d.refreshToken })).s === 200);
+  ok('not again within a day', /less than a day/.test((await call('POST', '/auth/change-password', { currentPassword: 'GoodPassword12!', newPassword: 'OtherWord1234!' }, ch.d.accessToken)).msg));
+  await rows(`UPDATE user_security SET "passwordChangedAt"=now() - interval '2 days'`);
+  ok('nor one used before', /last 10/.test((await call('POST', '/auth/change-password', { currentPassword: 'GoodPassword12!', newPassword: 'GoodPassword12!' }, ch.d.accessToken)).msg));
+  ok('nor one with the own name', /name/.test((await call('POST', '/auth/change-password', { currentPassword: 'GoodPassword12!', newPassword: 'Admin-Word-1234!' }, ch.d.accessToken)).msg));
+  for (let i = 1; i <= 11; i++) await security.passwordWasSet(adminId, true, await hashPassword(`Earlier-${i}-Word!`));
+  const kept = (await rows(`SELECT "oldPasswords" o FROM user_security WHERE "userId"=$1`, adminId))[0].o;
+  ok('nine earlier ones and the current are remembered, newest first', kept.length === 9 && await verifyPassword(kept[0], 'Earlier-11-Word!'));
+  for (let i = 0; i < 10; i++) await login('admin@sec.test', 'wrong');
+  const lk = await login('admin@sec.test', 'GoodPassword12!');
+  ok('ten wrong passwords lock the account, even for the right one', lk.s === 429 && lk.code === 'LOGIN_LOCKED');
+  await rows(`UPDATE user_security SET "loginLockedUntil"=now() - interval '1 second'`);
+  ok('and it opens again after the wait', (await login('admin@sec.test', 'GoodPassword12!')).s === 200);
   ok('other browsers are signed out', (await call('POST', '/auth/refresh', { refreshToken: oldRefresh })).s === 401);
   at = ch.d.accessToken;
 
@@ -99,9 +111,9 @@ const ok = (name: string, cond: unknown) => { if (!cond) fails++; console.log(`$
   ok('also from the remembered copy', (await call('GET', '/products', undefined, st.d.accessToken)).code === 'SETUP_NEEDED');
   const me = await call('GET', '/auth/me', undefined, st.d.accessToken);
   ok('but can reach the set-up', me.s === 200 && me.d.security.required && !me.d.security.twoStep && !me.d.security.passwordOk);
-  const p2 = await call('POST', '/auth/change-password', { currentPassword: 'staffpass1', newPassword: 'StaffPassword9#' }, st.d.accessToken);
+  const p2 = await call('POST', '/auth/change-password', { currentPassword: 'staffpass1', newPassword: 'ShopFloor-99#x' }, st.d.accessToken);
   ok('a new password alone is not enough', (await call('GET', '/products', undefined, p2.d.accessToken)).code === 'SETUP_NEEDED');
-  const s2 = await call('POST', '/auth/two-step/start', { password: 'StaffPassword9#' }, p2.d.accessToken);
+  const s2 = await call('POST', '/auth/two-step/start', { password: 'ShopFloor-99#x' }, p2.d.accessToken);
   const c2 = await call('POST', '/auth/two-step/confirm', { code: codeAt(s2.d.secret, stepNow()) }, p2.d.accessToken);
   ok('after both steps staff work normally', (await call('GET', '/products', undefined, c2.d.accessToken)).s === 200);
 
@@ -111,7 +123,7 @@ const ok = (name: string, cond: unknown) => { if (!cond) fails++; console.log(`$
   await security.passwordWasSet(staffId, false); forgetUserAccess();
   ok('one set by an administrator must be replaced', (await call('GET', '/products', undefined, c2.d.accessToken)).code === 'SETUP_NEEDED');
   ok('admin cannot clear their own that way', (await call('DELETE', `/auth/two-step/${adminId}`, undefined, at)).s === 400);
-  ok('admin helps with a lost phone', (await call('DELETE', `/auth/two-step/${staffId}`, undefined, at)).s === 200 && (await login('staff@sec.test', 'StaffPassword9#')).s === 200 && (await call('POST', '/auth/refresh', { refreshToken: c2.d.refreshToken })).s === 401);
+  ok('admin helps with a lost phone', (await call('DELETE', `/auth/two-step/${staffId}`, undefined, at)).s === 200 && (await login('staff@sec.test', 'ShopFloor-99#x')).s === 200 && (await call('POST', '/auth/refresh', { refreshToken: c2.d.refreshToken })).s === 401);
   process.env.MFA_RESET_EMAIL = 'Admin@sec.test'; await security.emergencyReset();
   ok('the emergency way back in works', (await login('admin@sec.test', 'GoodPassword12!')).s === 200);
   ok('audit log has the events and no secrets', audits.some(x => x.newValue.event === 'TWO_STEP_ON') && !JSON.stringify(audits).includes(s1.d.secret) && !JSON.stringify(audits).includes('Password12'));

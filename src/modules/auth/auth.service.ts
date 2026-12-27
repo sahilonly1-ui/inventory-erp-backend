@@ -7,7 +7,7 @@ import { writeAudit } from '../../common/audit.service';
 import { hashPassword, verifyPassword, dummyVerify } from '../../utils/password.util';
 import { signAccessToken } from '../../utils/jwt.util';
 import { generateOpaqueToken, hashToken } from '../../utils/token.util';
-import { endSessions, newSession, passwordWasSet, secondStep, securityState } from './security.service';
+import { checkNewPassword, countLogin, endSessions, loginLocked, newSession, passwordWasSet, secondStep, securityState } from './security.service';
 import { authRepository } from './auth.repository';
 import { LoginResult, RequestContext, TokenPair, AuthUserView } from './auth.dto';
 
@@ -30,6 +30,10 @@ export const authService = {
       userId: user?.id ?? null, email, success, ipAddress: ctx.ip, userAgent: ctx.userAgent,
     });
 
+    if (user) {
+      await loginLocked(user.id);
+      await countLogin(user.id, valid);
+    }
     if (!user || !valid) { await audit(false); throw new UnauthorizedError('Invalid credentials'); }
 
     // Asking for the code is not a failed sign-in, a wrong code is.
@@ -146,7 +150,7 @@ export const authService = {
     if (!(await verifyPassword(user.passwordHash, current))) {
       throw new BadRequestError('Current password is incorrect');
     }
-    if (current === next) throw new BadRequestError('Choose a password different from the current one');
+    const replaced = await checkNewPassword(userId, next, true);
     const passwordHash = await hashPassword(next);
     await prisma.$transaction(async (tx) => {
       await tx.user.update({ where: { id: userId }, data: { passwordHash } });
@@ -162,7 +166,7 @@ export const authService = {
         newValue: { event: 'PASSWORD_CHANGE' },
       });
     });
-    await passwordWasSet(userId, true);
+    await passwordWasSet(userId, true, replaced);
     await endSessions(userId);
     return newSession(user);   // this browser stays signed in, every other one does not
   },

@@ -27,6 +27,8 @@ const q = (sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe(sql, ...p) as
 const x = (sql: string, ...p: unknown[]) => prisma.$executeRawUnsafe(sql, ...p);
 const MAX_WRONG = 5;
 const LOCK_MIN = 15;
+const MAX_WRONG_PASSWORDS = 10;
+const REMEMBER = 10;
 
 // The secret must be readable again to check a code, so it is encrypted, not hashed.
 const key = () => crypto.createHash('sha256').update('erp-two-step:' + env.JWT_REFRESH_SECRET).digest();
@@ -134,10 +136,38 @@ export async function confirmTwoStep(user: { id: string; email: string }, code: 
   return { recoveryCodes: codes.map(c => `${c.slice(0, 5)}-${c.slice(5)}`), ...(await newSession(user)) };
 }
 
-/** Called after every password change. A password someone else set must be replaced by its owner. */
-export async function passwordWasSet(userId: string, byOwner: boolean) {
+/** Ten wrong passwords in a row lock the account for a while. The same answer whether or not the password is right. */
+export async function loginLocked(userId: string) {
+  const r = await row(userId);
+  if (r?.loginLockedUntil && new Date(r.loginLockedUntil) > new Date()) throw new AppError(`Too many wrong passwords. Try again after ${LOCK_MIN} minutes.`, 429, 'LOGIN_LOCKED');
+}
+export async function countLogin(userId: string, right: boolean) {
   await ensure(userId);
-  await x(`UPDATE user_security SET "passwordChangedAt"=CASE WHEN $2::boolean THEN now() ELSE NULL END WHERE "userId"=$1`, userId, byOwner);
+  if (right) { await x(`UPDATE user_security SET "failedLogins"=0, "loginLockedUntil"=NULL WHERE "userId"=$1 AND ("failedLogins">0 OR "loginLockedUntil" IS NOT NULL)`, userId); return; }
+  await x(`UPDATE user_security SET
+             "loginLockedUntil"=CASE WHEN "failedLogins"+1 >= $2::int THEN now() + make_interval(mins => $3::int) ELSE "loginLockedUntil" END,
+             "failedLogins"=CASE WHEN "failedLogins"+1 >= $2::int THEN 0 ELSE "failedLogins"+1 END
+           WHERE "userId"=$1`, userId, MAX_WRONG_PASSWORDS, LOCK_MIN);
+}
+
+/** What the wording rule cannot see: the person's own name, and passwords used before. */
+export async function checkNewPassword(userId: string, next: string, byOwner: boolean) {
+  const u = (await q(`SELECT email, "fullName", "passwordHash" FROM users WHERE id=$1`, userId))[0];
+  if (!u) throw new BadRequestError('User not found');
+  const parts = [...String(u.fullName).split(/[^A-Za-z]+/), String(u.email).split('@')[0]].map(p => p.toLowerCase()).filter(p => p.length >= 3);
+  if (parts.some(p => next.toLowerCase().includes(p))) throw new BadRequestError('The password must not contain the name or e-mail name');
+  await ensure(userId);
+  const r = await row(userId);
+  if (byOwner && r.passwordChangedAt && Date.now() - new Date(r.passwordChangedAt).getTime() < 86_400_000) throw new BadRequestError('The password was changed less than a day ago. In an emergency an administrator can reset it.');
+  for (const h of [u.passwordHash, ...r.oldPasswords]) if (await verifyPassword(h, next)) throw new BadRequestError(`Choose a password that is not one of the last ${REMEMBER}`);
+  return u.passwordHash as string;   // the one being replaced, for passwordWasSet
+}
+
+/** Called after every password change. A password someone else set must be replaced by its owner. */
+export async function passwordWasSet(userId: string, byOwner: boolean, replaced?: string) {
+  await ensure(userId);
+  await x(`UPDATE user_security SET "passwordChangedAt"=CASE WHEN $2::boolean THEN now() ELSE NULL END, "failedLogins"=0, "loginLockedUntil"=NULL WHERE "userId"=$1`, userId, byOwner);
+  if (replaced) await x(`UPDATE user_security SET "oldPasswords"=(SELECT COALESCE(jsonb_agg(v ORDER BY n), '[]') FROM (SELECT v, n FROM jsonb_array_elements(jsonb_build_array($2::text) || "oldPasswords") WITH ORDINALITY t(v, n) LIMIT $3::int) k) WHERE "userId"=$1`, userId, replaced, REMEMBER - 1);
 }
 
 export async function clearTwoStep(userId: string) {

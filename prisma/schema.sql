@@ -913,7 +913,10 @@ CREATE TABLE IF NOT EXISTS user_security (
   "recoveryCodes" JSONB NOT NULL DEFAULT '[]',
   "failedCodes" INTEGER NOT NULL DEFAULT 0,
   "lockedUntil" TIMESTAMPTZ,
-  "passwordChangedAt" TIMESTAMPTZ
+  "passwordChangedAt" TIMESTAMPTZ,
+  "oldPasswords" JSONB NOT NULL DEFAULT '[]',
+  "failedLogins" INTEGER NOT NULL DEFAULT 0,
+  "loginLockedUntil" TIMESTAMPTZ
 );
 CREATE TABLE IF NOT EXISTS security_settings (
   key TEXT PRIMARY KEY,
