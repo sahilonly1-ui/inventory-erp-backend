@@ -126,6 +126,7 @@ async function launch() {
     viewport: { width: 1366, height: 900 }, extraHTTPHeaders: { 'Accept-Language': 'en-IN,en;q=0.9' },
   });
   await context.addInitScript(() => { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); });
+  watchFlipkartUa(context);
   // Croma decides stock by delivery pincode (Mumbai by default): use the showroom's
   // pincode so "available" means available in Chandigarh.
   await context.addInitScript(pin => {
@@ -155,8 +156,15 @@ const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 5
 // "Location not set".
 const PIN = process.env.PINCODE || '160022';
 const fkPinSet = new WeakSet();   // browser sessions whose Flipkart pincode has been set
+// The x-user-agent Flipkart's own page sends to its API: the API accepts that one most reliably.
+let fkXua = null;
+function watchFlipkartUa(context) {
+  context.on('request', r => { if (/rome\.api\.flipkart\.com/.test(r.url())) { const h = r.headers()['x-user-agent']; if (h) fkXua = h; } });
+}
+let fkPinFails = 0;   // after 3 refusals in a run, stop trying (each try costs ~9 s a page)
 async function flipkartPincode(page) {
   const ctx = page.context();
+  if (fkPinFails >= 3 && !fkPinSet.has(ctx)) return false;
   if (fkPinSet.has(ctx)) {
     // Set already: only again if this page says it has no location (session expired).
     await page.waitForFunction(() => /location not set|delivery details|delivery by|deliver to|not deliverable/i.test(document.body?.innerText || ''), null, { timeout: 6_000 }).catch(() => {});
@@ -168,16 +176,16 @@ async function flipkartPincode(page) {
   let status = 0;
   for (let k = 0; k < 4 && status !== 200; k++) {
     await sleep(k === 0 ? 2500 : 2000);
-    status = await page.evaluate(async pin => {
+    status = await page.evaluate(async ({ pin, xua }) => {
     const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', {
       method: 'POST', credentials: 'include',
-      headers: { 'Content-Type': 'application/json', 'X-User-Agent': navigator.userAgent + ' FKUA/website/42/website/Desktop' },
+      headers: { 'Content-Type': 'application/json', 'X-User-Agent': xua || (navigator.userAgent + ' FKUA/msite/0.0.4/msite/Mobile') },
       body: JSON.stringify({ pageUri: location.pathname + location.search, locationContext: { pincode: pin }, isReloadRequest: true }),
     });
     return res.status;
-    }, PIN).catch(() => 0);
+    }, { pin: PIN, xua: fkXua }).then(x => x).catch(() => 0);
   }
-  if (status !== 200) { console.log(`  flipkart: could not set pincode ${PIN} (status ${status})`); return false; }
+  if (status !== 200) { fkPinFails++; console.log(`  flipkart: could not set pincode ${PIN} (status ${status})`); return false; }
   fkPinSet.add(ctx);
   await page.reload({ waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
   await page.waitForFunction(() => /delivery details|delivery by|not deliverable/i.test(document.body?.innerText || ''), null, { timeout: 8_000 }).catch(() => {});
