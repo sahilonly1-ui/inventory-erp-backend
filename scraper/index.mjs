@@ -154,9 +154,15 @@ const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 5
 // location picker makes) and kept by the session's cookies; it is set again if a page says
 // "Location not set".
 const PIN = process.env.PINCODE || '160022';
+const fkPinSet = new WeakSet();   // browser sessions whose Flipkart pincode has been set
 async function flipkartPincode(page) {
-  const unset = await page.evaluate(() => /location not set/i.test(document.body?.innerText || '')).catch(() => false);
-  if (!unset) return false;
+  const ctx = page.context();
+  if (fkPinSet.has(ctx)) {
+    // Set already: only again if this page says it has no location (session expired).
+    await page.waitForFunction(() => /location not set|delivery details|delivery by|deliver to|not deliverable/i.test(document.body?.innerText || ''), null, { timeout: 6_000 }).catch(() => {});
+    const unset = await page.evaluate(() => /location not set/i.test(document.body?.innerText || '')).catch(() => false);
+    if (!unset) return false;
+  }
   const status = await page.evaluate(async pin => {
     const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', {
       method: 'POST', credentials: 'include',
@@ -166,7 +172,9 @@ async function flipkartPincode(page) {
     return res.status;
   }, PIN).catch(() => 0);
   if (status !== 200) { console.log(`  flipkart: could not set pincode ${PIN} (status ${status})`); return false; }
+  fkPinSet.add(ctx);
   await page.reload({ waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+  await page.waitForFunction(() => /delivery details|delivery by|not deliverable/i.test(document.body?.innerText || ''), null, { timeout: 8_000 }).catch(() => {});
   return true;
 }
 
