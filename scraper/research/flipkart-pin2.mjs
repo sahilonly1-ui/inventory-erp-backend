@@ -2,7 +2,7 @@
 import { chromium } from 'playwright';
 const LIST = JSON.parse(process.env.SITES || '[]');
 const P = (k, v) => console.log('PROBE ' + JSON.stringify({ k, v }));
-const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH || undefined, channel: process.env.CHROME_PATH ? undefined : 'chromium', args: ['--disable-blink-features=AutomationControlled', '--no-sandbox'] });
+const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_PATH || undefined, channel: process.env.CHROME_PATH ? undefined : (process.env.CHANNEL || 'chromium'), args: ['--disable-blink-features=AutomationControlled', '--no-sandbox'] });
 const context = await browser.newContext({
   userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   locale: 'en-IN', timezoneId: 'Asia/Kolkata', viewport: { width: 1366, height: 900 },
