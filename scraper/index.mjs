@@ -193,11 +193,25 @@ async function flipkartNotDeliverable(mainCtx, url) {
         if (res.status !== 200) return null;
         const t = await res.text();
         if (!t.includes(pin)) return null;   // the answer must be for our pincode
-        return { nd: /"text":"Not (deliverable|serviceable) (in|at) (your|this) (location|pincode)/i.test(t), ok: /"text":"Delivery by"/i.test(t) };
+        return { nd: /"text":"Not (deliverable|serviceable) (in|at) (your|this) (location|pincode)/i.test(t) };
       }, { pin: PIN, xua: fkXua, pageUri: u.pathname + u.search }).catch(() => null);
     }
     if (!out) { fkSideFails++; console.log(`  flipkart: delivery check for ${PIN} not answered`); return null; }
-    return out.nd ? true : out.ok ? false : null;
+    if (!out.nd) return false;
+    // The API answer can carry "Not deliverable" for another colour or a hidden panel: confirm on
+    // the product page itself, in the same separate session (which now has the pincode), by what
+    // a customer sees. A waiting page or anything unclear leaves the stock as read.
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+    await page.waitForFunction(() => /delivery details|delivery by|not deliverable|all of india is here/i.test(document.body?.innerText || ''), null, { timeout: 12_000 }).catch(() => {});
+    const seen = await page.evaluate(pin => {
+      const b = document.body?.innerText || '';
+      const i = b.search(/delivery details|delivery & installation/i);
+      const part = i >= 0 ? b.slice(i, i + 400) : '';
+      return { queued: /all of india is here/i.test(b), pinShown: part.includes(pin), nd: /not deliverable (at|in) your location/i.test(part) };
+    }, PIN).catch(() => null);
+    await page.goto('https://www.flipkart.com/', { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+    if (!seen || seen.queued || !seen.pinShown) return null;
+    return seen.nd;
   } catch { fkSideFails++; return null; }
 }
 
