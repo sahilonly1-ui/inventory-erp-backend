@@ -187,8 +187,17 @@ async function flipkartPincode(page) {
   }
   if (status !== 200) { fkPinFails++; console.log(`  flipkart: could not set pincode ${PIN} (status ${status})`); return false; }
   fkPinSet.add(ctx);
-  await page.reload({ waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
-  await page.waitForFunction(() => /delivery details|delivery by|not deliverable/i.test(document.body?.innerText || ''), null, { timeout: 8_000 }).catch(() => {});
+  // Load the page again to read it with the pincode. Straight after the API call Flipkart often
+  // answers with its "Wow, looks like all of India is here!" waiting page: pause and try again.
+  const url = page.url();
+  for (let k = 0; k < 3; k++) {
+    await sleep(k === 0 ? 3000 : 7000);
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+    await page.waitForFunction(() => /delivery details|delivery by|not deliverable|all of india is here/i.test(document.body?.innerText || ''), null, { timeout: 10_000 }).catch(() => {});
+    const queued = await page.evaluate(() => /all of india is here/i.test(document.body?.innerText || '')).catch(() => false);
+    if (!queued) break;
+    console.log('  flipkart: waiting page after setting the pincode — trying again');
+  }
   return true;
 }
 
