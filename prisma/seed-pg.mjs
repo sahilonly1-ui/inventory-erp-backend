@@ -3,28 +3,25 @@ const require = createRequire(import.meta.url);
 const { Client } = require('pg');
 const argon2 = require('argon2');
 
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-
-const PROJECT  = 'xukbgkwagjtzxoobcyuk';
-const PASSWORD = 'Harbans1073!';
-
-const CONNECTIONS = [
-  { host: 'aws-1-ap-northeast-1.pooler.supabase.com', port: 5432, user: `postgres.${PROJECT}`, password: PASSWORD, database: 'postgres', ssl: { rejectUnauthorized: false }, label: 'Session Pooler 5432' },
-  { host: 'aws-1-ap-northeast-1.pooler.supabase.com', port: 6543, user: `postgres.${PROJECT}`, password: PASSWORD, database: 'postgres', ssl: { rejectUnauthorized: false }, label: 'Transaction Pooler 6543' },
-];
-
+// The database address and password come only from DATABASE_URL (set on Render).
 async function connect() {
-  for (const { label, ...cfg } of CONNECTIONS) {
-    const c = new Client({ ...cfg, connectionTimeoutMillis: 10_000, statement_timeout: 30_000, query_timeout: 35_000 });
-    try { await c.connect(); console.log(`[seed] Connected via ${label}`); return c; }
-    catch (e) { console.log(`[seed] ${label} failed: ${e.message?.slice(0,80)}`); try{await c.end();}catch{} }
-  }
-  throw new Error('All connections failed');
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not set');
+  let u;
+  try { u = new URL(process.env.DATABASE_URL); } catch { throw new Error('DATABASE_URL is not a valid address (special characters in the password must be %-encoded)'); }
+  const local = ['localhost', '127.0.0.1'].includes(u.hostname);
+  const c = new Client({
+    host: u.hostname, port: parseInt(u.port || '5432'), user: decodeURIComponent(u.username), password: decodeURIComponent(u.password),
+    database: u.pathname.slice(1) || 'postgres', ssl: local ? false : { rejectUnauthorized: false },
+    connectionTimeoutMillis: 10_000, statement_timeout: 30_000, query_timeout: 35_000,
+  });
+  await c.connect();
+  console.log('[seed] Connected');
+  return c;
 }
 
 async function main() {
-  const email    = process.env.BOOTSTRAP_ADMIN_EMAIL    || 'harbans22@gmail.com';
-  const password = process.env.BOOTSTRAP_ADMIN_PASSWORD || 'Harbans@1073';
+  const email    = process.env.BOOTSTRAP_ADMIN_EMAIL;
+  const password = process.env.BOOTSTRAP_ADMIN_PASSWORD;   // used once, to create the first admin
 
   const client = await connect();
 
@@ -100,9 +97,11 @@ async function main() {
   }
 
   // 6. Admin user
+  if (!email) { console.log('[seed] BOOTSTRAP_ADMIN_EMAIL not set — existing users left as they are.'); await client.end(); return; }
   const existing = await client.query(`SELECT id FROM users WHERE email=$1 LIMIT 1`, [email]);
   let userId = existing.rows[0]?.id;
   if (!userId) {
+    if (!password || password.length < 12) { console.log('[seed] Admin not created: set BOOTSTRAP_ADMIN_PASSWORD (12+ characters).'); await client.end(); return; }
     const hash = await argon2.hash(password, { type: argon2.argon2id });
     const ins = await client.query(
       `INSERT INTO users(id,email,"passwordHash","fullName","isActive","createdAt","updatedAt") VALUES(gen_random_uuid()::text,$1,$2,'Administrator',true,now(),now()) RETURNING id`,

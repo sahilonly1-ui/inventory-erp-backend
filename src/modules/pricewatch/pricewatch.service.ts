@@ -1,7 +1,7 @@
 import { prisma } from '../../config/prisma';
 import { logger } from '../../config/logger';
 import { BadRequestError, NotFoundError } from '../../common/errors';
-import { STORES, STORE_KEYS, StoreKey, storeDef, officialDomains, normaliseStoreUrl, normaliseAdminUrl, searchUrl, resolveLink, isShortLink, storeOfUrl, urlIdentity, soldVia } from './stores';
+import { STORES, STORE_KEYS, storePaused, StoreKey, storeDef, officialDomains, normaliseStoreUrl, normaliseAdminUrl, searchUrl, resolveLink, isShortLink, storeOfUrl, urlIdentity, soldVia } from './stores';
 import { sellableStockSql } from '../../common/sellableStock';
 import { notListedRetryHours, leadingNotListed } from './notListed';
 import { variantName, variantKey } from './variant';
@@ -367,6 +367,8 @@ async function buildItemsNow() {
   return items.map(i => {
     const stores: Record<string, any> = {};
     for (const k of STORE_KEYS) {
+      // Not read any more: an old price must not look current or win "best deal". The link is kept.
+      if (storePaused(k)) { stores[k] = { link: linkOf.get(`${i.id}|${k}`) ?? null, latest: null, lastGood: null }; continue; }
       const l = linkOf.get(`${i.id}|${k}`);
       const last = latestOf.get(`${i.id}|${k}`);
       const g = goodOf.get(`${i.id}|${k}`);
@@ -756,7 +758,7 @@ export async function agentJobs(opts: { itemId?: string; limit?: number; request
   return items.map(i => {
     const query = [i.name, i.variant].filter(Boolean).join(' ');
     const stores = STORES
-      .filter(st => s.stores.includes(st.key))
+      .filter(st => s.stores.includes(st.key) && !storePaused(st.key))
       .filter(st => st.key !== 'official' || officialDomains(i.brand).length || links.some(l => l.itemId === i.id && l.store === 'official' && l.url))
       .map(st => {
         const l = links.find(r => r.itemId === i.id && r.store === st.key);

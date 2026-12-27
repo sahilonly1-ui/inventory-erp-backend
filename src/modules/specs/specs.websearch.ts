@@ -10,7 +10,7 @@ import { logger } from '../../config/logger';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36';
 
 // Spec sources, best first. Brand sites are added per product.
-const SOURCES = ['gadgets360.com', 'gsmarena.com', '91mobiles.com', 'smartprix.com', 'flipkart.com', 'amazon.in', 'croma.com', 'reliancedigital.in', 'digit.in', 'beebom.com'];
+const SOURCES = ['gadgets360.com', 'gsmarena.com', '91mobiles.com', 'smartprix.com', 'flipkart.com', 'croma.com', 'reliancedigital.in', 'digit.in', 'beebom.com'];
 
 export interface WebHit { url: string; title: string; host: string; rank: number }
 

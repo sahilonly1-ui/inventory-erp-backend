@@ -3,6 +3,19 @@ import { z } from 'zod';
 
 dotenv.config();
 
+// Supabase offers two pooler ports. 6543 (transaction mode) breaks Prisma's prepared
+// statements, so a DATABASE_URL copied with that port is moved to 5432 (session mode).
+// Traffic to the database is always encrypted.
+try {
+  const u = new URL(process.env.DATABASE_URL ?? '');
+  if (u.hostname.endsWith('.supabase.com') || u.hostname.endsWith('.supabase.co')) {
+    if (u.port === '6543') u.port = '5432';
+    u.searchParams.delete('pgbouncer');
+    if (!u.searchParams.has('sslmode')) u.searchParams.set('sslmode', 'require');
+    process.env.DATABASE_URL = u.toString();
+  }
+} catch { /* missing or malformed: reported by the check below */ }
+
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(8080),

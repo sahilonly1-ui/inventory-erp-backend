@@ -38,6 +38,12 @@ export const STORES: StoreDef[] = [
 ];
 
 export const STORE_KEYS = STORES.map(s => s.key);
+/**
+ * Stores whose pages are not opened at the moment. Amazon.in is off: the ERP is applying for
+ * Amazon's own seller API, which asks about every other way Amazon data is collected.
+ * PRICE_WATCH_AMAZON=on (Render environment) turns it back on.
+ */
+export const storePaused = (k: string) => k === 'amazon' && (process.env.PRICE_WATCH_AMAZON ?? '').trim().toLowerCase() !== 'on';
 export const storeDef = (k: string) => STORES.find(s => s.key === k);
 
 // Brand → official Indian store. Lower-case brand names as they appear in the
