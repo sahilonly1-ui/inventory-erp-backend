@@ -29,9 +29,13 @@ for (const it of LIST) {
     await sug.click({ timeout: 6000 });
     await page.waitForTimeout(4000);
     P('after-pick', await snip(page));
-    const more = page.getByText(/^(confirm|save|continue|done|apply|use this location|confirm location)$/i);
-    for (let k = 0; k < await more.count() && k < 3; k++) {
-      if (await more.nth(k).isVisible()) { P('btn', await more.nth(k).innerText()); await more.nth(k).click({ timeout: 4000 }).catch(e => P('btnerr', e.message.slice(0, 120))); await page.waitForTimeout(4000); break; }
+    P('map-buttons', await page.evaluate(() => [...new Set([...document.querySelectorAll('button,a,div,span')]
+      .filter(e => e.childElementCount <= 1 && e.offsetParent && (e.textContent || '').trim().length > 1 && (e.textContent || '').trim().length < 40 && !/imagery/i.test(e.textContent))
+      .map(e => e.tagName + ':' + (e.textContent || '').trim()))].slice(0, 60)));
+    const conf = page.getByText(/^(confirm( location)?|confirm & continue|save( address)?|continue|done|use this location|set location|proceed)$/i);
+    const n = await conf.count();
+    for (let k = 0; k < n && k < 4; k++) {
+      if (await conf.nth(k).isVisible()) { P('btn', await conf.nth(k).innerText()); await conf.nth(k).click({ timeout: 5000 }).catch(e => P('btnerr', e.message.slice(0, 160))); await page.waitForTimeout(6000); break; }
     }
     P('after-submit', await snip(page));
   } catch (e) { P('error', e.message.slice(0, 300)); }
