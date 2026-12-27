@@ -149,65 +149,61 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 50);
 
 // Flipkart decides delivery by location. A visitor with no location set sees "Add to cart" even for
-// products it will not deliver to the showroom; with the pincode set it shows "Not deliverable at
-// your location" — which means the customer cannot buy it there: out of stock for us.
-// The pincode is set once for the browser session through Flipkart's own page API (the same call its
-// location picker makes) and kept by the session's cookies; it is set again if a page says
-// "Location not set".
+// products it will not deliver to the showroom; asked for pincode 160022 it says "Not deliverable
+// in your location" — the customer cannot buy it there, so it is out of stock for us.
+// Setting the pincode on the scraping session itself made Flipkart answer every later page with its
+// "Wow, looks like all of India is here!" waiting page, so the question is asked in a separate,
+// throwaway browser session instead: one Flipkart page there, and for each product one call to
+// Flipkart's own page API (the call its location picker makes) with the pincode.
 const PIN = process.env.PINCODE || '160022';
-const fkPinSet = new WeakSet();   // browser sessions whose Flipkart pincode has been set
-// The x-user-agent Flipkart's own page sends to its API: the API accepts that one most reliably.
-let fkXua = null;
+let fkSide = null, fkSideFails = 0, fkXua = null;
 function watchFlipkartUa(context) {
   context.on('request', r => { if (/rome\.api\.flipkart\.com/.test(r.url())) { const h = r.headers()['x-user-agent']; if (h) fkXua = h; } });
 }
-let fkPinFails = 0;   // after 3 refusals in a run, stop trying (each try costs ~9 s a page)
-async function flipkartPincode(page) {
-  const ctx = page.context();
-  if (fkPinFails >= 3 && !fkPinSet.has(ctx)) return false;
-  if (fkPinSet.has(ctx)) {
-    // Set already: only again if this page says it has no location (session expired).
-    await page.waitForFunction(() => /location not set|delivery details|delivery by|deliver to|not deliverable/i.test(document.body?.innerText || ''), null, { timeout: 6_000 }).catch(() => {});
-    const unset = await page.evaluate(() => /location not set/i.test(document.body?.innerText || '')).catch(() => false);
-    if (!unset) return false;
-  }
-  // Flipkart's API answers 406 until the page's own scripts have set up the visitor session:
-  // wait a little and try a few times.
-  let status = 0;
-  for (let k = 0; k < 4 && status !== 200; k++) {
-    await sleep(k === 0 ? 2500 : 2000);
-    status = await page.evaluate(async ({ pin, xua }) => {
-    const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', {
-      method: 'POST', credentials: 'include',
-      headers: { 'Content-Type': 'application/json', 'X-User-Agent': xua || (navigator.userAgent + ' FKUA/msite/0.0.4/msite/Mobile') },
-      body: JSON.stringify({ pageUri: location.pathname + location.search, locationContext: { pincode: pin }, isReloadRequest: true }),
-    });
-    return res.status;
-    }, { pin: PIN, xua: fkXua }).then(x => x).catch(() => 0);
-  }
-  if (status !== 200) { fkPinFails++; console.log(`  flipkart: could not set pincode ${PIN} (status ${status})`); return false; }
-  fkPinSet.add(ctx);
-  // Load the page again to read it with the pincode. Straight after the API call Flipkart often
-  // answers with its "Wow, looks like all of India is here!" waiting page: pause and try again.
-  const url = page.url();
-  for (let k = 0; k < 3; k++) {
-    await sleep(k === 0 ? 3000 : 7000);
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
-    await page.waitForFunction(() => /delivery details|delivery by|not deliverable|all of india is here/i.test(document.body?.innerText || ''), null, { timeout: 10_000 }).catch(() => {});
-    const queued = await page.evaluate(() => /all of india is here/i.test(document.body?.innerText || '')).catch(() => false);
-    if (!queued) break;
-    console.log('  flipkart: waiting page after setting the pincode — trying again');
-  }
-  return true;
+async function flipkartSidePage(mainCtx) {
+  if (fkSide) return fkSide;
+  const browser = mainCtx.browser();
+  if (!browser) return null;
+  const ctx = await browser.newContext({ userAgent: UA, locale: 'en-IN', timezoneId: 'Asia/Kolkata', viewport: { width: 1366, height: 900 }, extraHTTPHeaders: { 'Accept-Language': 'en-IN,en;q=0.9' } });
+  await ctx.addInitScript(() => { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); });
+  watchFlipkartUa(ctx);
+  await ctx.route('**/*', route => (['image', 'media', 'font'].includes(route.request().resourceType()) ? route.abort() : route.continue()));
+  const page = await ctx.newPage();
+  await page.goto('https://www.flipkart.com/', { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+  await sleep(5000);
+  fkSide = page;
+  return page;
+}
+/** true = Flipkart will not deliver this product to the showroom pincode; false = it will; null = unknown. */
+async function flipkartNotDeliverable(mainCtx, url) {
+  if (fkSideFails >= 3) return null;   // Flipkart keeps refusing this run: don't slow every page down
+  try {
+    const page = await flipkartSidePage(mainCtx);
+    if (!page) return null;
+    const u = new URL(url);
+    let out = null;
+    for (let k = 0; k < 3 && !out; k++) {
+      if (k) await sleep(2500);
+      out = await page.evaluate(async ({ pin, xua, pageUri }) => {
+        const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json', 'X-User-Agent': xua || (navigator.userAgent + ' FKUA/msite/0.0.4/msite/Mobile') },
+          body: JSON.stringify({ pageUri, locationContext: { pincode: pin }, isReloadRequest: true }),
+        });
+        if (res.status !== 200) return null;
+        const t = await res.text();
+        if (!t.includes(pin)) return null;   // the answer must be for our pincode
+        return { nd: /"text":"Not (deliverable|serviceable) (in|at) (your|this) (location|pincode)/i.test(t), ok: /"text":"Delivery by"/i.test(t) };
+      }, { pin: PIN, xua: fkXua, pageUri: u.pathname + u.search }).catch(() => null);
+    }
+    if (!out) { fkSideFails++; console.log(`  flipkart: delivery check for ${PIN} not answered`); return null; }
+    return out.nd ? true : out.ok ? false : null;
+  } catch { fkSideFails++; return null; }
 }
 
 async function open(page, url, { waitPrice = true } = {}) {
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
   if (!waitPrice) { await sleep(400); return; }
-  if (/flipkart\.com/.test(url)) {
-    await page.waitForFunction(() => /₹\s?\d/.test(document.body?.innerText || ''), null, { timeout: 5_000 }).catch(() => {});
-    await flipkartPincode(page);
-  }
   await page.keyboard.press('Escape').catch(() => {}); // Flipkart's login popup
   // Wait for a rupee amount to render (Croma / Reliance draw prices with JS).
   await page.waitForFunction(() => /₹\s?\d/.test(document.body?.innerText || ''), null, { timeout: 5_000 }).catch(() => {});
@@ -1121,7 +1117,6 @@ function readPage(store) {
     });
     const notifyBtn = notifyEl || btns.some(b => /^(notify me|notify when available)$/.test(b.t));
     // "Not Available for your pincode" (Croma) means it can't be bought here: out of stock for us.
-    // Flipkart: "Not deliverable at / in your location" once the pincode is set (see flipkartPincode).
     const noDelivery = /(not available for (your|this) pin ?code|not deliverable|not serviceable|cannot be delivered|does not deliver)/.test(head);
     const unavailable = notifyBtn || noDelivery || /(currently unavailable|out of stock|sold out|coming soon)/.test(head);
     // A working Buy / Add-to-cart button for the open variant beats everything else:
@@ -1570,6 +1565,12 @@ async function scrapeStore(context, job, s) {
       diag.push({ store: s.store, product: job.name, what: 'no price on product page', detail: `${page.url()} · ${await pageSnippet(page)}` });
       return { store: s.store, url: page.url(), status: 'not_found', note: 'Price not found on page' };
     }
+    // Flipkart: "Add to cart" is shown to visitors without a location even for products it won't
+    // deliver to the showroom. Ask for the showroom pincode (see flipkartNotDeliverable).
+    if (s.store === 'flipkart' && r.inStock !== false) {
+      const nd = await flipkartNotDeliverable(context, page.url());
+      if (nd === true) { r.inStock = false; r.stockWhy = `not deliverable to ${PIN}`; r.deliveryNote = `Not deliverable to ${PIN} (Chandigarh) on Flipkart`; }
+    }
     // Amazon: exact per-product savings from its Payment offers panel; the
     // headline "Upto ₹X" cards are only used if the panel can't be read.
     // Amazon: the "Payment offers" panel, else the offer cards on the page. Never
@@ -1599,7 +1600,8 @@ async function scrapeStore(context, job, s) {
     return {
       store: s.store, url: sd?.url || page.url(), status: 'ok', price: r.price, mrp: r.mrp, inStock: r.inStock,
       title: r.title, priceText: r.priceText, offers, offerRaw: [offerRawLines(r.text), ...(r.offerCards || []).map(c => `[card] ${c}`)].join('\n').slice(0, 6000),
-      note: s.store === 'reliance' && !/store api/.test(r.stockWhy || '') ? `Stock read from the page (${r.stockWhy}) — Reliance's own stock data didn't load`
+      note: r.deliveryNote ? r.deliveryNote
+        : s.store === 'reliance' && !/store api/.test(r.stockWhy || '') ? `Stock read from the page (${r.stockWhy}) — Reliance's own stock data didn't load`
         : r.ldPrice && Math.abs(r.ldPrice - r.price) > 1 ? `Structured data says ₹${r.ldPrice}` : null,
     };
   } catch (e) {
