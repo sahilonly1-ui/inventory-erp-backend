@@ -18,13 +18,21 @@ for (const it of LIST) {
     await page.getByText('Select delivery location', { exact: true }).first().click({ timeout: 8000 });
     await page.waitForTimeout(5000);
     P('after-click', await snip(page));
-    const inp = page.locator('input[placeholder*="pincode" i], input[placeholder*="pin code" i], input[name*="pincode" i], input[maxlength="6"], input[type="tel"]').first();
-    await inp.fill('160022', { timeout: 8000 });
-    await page.waitForTimeout(800);
-    P('filled', await snip(page));
-    const btn = page.getByText(/^(check|submit|apply|confirm|save|use this pincode)$/i).first();
-    if (await btn.count()) { await btn.click({ timeout: 5000 }); P('btn', 'clicked'); } else { await inp.press('Enter'); P('btn', 'enter'); }
-    await page.waitForTimeout(6000);
+    const inp = page.locator('input[placeholder*="pin code" i]').first();
+    await inp.click({ timeout: 8000 });
+    await inp.pressSequentially('160022', { delay: 120 });
+    await page.waitForTimeout(3500);
+    P('suggestions', await page.evaluate(() => [...document.querySelectorAll('div,span,li,a')]
+      .filter(e => e.childElementCount <= 3 && /160022|chandigarh/i.test(e.textContent || '') && (e.textContent || '').length < 160 && e.offsetParent)
+      .slice(0, 12).map(e => ({ tag: e.tagName, t: (e.textContent || '').trim().slice(0, 120) }))));
+    const sug = page.getByText(/160022/).filter({ hasNot: page.locator('input') }).first();
+    await sug.click({ timeout: 6000 });
+    await page.waitForTimeout(4000);
+    P('after-pick', await snip(page));
+    const more = page.getByText(/^(confirm|save|continue|done|apply|use this location|confirm location)$/i);
+    for (let k = 0; k < await more.count() && k < 3; k++) {
+      if (await more.nth(k).isVisible()) { P('btn', await more.nth(k).innerText()); await more.nth(k).click({ timeout: 4000 }).catch(e => P('btnerr', e.message.slice(0, 120))); await page.waitForTimeout(4000); break; }
+    }
     P('after-submit', await snip(page));
   } catch (e) { P('error', e.message.slice(0, 300)); }
   const ck = (await context.cookies('https://www.flipkart.com')).map(c => ({ n: c.name, v: String(c.value).slice(0, 80), d: c.domain }));
