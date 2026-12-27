@@ -826,3 +826,39 @@ CREATE TABLE IF NOT EXISTS shopify_variant_state (
   "seenAt" TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS shopify_sync_log_live ON shopify_sync_log("createdAt" DESC) WHERE dry = false AND status IN ('applied', 'failed', 'held');
+
+-- ── Amazon sync (admin-only) ──────────────────────────────────────────────
+-- Amazon keys are NOT stored here, they live only in the server's environment.
+-- One ERP product is one Amazon SKU, confirmed by the admin. Nothing unlinked is ever touched.
+CREATE TABLE IF NOT EXISTS amazon_links (
+  "productId" TEXT PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+  sku TEXT NOT NULL,
+  asin TEXT,
+  name TEXT,
+  "syncStock" BOOLEAN NOT NULL DEFAULT true,
+  "linkedBy" TEXT,
+  "linkedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS amazon_links_sku_uq ON amazon_links(sku);
+CREATE TABLE IF NOT EXISTS amazon_settings (
+  key TEXT PRIMARY KEY,
+  value JSONB NOT NULL,
+  "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Every planned or sent stock change. dry = only planned (dry run).
+CREATE TABLE IF NOT EXISTS amazon_sync_log (
+  id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  "runId" TEXT NOT NULL,
+  "productId" TEXT,
+  sku TEXT,
+  name TEXT,
+  "oldValue" INTEGER,
+  "newValue" INTEGER,
+  status TEXT NOT NULL,
+  reason TEXT,
+  dry BOOLEAN NOT NULL DEFAULT true,
+  "createdBy" TEXT,
+  "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS amazon_sync_log_time ON amazon_sync_log("createdAt" DESC);
+CREATE INDEX IF NOT EXISTS amazon_sync_log_run ON amazon_sync_log("runId");

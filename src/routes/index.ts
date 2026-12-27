@@ -16,6 +16,7 @@ import priceWatchRoutes from '../modules/pricewatch/pricewatch.routes';
 import specsRoutes from '../modules/specs/specs.routes';
 import festiveRoutes from '../modules/festive/festive.routes';
 import shopifyRoutes from '../modules/shopify/shopify.routes';
+import amazonRoutes from '../modules/amazon/amazon.routes';
 import { stockMaybeChanged } from '../modules/shopify/sync.service';
 
 const router = Router();
@@ -56,5 +57,6 @@ router.use('/specs', specsRoutes);
 router.use('/festive', festiveRoutes); // festival calendar for the ERP's look (public read)
 router.use('/price-watch', priceWatchRoutes); // admin-only market price tracker
 router.use('/shopify', shopifyRoutes); // admin-only ERP → Shopify stock & price sync
+router.use('/amazon', amazonRoutes); // admin-only ERP → Amazon stock sync (manual, locked until AMAZON_ALLOW_LIVE)
 
 export default router;
