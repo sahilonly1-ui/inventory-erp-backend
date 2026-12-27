@@ -82,7 +82,41 @@ const SPEC = /^\d+(w|watt|watts|mah|hz|mm|cm|inch|in|v|h|hr|hrs|hours|k)$/;
 // or "14128gb") and was rejected as a different model. Joined before anything else.
 const joinUnits = s => String(s || '').replace(/(\d)\s+(gb|tb|mb)\b/gi, '$1$2');
 
+/**
+ * Does the store title name a newer / other model than ours by adding a model number right after
+ * one of our words? "JBL Tune Buds 2" is not "JBL Tune Buds", "Fire TV Stick 4K" is not "Fire TV
+ * Stick HD", "Nord 4" is not "Nord CE4", "iPhone 16e" is not "iPhone 16". Sizes and specs that
+ * follow a number ("108 cm", "64 GB", "60 W") and 4G / 5G don't count; "II", "2nd Gen" read as 2.
+ * (Same rule in the ERP screen: inventory-erp-frontend src/lib/titleMatch.ts.)
+ */
+export function addsModelNumber(name, candidate) {
+  if (!name || !candidate) return false;
+  const ROM = { ii: '2', iii: '3', iv: '4', vi: '6' };
+  const prep = x => String(x).toLowerCase()
+    .replace(/\b(\d+)\s*(st|nd|rd|th)\s*gen(eration)?\b/g, '$1')
+    .replace(/\b(\d+)(st|nd|rd|th)\b/g, '$1')
+    .replace(/\b\d+(\.\d+)+\b/g, ' ')
+    .replace(/\b(ii|iii|iv|vi)\b/g, m => ROM[m]);
+  const nameT = prep(name).match(/[a-z0-9]+/g) || [];
+  const have = new Set(nameT);
+  const words = new Set(nameT.filter(t => /^[a-z]{2,}$/.test(t)));
+  const cand = (prep(candidate).match(/[a-z0-9]+/g) || []).slice(0, 9);
+  const UNIT = /^(gb|tb|mb|w|watts?|mah|hrs?|hours?|h|mm|cm|inch(es)?|in|ch|channels?|pcs|pc|pack|x|v|hz|kg|g|m|ft|days?|months?|years?|yrs?|mins?|db|k|mp|nits|ram|rom|gen)$/;
+  for (let i = 1; i < cand.length; i++) {
+    const t = cand[i];
+    if (/^[45]g$/.test(t) || /^\d+[whv]$/.test(t)) continue;   // 5G; 60W, 42H, 9V are specs
+    if (words.has(cand[i - 1]) && /^\d{1,3}[a-z]?$/.test(t) && !have.has(t) && !UNIT.test(cand[i + 1] || '')
+      && !have.has(t + (cand[i + 1] || '')) && ![...have].some(h => h.startsWith(t) && /^[a-z]+$/.test(h.slice(t.length)))) return true;   // "680 NC" is our "680NC"
+  }
+  for (const t of cand) {
+    const m = t.match(/^([a-z]{3,})(\d{1,3}[a-z]?)$/);
+    if (m && words.has(m[1]) && !have.has(t) && !have.has(m[2]) && !/^[45]g$/.test(m[2])) return true;
+  }
+  return false;
+}
+
 export function titleScore(name, brand, candidate) {
+  if (addsModelNumber(name, candidate)) return 0;   // "Tune Buds 2" for our "Tune Buds"
   name = joinUnits(name);
   candidate = joinUnits(candidate);
   // "Acton III" on the store is "Acton 3" in the ERP.
@@ -888,6 +922,7 @@ const stripMem = s => String(s || '').replace(MEM_RE, ' ').replace(/\(\s*[,/+]*\
 const ROMAN = { ii: '2', iii: '3', iv: '4', v: '5', vi: '6' };
 const BRAND_ACCESSORY = /\b(cover|case|strap|band|charger|cable|adapter|adaptor|tips|protector|tempered|skin|pouch|stand|mount|holder|refill|replacement|ear ?tips|charging case|silicon|silicone)\b/i;
 export function brandScore(name, brand, candText) {
+  if (addsModelNumber(name, String(candText || '').replace(/^\s*\S+\s+/, ' '))) return 0;   // another model of the same line
   // "Phone (3a)", "Pixel (10a)": a model in brackets is the model, not an extra.
   name = String(name || '').replace(/\(([a-z0-9]{1,4})\)/gi, (m, x) => (/\d/.test(x) && !/gb|tb/i.test(x) ? ` ${x} ` : m));
   // "Willen II" on the site is "Willen 2" in the ERP.

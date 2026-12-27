@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { realmeLive, debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, vtexListing, tidyListing, variantFromPage, familyTitle, flipkartSlug } from './lib.mjs';
+import { realmeLive, debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, addsModelNumber, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, vtexListing, tidyListing, variantFromPage, familyTitle, flipkartSlug } from './lib.mjs';
 
 const API = process.env.API_BASE || 'https://inventory-erp-backend-iplr.onrender.com/api/v1';
 const KEY = process.env.AGENT_KEY;
@@ -1510,15 +1510,18 @@ async function scrapeStore(context, job, s) {
     const wanted = [job.name, job.variant].filter(Boolean).join(' ');
     const fits = s.store === 'official' ? !!sd?.price || brandScore(wanted, job.brand, `${job.brand || ''} ${r.title}`) >= 0.55 || brandScore(wanted, job.brand, `${job.brand || ''} ${slugText(page.url())}`) >= 0.55
       : titleScore(wanted, job.brand, r.title) >= 0.55;
+    // A page for another model of the line ("Tune Buds 2" for our "Tune Buds") never fits, even
+    // when a brand site's structured data gave a price.
+    const otherModel = !!r.title && addsModelNumber(wanted, r.title);
     // A brand page for another RAM / storage ("Galaxy A17 5G (6 GB Memory)" for the 8 GB one):
     // try the next candidate page.
     const memWrong = s.store === 'official' && !sd && memMatch(r.title, memOf(wanted)) === false;
-    if (!s.locked && s.store === 'official' && (memWrong || (r.title && !fits)) && (s._tries || 0) < 3) {
+    if (!s.locked && s.store === 'official' && (memWrong || otherModel || (r.title && !fits)) && (s._tries || 0) < 3) {
       diag.push({ store: s.store, product: job.name, what: memWrong ? 'brand page is another RAM/storage' : 'brand page is a different product', detail: `${String(r.title).slice(0, 80)} · ${page.url()}` });
       await page.close().catch(() => {});
       return scrapeStore(context, job, { ...s, url: null, _data: null, _tries: (s._tries || 0) + 1, _bads: [...(s._bads || []), page.url(), url] });
     }
-    if (!s.locked && r.title && !fits) {
+    if (!s.locked && r.title && (!fits || otherModel)) {
       diag.push({ store: s.store, product: job.name, what: 'page is a different product', detail: `${r.title.slice(0, 80)} · ${page.url()}` });
       if (s.url && !s._retried) {
         await page.close().catch(() => {});
@@ -1526,6 +1529,9 @@ async function scrapeStore(context, job, s) {
       }
       return { store: s.store, status: 'not_listed', note: `Closest page was a different product: ${r.title.slice(0, 80)}` };
     }
+    // A link the admin pasted is kept, but a page whose title is another product is flagged so it
+    // can be checked (shown with ⚠ and left out of "best deal").
+    if (s.locked && r.title && (!fits || otherModel)) r.titleDoubt = `Page title doesn't match this product — "${String(r.title).slice(0, 90)}". Check the link (set by you).`;
     if (!r.price && r.amazonNoBuyBox) {
       return { store: s.store, url: page.url(), status: 'not_found', inStock: false, title: r.title, note: `Not sold on Amazon right now (no featured offer / unavailable)${r.amazonBuyBox ? ` — page said: "${r.amazonBuyBox}"` : ''}` };
     }
@@ -1612,9 +1618,9 @@ async function scrapeStore(context, job, s) {
     } else offers = extractOffers(r.text);
     if (s.store === 'reliance' && relOffers.promo) r.offerCards = [...(r.offerCards || []), ...(relOffers.promo.bank_offers || []).map(b => `${b.offer_desc} | ${b.payment_method} | ${b.offer_percentage || ''}% cap ${b.offer_capping || ''} min ${b.min_car_amount || ''}`)];
     return {
-      store: s.store, url: sd?.url || page.url(), status: 'ok', price: r.price, mrp: r.mrp, inStock: r.inStock,
+      store: s.store, url: sd?.url || page.url(), status: r.titleDoubt ? 'suspect' : 'ok', price: r.price, mrp: r.mrp, inStock: r.inStock,
       title: r.title, priceText: r.priceText, offers, offerRaw: [offerRawLines(r.text), ...(r.offerCards || []).map(c => `[card] ${c}`)].join('\n').slice(0, 6000),
-      note: r.deliveryNote ? r.deliveryNote
+      note: r.titleDoubt ? [r.titleDoubt, r.deliveryNote].filter(Boolean).join(' · ') : r.deliveryNote ? r.deliveryNote
         : s.store === 'reliance' && !/store api/.test(r.stockWhy || '') ? `Stock read from the page (${r.stockWhy}) — Reliance's own stock data didn't load`
         : r.ldPrice && Math.abs(r.ldPrice - r.price) > 1 ? `Structured data says ₹${r.ldPrice}` : null,
     };
