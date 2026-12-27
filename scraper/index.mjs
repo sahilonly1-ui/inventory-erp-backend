@@ -147,9 +147,36 @@ async function launch() {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 50);
 
+// Flipkart decides delivery by location. A visitor with no location set sees "Add to cart" even for
+// products it will not deliver to the showroom; with the pincode set it shows "Not deliverable at
+// your location" — which means the customer cannot buy it there: out of stock for us.
+// The pincode is set once for the browser session through Flipkart's own page API (the same call its
+// location picker makes) and kept by the session's cookies; it is set again if a page says
+// "Location not set".
+const PIN = process.env.PINCODE || '160022';
+async function flipkartPincode(page) {
+  const unset = await page.evaluate(() => /location not set/i.test(document.body?.innerText || '')).catch(() => false);
+  if (!unset) return false;
+  const status = await page.evaluate(async pin => {
+    const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', {
+      method: 'POST', credentials: 'include',
+      headers: { 'Content-Type': 'application/json', 'X-User-Agent': navigator.userAgent + ' FKUA/website/42/website/Desktop' },
+      body: JSON.stringify({ pageUri: location.pathname + location.search, locationContext: { pincode: pin }, isReloadRequest: true }),
+    });
+    return res.status;
+  }, PIN).catch(() => 0);
+  if (status !== 200) { console.log(`  flipkart: could not set pincode ${PIN} (status ${status})`); return false; }
+  await page.reload({ waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+  return true;
+}
+
 async function open(page, url, { waitPrice = true } = {}) {
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
   if (!waitPrice) { await sleep(400); return; }
+  if (/flipkart\.com/.test(url)) {
+    await page.waitForFunction(() => /₹\s?\d/.test(document.body?.innerText || ''), null, { timeout: 5_000 }).catch(() => {});
+    await flipkartPincode(page);
+  }
   await page.keyboard.press('Escape').catch(() => {}); // Flipkart's login popup
   // Wait for a rupee amount to render (Croma / Reliance draw prices with JS).
   await page.waitForFunction(() => /₹\s?\d/.test(document.body?.innerText || ''), null, { timeout: 5_000 }).catch(() => {});
@@ -1063,6 +1090,7 @@ function readPage(store) {
     });
     const notifyBtn = notifyEl || btns.some(b => /^(notify me|notify when available)$/.test(b.t));
     // "Not Available for your pincode" (Croma) means it can't be bought here: out of stock for us.
+    // Flipkart: "Not deliverable at / in your location" once the pincode is set (see flipkartPincode).
     const noDelivery = /(not available for (your|this) pin ?code|not deliverable|not serviceable|cannot be delivered|does not deliver)/.test(head);
     const unavailable = notifyBtn || noDelivery || /(currently unavailable|out of stock|sold out|coming soon)/.test(head);
     // A working Buy / Add-to-cart button for the open variant beats everything else:
@@ -1071,7 +1099,8 @@ function readPage(store) {
     if (buyable && !noDelivery) res.inStock = true;
     else if (unavailable) res.inStock = false;
     const hitBtn = btns.find(b => !b.off && BUY.test(b.t) && !/emi|pay later/.test(b.t));
-    res.stockWhy = buyable ? (hitBtn ? `button "${hitBtn.t.slice(0, 40)}"` : 'buy bar')
+    res.stockWhy = noDelivery ? 'not deliverable to the showroom pincode'
+      : buyable ? (hitBtn ? `button "${hitBtn.t.slice(0, 40)}"` : 'buy bar')
       : notifyBtn ? 'notify-me button'
       : unavailable ? 'unavailable text' : (res.inStock == null ? 'nothing' : 'structured data');
   }
