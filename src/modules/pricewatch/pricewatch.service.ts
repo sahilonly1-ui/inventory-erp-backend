@@ -984,8 +984,8 @@ export async function notWatchedCategories(): Promise<{ category: string; produc
        AND NOT (lower(COALESCE(c.name, '')) = ANY($1::text[]))
        AND (cardinality($2::text[])=0 OR lower(p.brand) = ANY($2::text[]))
        AND ${sellableStockSql('p')} > 0
-       AND NOT EXISTS (SELECT 1 FROM price_watch_group_products g JOIN price_watch_items i ON i.id=g."itemId" WHERE g."productId"=p.id AND NOT i.dismissed)
-       AND NOT EXISTS (SELECT 1 FROM price_watch_items i WHERE i."productId"=p.id AND NOT i.dismissed)
+       AND NOT EXISTS (SELECT 1 FROM price_watch_group_products g JOIN price_watch_items i ON i.id=g."itemId" WHERE g."productId"=p.id AND i.active AND NOT i.dismissed)
+       AND NOT EXISTS (SELECT 1 FROM price_watch_items i WHERE i."productId"=p.id AND i.active AND NOT i.dismissed)
      GROUP BY 1 ORDER BY COUNT(*) DESC, 1`,
     s.autoSyncCategories.map(c => c.toLowerCase()), s.autoSyncBrands.map(b => b.toLowerCase()));
 }
