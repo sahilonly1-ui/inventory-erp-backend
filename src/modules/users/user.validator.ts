@@ -11,6 +11,8 @@ export const updateUserSchema = z
   .object({
     fullName: z.string().min(2).max(120).optional(),
     isActive: z.boolean().optional(),
+    // Reset Password on the Users page. Without this line zod dropped the field.
+    password: z.string().min(8, 'Password must be at least 8 characters').max(128).optional(),
   })
   .refine((v) => Object.keys(v).length > 0, { message: 'No fields to update' });
 

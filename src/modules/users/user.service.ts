@@ -1,5 +1,5 @@
 import { prisma } from '../../config/prisma';
-import { ConflictError, NotFoundError } from '../../common/errors';
+import { ForbiddenError, ConflictError, NotFoundError } from '../../common/errors';
 import { writeAudit } from '../../common/audit.service';
 import { hashPassword } from '../../utils/password.util';
 import { userRepository } from './user.repository';
@@ -66,14 +66,19 @@ export const userService = {
     return toListItem(user);
   },
 
-  async update(id: string, input: UpdateUserInput, actorId: string, ip: string | null) {
+  async update(id: string, input: UpdateUserInput, actorId: string, ip: string | null, actorIsAdmin = false) {
     const existing = await userRepository.findById(id);
     if (!existing) throw new NotFoundError('User not found');
+
+    const { password, ...fields } = input;
+    // Someone who may only edit users must not be able to take over another account.
+    if (password && !actorIsAdmin) throw new ForbiddenError('Only an administrator can reset a password');
+    const passwordHash = password ? await hashPassword(password) : undefined; // outside the transaction, it is slow
 
     return prisma.$transaction(async (tx) => {
       const updated = await tx.user.update({
         where: { id },
-        data: { ...input, updatedBy: actorId },
+        data: { ...fields, ...(passwordHash ? { passwordHash } : {}), updatedBy: actorId },
         include: { roles: true },
       });
       await writeAudit(tx, {
@@ -82,11 +87,11 @@ export const userService = {
         entityName: 'users',
         entityId: id,
         oldValue: { fullName: existing.fullName, isActive: existing.isActive },
-        newValue: input,
+        newValue: { ...fields, ...(password ? { event: 'PASSWORD_RESET' } : {}) },   // never the password itself
         ipAddress: ip,
       });
-      // Deactivation must also kill live sessions.
-      if (input.isActive === false) {
+      // Deactivation and a new password must also kill live sessions.
+      if (input.isActive === false || password) {
         await tx.refreshToken.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date() } });
       }
       return toListItem(updated);

@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { asyncHandler } from '../../common/asyncHandler';
 import { ok } from '../../common/apiResponse';
 import { UnauthorizedError } from '../../common/errors';
+import { WILDCARD } from '../../constants/permissions';
 import { userService } from './user.service';
 
 const actor = (req: Request) => {
@@ -25,7 +26,7 @@ export const userController = {
 
   update: asyncHandler(async (req: Request, res: Response) => {
     const a = actor(req);
-    ok(res, await userService.update(req.params.id, req.body, a.id, a.ip));
+    ok(res, await userService.update(req.params.id, req.body, a.id, a.ip, req.user!.permissions.has(WILDCARD)));
   }),
 
   assignRoles: asyncHandler(async (req: Request, res: Response) => {
