@@ -1,0 +1,176 @@
+/**
+ * Needs a throwaway local Postgres with prisma/schema.sql applied (socket /tmp/pg, port 55432).
+ * Amazon is faked at fetch(). It wipes the products and Amazon tables of THAT database: never point it at Supabase.
+ * Run from the repo root: npx ts-node --transpile-only tests/amazon/fba.integration.ts
+ */
+process.env.DATABASE_URL = 'postgresql://postgres@localhost:55432/postgres';
+process.env.JWT_ACCESS_SECRET = 'x'.repeat(40); process.env.JWT_REFRESH_SECRET = 'y'.repeat(40);
+process.env.NODE_ENV = 'production'; process.env.AMAZON_POLL_MS = '20';
+for (const k of ['AMAZON_CLIENT_ID', 'AMAZON_CLIENT_SECRET', 'AMAZON_REFRESH_TOKEN', 'AMAZON_SELLER_ID', 'AMAZON_ENV', 'AMAZON_ALLOW_LIVE']) delete process.env[k];
+const B = require('path').join(__dirname, '..', '..');
+const { Pool } = require(B + '/node_modules/pg');
+const pool = new Pool({ host: '/tmp/pg', port: 55432, user: 'postgres', database: 'postgres' });
+const prismaPath = require.resolve(B + '/src/config/prisma.ts');
+require.cache[prismaPath] = { id: prismaPath, filename: prismaPath, loaded: true, exports: { prisma: { $queryRawUnsafe: async (s: string, ...p: any[]) => (await pool.query(s, p)).rows, $executeRawUnsafe: async (s: string, ...p: any[]) => (await pool.query(s, p)).rowCount } } } as any;
+
+const IN = 'A21TJRUUN4KGV';
+const calls: { method: string; path: string; q: URLSearchParams; body: any }[] = [];
+const F: any = { perm: {}, catalogue: [], opFail: null, opPolls: 1, split: false, slots: 3, putStatus: 'ACCEPTED', die: null };
+let ops = 0; const seen: Record<string, number> = {};
+let lastPlanItems: any[] = [];
+(globalThis as any).fetch = async (u: string, init: any = {}) => {
+  const url = new URL(u); const method = init.method ?? 'GET'; const path = decodeURIComponent(url.pathname);
+  const reply = (status: number, d: any) => ({ ok: status < 400, status, json: async () => d });
+  if (url.hostname === 'api.amazon.com') return reply(200, { access_token: 't', expires_in: 3600 });
+  const body = init.body ? JSON.parse(init.body) : null;
+  calls.push({ method, path, q: url.searchParams, body });
+  if (F.die && path.endsWith(F.die)) return reply(503, {});
+  const op = () => ({ operationId: `op${++ops}` });
+  if (path.includes('/operations/')) {
+    const id = path.split('/').pop()!; seen[id] = (seen[id] ?? 0) + 1;
+    if (seen[id] <= F.opPolls) return reply(200, { operationId: id, operationStatus: 'IN_PROGRESS', operationProblems: [] });
+    if (F.opFail) { const f = F.opFail; F.opFail = null; return reply(200, { operationId: id, operationStatus: 'FAILED', operationProblems: [{ severity: 'ERROR', code: 'X', message: f }] }); }
+    return reply(200, { operationId: id, operationStatus: 'SUCCESS', operationProblems: [] });
+  }
+  if (path.endsWith('/restrictions')) { const p = F.perm[url.searchParams.get('asin')!]; return reply(200, { restrictions: p ? [{ marketplaceId: IN, conditionType: 'new_new', reasons: [{ reasonCode: p, message: 'You need approval to list in this brand.', links: [{ resource: 'https://x', verb: 'GET' }] }] }] : [] }); }
+  if (path.startsWith('/catalog')) { const ean = url.searchParams.get('identifiers'); return reply(200, { items: F.catalogue.filter((c: any) => !ean || c.ean === ean).map((c: any) => ({ asin: c.asin, summaries: [{ marketplaceId: IN, itemName: c.name, brand: 'b' }], identifiers: [{ marketplaceId: IN, identifiers: [{ identifierType: 'EAN', identifier: c.ean ?? '1' }] }], images: [], productTypes: [{ marketplaceId: IN, productType: 'CELLULAR_PHONE' }] })) }); }
+  if (path.startsWith('/listings/') && method === 'PUT') return reply(200, { status: url.searchParams.get('mode') ? 'VALID' : F.putStatus, issues: [] });
+  if (method === 'POST' && path.endsWith('/inboundPlans')) { lastPlanItems = body.items; return reply(202, { inboundPlanId: 'P1', ...op() }); }
+  if (path.endsWith('/placementOptions')) return method === 'POST' ? reply(202, op()) : reply(200, { placementOptions: [{ placementOptionId: 'PO2', status: 'OFFERED', fees: [{ value: { amount: 50 } }], shipmentIds: ['S9'] }, { placementOptionId: 'PO1', status: 'OFFERED', fees: [], shipmentIds: F.split ? ['S1', 'S2'] : ['S1'] }] });
+  if (/\/shipments\/[^/]+\/items$/.test(path)) { const n = path.includes('/S2/') ? 1 : 0; return reply(200, { items: (F.split ? [lastPlanItems[n]] : lastPlanItems).map(i => ({ msku: i.msku, quantity: i.quantity })) }); }
+  if (/\/shipments\/[^/]+$/.test(path)) return reply(200, { shipmentId: path.split('/').pop(), destination: { destinationType: 'AMAZON_WAREHOUSE', warehouseId: 'ATX1' }, shipmentConfirmationId: 'FBA15' });
+  if (path.endsWith('/transportationOptions') && method === 'GET') return reply(200, { transportationOptions: [{ transportationOptionId: 'T0', shipmentId: url.searchParams.get('shipmentId'), shippingSolution: 'AMAZON_PARTNERED_CARRIER', shippingMode: 'GROUND_SMALL_PARCEL', carrier: {} }, { transportationOptionId: 'T1', shipmentId: url.searchParams.get('shipmentId'), shippingSolution: 'USE_YOUR_OWN_CARRIER', shippingMode: 'GROUND_SMALL_PARCEL', carrier: { name: 'Self' } }] });
+  if (path.endsWith('/selfShipAppointmentSlots') && method === 'GET') return reply(200, { selfShipAppointmentSlotsAvailability: { slots: Array.from({ length: F.slots }, (_, i) => ({ slotId: 'L' + (F.slots - i), slotTime: { startTime: `2027-01-0${F.slots - i}T05:00:00Z`, endTime: `2027-01-0${F.slots - i}T06:00:00Z` } })) } });
+  if (path.endsWith('/schedule')) return reply(200, { selfShipAppointmentDetails: { appointmentId: 77, appointmentStatus: 'CONFIRMED' } });
+  if (method !== 'GET') return reply(202, op());
+  throw new Error('unexpected ' + method + ' ' + path);
+};
+let failures = 0;
+const check = (n: string, a: any, e: any) => { const ok = JSON.stringify(a) === JSON.stringify(e); if (!ok) failures++; console.log(`${ok ? '  PASS' : '  FAIL'}  ${n}${ok ? '' : `\n        expected ${JSON.stringify(e)}, got ${JSON.stringify(a)}`}`); };
+const fails = async (f: () => Promise<any>) => { try { await f(); return 'no error'; } catch (e: any) { return String(e.message); } };
+const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !== 'VALIDATION_PREVIEW');
+
+(async () => {
+  const svc = require(B + '/src/modules/amazon/listings.service.ts');
+  const sh = require(B + '/src/modules/amazon/shipments.service.ts');
+  const { saveSettings } = require(B + '/src/modules/amazon/store.ts');
+  const db = (s: string, ...p: any[]) => pool.query(s, p);
+  for (const t of ['amazon_shipments', 'amazon_listings', 'amazon_brands', 'amazon_sync_log', 'amazon_links', 'amazon_settings', 'imei_inventory', 'stock_levels', 'products', 'warehouses']) await db(`DELETE FROM ${t}`);
+  await db(`INSERT INTO warehouses (id, code, name) VALUES ('w1','W1','Main')`);
+  const prod = async (id: string, model: string, brand: string, qty: number, ean = id, mrp = 50000, cost = 30000) => {
+    await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ($1,$2,$1,$3,$4,$6,$5)`, id, ean, model, brand, mrp, cost);
+    await db(`INSERT INTO stock_levels ("productId","warehouseId",quantity) VALUES ($1,'w1',$2)`, id, qty);
+  };
+  await prod('NEO', 'Moto Edge 70 Neo 8/128GB (Pantone Milky Blue)', 'Motorola', 5, '840493632889');
+  await prod('G77', 'Moto G77 Power 5G 4/128GB (Pantone Impenetrable)', 'Motorola', 7);
+  await prod('MAG', 'Infinix Magpad Wireless Magnetic Charger (Gray)', 'Infinix', 11, '4894947017148', 999, 400);
+  await prod('SONY', 'Sony MDR-EX15AP (Black)', 'Sony', 3, '4905524938258', 999, 300);
+  await prod('OUT', 'Moto G99 4/64GB (Red)', 'Motorola', 0);
+  const st = async (id: string) => (await svc.stock()).products.find((p: any) => p.productId === id);
+  const H = 'item-name\tseller-sku\tprice\tquantity\tasin1\tproduct-id-type\tproduct-id\tfulfilment-channel\tstatus\n';
+  const R1 = 'Motorola Edge 70 Neo 5G (Pantone Milky Blue, 8GB RAM, 128GB Storage) | 45W TurboPower\tMoto Edge 70 Neo 8/128GB (Milky Blue)\t36499\t\tB0HTVNCWYD\t1\tB0HTVNCWYD\tAMAZON_IN\tActive\n';
+  const R2 = 'Motorola Moto g77 Power 5G (Pantone Impenetrable, 4GB RAM, 128GB Storage)\tMoto g77 Power black 4/128GB\t18899\t\tB0HJZK7W94\t1\tB0HJZK7W94\tAMAZON_IN\tActive\n';
+  const R3 = 'Motorola Moto g77 Power 5G Pantone Impenetrable 4GB RAM 128GB\tg77 old\t18000\t\tB0OLD00000\t1\tB0OLD00000\tAMAZON_IN\tInactive\n';
+
+  console.log('\nListings report, no Amazon connection:\n');
+  check('before the report everything is "none", known=false', [(await st('NEO')).state, (await svc.stock()).known], ['none', false]);
+  check('read', (await svc.importReport(H + R1 + R2 + R3)).listings, 3);
+  check('only products in stock are shown', (await svc.stock()).products.length, 4);
+  check('listed product found by name, memory and colour', [(await st('NEO')).state, (await st('NEO')).listing.asin], ['listed', 'B0HTVNCWYD']);
+  check('live offer comes before the old one', [(await st('G77')).listing.asin, (await st('G77')).options.length], ['B0HJZK7W94', 2]);
+  check('not listed', (await st('MAG')).state, 'none');
+  check('one page → fixed; two pages → left for the admin', (await svc.fixAll('u')).fixed, 1);
+  check('fixed', [(await st('NEO')).state, (await st('G77')).state], ['fixed', 'listed']);
+  await svc.fixListing('G77', 'Moto g77 Power black 4/128GB', 'u');
+  check('another product cannot take the same listing', /already used/.test(await fails(() => svc.fixListing('MAG', 'Moto g77 Power black 4/128GB', 'u'))), true);
+  check('no calls to Amazon so far', calls.length, 0);
+  await svc.setBrand('Sony', 'approval', 'need approval');
+  check('brand answer set by hand', (await svc.brands()).find((b: any) => b.brand === 'Sony').status, 'approval');
+  check('brand check needs the connection', /not connected/.test(await fails(() => svc.checkBrands([]))), true);
+
+  console.log('\nDraft shipment, no Amazon connection:\n');
+  check('unfixed product refused', /Choose the Amazon listing/.test(await fails(() => sh.create({ items: [{ productId: 'MAG', quantity: 1 }] }, 'u'))), true);
+  check('more than stock refused', /Not enough stock/.test(await fails(() => sh.create({ items: [{ productId: 'NEO', quantity: 6 }] }, 'u'))), true);
+  const { id } = await sh.create({ items: [{ productId: 'NEO', quantity: 2 }, { productId: 'G77', quantity: 3 }] }, 'u');
+  const get = async (i = id) => (await db(`SELECT * FROM amazon_shipments WHERE id=$1`, i)).rows[0];
+  const until = async (step: string, i = id) => { for (let k = 0; k < 400; k++) { const s = await get(i); if (s.step === step) return s; await new Promise(r => setTimeout(r, 25)); } return get(i); };
+  check('nearest warehouse in the list is the default', [(await get()).warehouse, (await get()).step], ['ATX1', 'draft']);
+  check('address is asked for first', /address/.test(await fails(() => sh.plan(id))), true);
+  await saveSettings({ address: { name: 'A', addressLine1: 'x', city: 'Chandigarh', stateOrProvinceCode: 'Chandigarh', postalCode: '160022', phoneNumber: '1' } });
+  check('locked until live is allowed', [/not open yet/.test(await fails(() => sh.plan(id))), calls.length], [true, 0]);
+
+  console.log('\nConnected. Finding pages, brands, new offer:\n');
+  Object.assign(process.env, { AMAZON_CLIENT_ID: 'c', AMAZON_CLIENT_SECRET: 's', AMAZON_REFRESH_TOKEN: 'r', AMAZON_SELLER_ID: 'ME', AMAZON_ENV: 'production' });
+  F.catalogue = [{ asin: 'B0WRONG0000', name: 'Infinix Note 40 5G (Titan Gold, 256 GB)', ean: '4894947017148' }, { asin: 'B0MAGPAD11', name: 'Infinix Magpad Wireless Magnetic Charger (Gray)' }, { asin: 'B0MAGPAD22', name: 'Infinix Magpad Magnetic Charger Gray' }];
+  const f = await svc.findPages('MAG');
+  check('first right page in Amazon\'s order is suggested, not the wrong one with our barcode', f.suggested, 'B0MAGPAD11');
+  check('the wrong page carries a reason', !!f.results.find((r: any) => r.asin === 'B0WRONG0000').note, true);
+  F.perm.B0MAGPAD22 = 'APPROVAL_REQUIRED';
+  check('approval needed → no offer', /approval/.test(await fails(() => svc.offer({ productId: 'MAG', asin: 'B0MAGPAD22', price: 700, send: true }, 'u'))), true);
+  check('above MRP refused', /MRP/.test(await fails(() => svc.offer({ productId: 'MAG', asin: 'B0MAGPAD11', price: 1200, send: false }, 'u'))), true);
+  check('no second listing on a page we already use', /already have a listing/.test(await fails(() => svc.offer({ productId: 'MAG', asin: 'B0HTVNCWYD', price: 700, send: false }, 'u'))), true);
+  calls.length = 0;
+  const pv = await svc.offer({ productId: 'MAG', asin: 'B0MAGPAD11', price: 700, productType: 'CHARGER', send: false }, 'u');
+  check('check only: valid, nothing written', [pv.valid, pv.sent, writes().length], [true, false, 0]);
+  check('sending is locked', /locked/.test(await fails(() => svc.offer({ productId: 'MAG', asin: 'B0MAGPAD11', price: 700, send: true }, 'u'))), true);
+  process.env.AMAZON_ALLOW_LIVE = 'yes';
+  check('below cost needs a yes', /below cost/.test(await fails(() => svc.offer({ productId: 'MAG', asin: 'B0MAGPAD11', price: 300, send: true }, 'u'))), true);
+  calls.length = 0;
+  const of = await svc.offer({ productId: 'MAG', asin: 'B0MAGPAD11', price: 700, send: true }, 'u');
+  const put = writes()[0];
+  check('offer sent as FBA on that page', [of.sent, writes().length, put.body.requirements, put.body.attributes.merchant_suggested_asin[0].value, put.body.attributes.fulfillment_availability[0].fulfillment_channel_code, put.body.attributes.purchasable_offer[0].our_price[0].schedule[0].value_with_tax], [true, 1, 'LISTING_OFFER_ONLY', 'B0MAGPAD11', 'AMAZON_IN', 700]);
+  check('and becomes the fixed listing', [(await st('MAG')).state, of.sku.length <= 40], ['fixed', true]);
+  F.perm.B0HTVNCWYD = 'APPROVAL_REQUIRED';
+  await svc.checkBrands(['Motorola']); for (let i = 0; i < 100 && (await svc.status()).checkingBrands; i++) await new Promise(r => setTimeout(r, 50));
+  check('brand with both answers is "mixed"', (await svc.brands()).find((b: any) => b.brand === 'Motorola').status, 'mixed');
+
+  console.log('\nShipment, step by step:\n');
+  calls.length = 0; F.opFail = 'ERROR: Moto Edge 70 Neo 8/128GB (Milky Blue) does not require labelOwner but SELLER was assigned. Accepted values: [NONE]';
+  await sh.plan(id);
+  check('double click does nothing twice', /worked on|another step/.test(await fails(() => sh.plan(id))), true);
+  const a = await until('boxes');
+  check('label owner corrected from Amazon\'s answer, then planned', calls.filter(c => c.method === 'POST' && c.path.endsWith('/inboundPlans')).map(c => c.body.items[0].labelOwner), ['SELLER', 'NONE']);
+  check('chosen warehouse is asked for', calls.find(c => c.method === 'POST' && c.path.endsWith('/placementOptions'))!.body.customPlacement[0].warehouseId, 'ATX1');
+  check('cheapest placement taken, nothing confirmed yet', [a.state.placementOptionId, calls.some(c => c.path.endsWith('/confirmation'))], ['PO1', false]);
+  const N = 'Moto Edge 70 Neo 8/128GB (Milky Blue)', G = 'Moto g77 Power black 4/128GB';
+  const box = (n: number, g: number, more = {}) => ({ shipmentId: 'S1', count: 1, length: 30, width: 20, height: 20, weight: 3, items: [{ sku: N, quantity: n }, { sku: G, quantity: g }], ...more });
+  check('boxes must add up', /must be equal/.test(await fails(() => sh.boxes(id, [box(2, 2)]))), true);
+  check('box sizes are needed', /Fill in/.test(await fails(() => sh.boxes(id, [box(2, 3, { weight: 0 })]))), true);
+  await sh.boxes(id, [box(2, 3)]); await until('ready');
+  check('waits for the admin before the final step', [calls.some(c => c.path.endsWith('/confirmation')), (await get()).step], [false, 'ready']);
+  F.die = '/confirmation';
+  check('unclear answer: not sent again by itself, goes back with the reason', [/not certain/.test(await fails(() => sh.confirm(id))), calls.filter(c => c.path.endsWith('/confirmation')).length, (await get()).step], [true, 1, 'ready']);
+  F.die = null;
+  await sh.confirm(id);
+  const t = await until('transport');
+  check('FBA number noted, only own transport offered', [t.state.parts[0].confirmationId, t.state.transport.S1.map((o: any) => o.id)], ['FBA15', ['T1']]);
+  check('can no longer be cancelled here', /Seller Central/.test(await fails(() => sh.cancel(id))), true);
+  check('unknown transport refused', /Choose how/.test(await fails(() => sh.transport(id, { S1: 'T0' }))), true);
+  await sh.transport(id, { S1: 'T1' });
+  const sl = await until('slots');
+  check('earliest time first', sl.state.slots.S1.map((o: any) => o.slotId), ['L1', 'L2', 'L3']);
+  await sh.book(id, 'S1', 'L1');
+  check('booked', [(await get()).step, (await get()).state.booked.S1.appointmentId], ['booked', 77]);
+  check('ERP stock untouched', (await st('NEO')).stock, 5);
+
+  console.log('\nOther cases:\n');
+  F.split = true;
+  const two = await sh.create({ items: [{ productId: 'NEO', quantity: 1 }, { productId: 'G77', quantity: 1 }], warehouse: 'ldx1' }, 'u');
+  await sh.plan(two.id); const b2 = await until('boxes', two.id);
+  check('Amazon splits it in two: both parts shown', b2.state.parts.map((p: any) => p.items.length), [1, 1]);
+  await sh.cancel(two.id);
+  check('cancelled before the final step, on Amazon too', [(await get(two.id)).step, calls.some(c => c.path.endsWith('/cancellation'))], ['cancelled', true]);
+  F.split = false;
+  const three = await sh.create({ items: [{ productId: 'NEO', quantity: 1 }], warehouse: 'DEL5' }, 'u');
+  F.opFail = 'Warehouse DEL5 is not available for this seller'; F.opPolls = 0;
+  await sh.plan(three.id); await new Promise(r => setTimeout(r, 1500));
+  check('Amazon refuses the warehouse → back to draft with why', [(await get(three.id)).step, /DEL5/.test((await get(three.id)).problem)], ['draft', true]);
+  await sh.setWarehouse(three.id, 'LDX1');
+  check('another warehouse can be tried', (await get(three.id)).warehouse, 'LDX1');
+  await db(`UPDATE amazon_shipments SET step='confirming', state='{"planId":"P1","ops":[]}' WHERE id=$1`, three.id);
+  await sh.list(); await new Promise(r => setTimeout(r, 300));
+  check('server stopped mid-step → not repeated, admin told', [(await get(three.id)).step, /interrupted/.test((await get(three.id)).problem)], ['ready', true]);
+
+  console.log(failures ? `\n${failures} FAILED` : '\nAll passed');
+  await pool.end(); process.exit(failures ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(1); });

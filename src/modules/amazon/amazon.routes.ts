@@ -4,11 +4,13 @@ import { ok } from '../../common/apiResponse';
 import { BadRequestError, ForbiddenError, UnauthorizedError } from '../../common/errors';
 import { authenticate } from '../../middlewares/authenticate';
 import { WILDCARD } from '../../constants/permissions';
-import * as svc from './sync.service';
+import * as svc from './listings.service';
+import * as shipments from './shipments.service';
+import { saveSettings } from './store';
 
 const router = Router();
 
-// Admins only: this decides what customers can buy on Amazon.
+// Admins only: this decides what is sold on Amazon and what is sent there.
 const adminOnly = (req: Request, _res: Response, next: NextFunction) => {
   if (!req.user) return next(new UnauthorizedError());
   if (!req.user.permissions.has(WILDCARD)) return next(new ForbiddenError('Admins only'));
@@ -17,8 +19,8 @@ const adminOnly = (req: Request, _res: Response, next: NextFunction) => {
 router.use(authenticate, adminOnly);
 
 // Service errors carry a message meant for the admin: show them as 400s.
-const h = (fn: (req: any, res: Response) => Promise<unknown>) => asyncHandler(async (req, res) => {
-  try { await fn(req, res); }
+const h = (fn: (req: any) => Promise<unknown>) => asyncHandler(async (req, res) => {
+  try { ok(res, await fn(req)); }
   catch (e: any) {
     if (e?.statusCode) throw e;
     throw new BadRequestError(String(e?.message || e));
@@ -26,21 +28,34 @@ const h = (fn: (req: any, res: Response) => Promise<unknown>) => asyncHandler(as
 });
 const me = (req: any): string | null => req.user?.id ?? null;
 
-router.get('/status', h(async (_req, res) => ok(res, await svc.status())));
-router.put('/settings', h(async (req, res) => ok(res, await svc.saveSettings(req.body ?? {}))));
-router.post('/test', h(async (_req, res) => ok(res, await svc.testConnection())));
+router.get('/status', h(() => svc.status()));
+router.put('/settings', h(req => saveSettings(req.body ?? {})));
+router.post('/test', h(() => svc.testConnection()));
 
-router.get('/candidates', h(async (req, res) => ok(res, await svc.candidates(req.query.fresh === '1'))));
-router.post('/links/exact', h(async (req, res) => ok(res, await svc.linkExact(me(req)))));
-router.put('/links/:productId', h(async (req, res) => ok(res, await svc.link(req.params.productId, String(req.body?.sku ?? ''), me(req)))));
-router.patch('/links/:productId', h(async (req, res) => ok(res, await svc.setSyncStock(req.params.productId, req.body?.syncStock === true))));
-router.delete('/links/:productId', h(async (req, res) => ok(res, await svc.unlink(req.params.productId))));
+router.get('/stock', h(() => svc.stock()));
+router.post('/listings/import', h(req => svc.importReport(String(req.body?.text ?? ''))));
+router.post('/listings/refresh', h(() => svc.refreshListings()));
+router.post('/fix-all', h(req => svc.fixAll(me(req))));
+router.put('/fix/:productId', h(req => svc.fixListing(req.params.productId, String(req.body?.sku ?? ''), me(req))));
+router.delete('/fix/:productId', h(req => svc.unfix(req.params.productId)));
 
-router.get('/not-listed', h(async (_req, res) => ok(res, await svc.notListed())));
-router.post('/not-listed/check', h(async (req, res) => ok(res, await svc.checkCatalogue(Array.isArray(req.body?.productIds) ? req.body.productIds.map(String) : []))));
+router.get('/brands', h(() => svc.brands()));
+router.put('/brands', h(req => svc.setBrand(String(req.body?.brand ?? ''), String(req.body?.status ?? ''), req.body?.note ?? null)));
+router.post('/brands/check', h(req => svc.checkBrands(Array.isArray(req.body?.brands) ? req.body.brands.map(String) : [])));
 
-// A run is a dry run unless explicitly asked otherwise.
-router.post('/run', h(async (req, res) => ok(res, await svc.run({ dry: req.body?.dry !== false, check: req.body?.check === true, confirmZeros: req.body?.confirmZeros === true, userId: me(req) }))));
-router.get('/history', h(async (req, res) => ok(res, await svc.history(Number(req.query.limit)))));
+router.get('/find/:productId', h(req => svc.findPages(req.params.productId, req.query.q ? String(req.query.q) : undefined)));
+// Only checks with Amazon unless send is exactly true.
+router.post('/offer', h(req => svc.offer({ productId: String(req.body?.productId ?? ''), asin: String(req.body?.asin ?? ''), price: Number(req.body?.price), productType: req.body?.productType ?? null, send: req.body?.send === true, belowCost: req.body?.belowCost === true }, me(req))));
+
+router.get('/shipments', h(() => shipments.list()));
+router.post('/shipments', h(req => shipments.create(req.body ?? {}, me(req))));
+router.put('/shipments/:id/warehouse', h(req => shipments.setWarehouse(req.params.id, String(req.body?.warehouse ?? ''))));
+router.post('/shipments/:id/plan', h(req => shipments.plan(req.params.id)));
+router.post('/shipments/:id/boxes', h(req => shipments.boxes(req.params.id, req.body?.boxes)));
+router.post('/shipments/:id/confirm', h(req => shipments.confirm(req.params.id)));
+router.post('/shipments/:id/transport', h(req => shipments.transport(req.params.id, req.body?.choice ?? {})));
+router.post('/shipments/:id/slots', h(req => shipments.newSlots(req.params.id)));
+router.post('/shipments/:id/book', h(req => shipments.book(req.params.id, String(req.body?.shipmentId ?? ''), String(req.body?.slotId ?? ''))));
+router.post('/shipments/:id/cancel', h(req => shipments.cancel(req.params.id)));
 
 export default router;

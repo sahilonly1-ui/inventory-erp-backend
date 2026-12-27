@@ -862,3 +862,41 @@ CREATE TABLE IF NOT EXISTS amazon_sync_log (
 );
 CREATE INDEX IF NOT EXISTS amazon_sync_log_time ON amazon_sync_log("createdAt" DESC);
 CREATE INDEX IF NOT EXISTS amazon_sync_log_run ON amazon_sync_log("runId");
+
+-- Your Amazon listings, from the All Listings report or Amazon's API
+CREATE TABLE IF NOT EXISTS amazon_listings (
+  sku TEXT PRIMARY KEY,
+  asin TEXT,
+  ean TEXT,
+  name TEXT NOT NULL,
+  price NUMERIC(12,2),
+  quantity INTEGER,
+  channel TEXT NOT NULL DEFAULT 'fba',
+  status TEXT,
+  "fbaAvailable" INTEGER,
+  "fbaInbound" INTEGER,
+  "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- May this brand be sold? Set by hand, or worked out from Amazon's own answers per product page
+CREATE TABLE IF NOT EXISTS amazon_brands (
+  "brandKey" TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  note TEXT,
+  source TEXT NOT NULL DEFAULT 'manual',
+  "checkedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- FBA shipments made from the ERP. step says how far Amazon's process has got
+CREATE TABLE IF NOT EXISTS amazon_shipments (
+  id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
+  name TEXT NOT NULL,
+  warehouse TEXT NOT NULL,
+  items JSONB NOT NULL,
+  boxes JSONB NOT NULL DEFAULT '[]',
+  step TEXT NOT NULL DEFAULT 'draft',
+  state JSONB NOT NULL DEFAULT '{}',
+  problem TEXT,
+  "createdBy" TEXT,
+  "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+  "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS amazon_shipments_time ON amazon_shipments("createdAt" DESC);

@@ -57,6 +57,6 @@ router.use('/specs', specsRoutes);
 router.use('/festive', festiveRoutes); // festival calendar for the ERP's look (public read)
 router.use('/price-watch', priceWatchRoutes); // admin-only market price tracker
 router.use('/shopify', shopifyRoutes); // admin-only ERP → Shopify stock & price sync
-router.use('/amazon', amazonRoutes); // admin-only ERP → Amazon stock sync (manual, locked until AMAZON_ALLOW_LIVE)
+router.use('/amazon', amazonRoutes); // admin-only: Amazon listings, brand checks and FBA shipments
 
 export default router;

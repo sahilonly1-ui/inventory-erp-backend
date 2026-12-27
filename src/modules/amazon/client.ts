@@ -5,7 +5,7 @@
  * database, never sent to the browser and never logged:
  *   AMAZON_CLIENT_ID, AMAZON_CLIENT_SECRET, AMAZON_REFRESH_TOKEN, AMAZON_SELLER_ID
  *   AMAZON_ENV = sandbox (default) | production
- *   AMAZON_ALLOW_LIVE = yes   without it no change can be sent to Amazon
+ *   AMAZON_ALLOW_LIVE = yes   without it nothing can be created or changed on Amazon
  */
 import { logger } from '../../config/logger';
 
@@ -63,12 +63,12 @@ async function pace(op: string, perSecond: number) {
   if (at > now) await sleep(at - now);
 }
 
-interface Call { op: string; perSecond: number; method?: 'GET' | 'PATCH'; path: string; query?: Record<string, string | string[] | undefined>; body?: unknown }
+interface Call { op: string; perSecond: number; method?: 'GET' | 'PUT' | 'POST'; once?: boolean; path: string; query?: Record<string, string | string[] | undefined>; body?: unknown }
 
 /**
- * One API call. 429, 5xx and network failures are retried. That is safe for the one
- * change this module makes too: it sets an absolute quantity, so sending it twice
- * gives the same result.
+ * One API call. 429 is always retried (Amazon did nothing). 5xx and network failures are
+ * retried too, except for calls marked `once`: those create or confirm something, and after
+ * an unclear answer they must be looked at rather than sent a second time.
  */
 export async function call<T = any>(c: Call): Promise<T> {
   const qs = Object.entries(c.query ?? {}).filter(([, v]) => v !== undefined && v !== '')
@@ -89,7 +89,12 @@ export async function call<T = any>(c: Call): Promise<T> {
         body: c.body ? JSON.stringify(c.body) : undefined,
         signal: AbortSignal.timeout(30_000),
       });
-    } catch (e: any) { last = new AmazonError(`Could not reach Amazon (${e?.name || 'network'})`); continue; }
+    } catch (e: any) {
+      last = new AmazonError(`Could not reach Amazon (${e?.name || 'network'})`);
+      if (c.once) throw new AmazonError('Amazon did not answer, so it is not certain whether this step went through. Check in Seller Central before trying again');
+      continue;
+    }
+    if (c.once && res.status >= 500) throw new AmazonError(`Amazon had a problem (${res.status}), so it is not certain whether this step went through. Check in Seller Central before trying again`, res.status);
     if (res.status === 429 || res.status >= 500) { last = new AmazonError(res.status === 429 ? 'Amazon asked us to slow down, try again in a few minutes' : `Amazon is having trouble (${res.status})`, res.status); continue; }
     const j: any = await res.json().catch(() => null);
     if (res.ok && j) return j as T;
@@ -103,10 +108,14 @@ export async function call<T = any>(c: Call): Promise<T> {
 }
 
 function needProduction() {
-  if (environment() !== 'production') throw new AmazonError("Amazon is in test (sandbox) mode, which only returns Amazon's sample answers. Your own listings can be read once Amazon approves the app and AMAZON_ENV is set to production");
+  if (environment() !== 'production') throw new AmazonError("Amazon is in test (sandbox) mode. This works once Amazon approves the app and AMAZON_ENV is set to production");
+}
+function needLive() {
+  needProduction();
+  if (!liveAllowed()) throw new AmazonError('Making changes on Amazon is locked on the server (AMAZON_ALLOW_LIVE)');
 }
 
-// ── What the sync reads ────────────────────────────────────────────────────
+// ── Reading ────────────────────────────────────────────────────────────────
 export async function participations() {
   const r = await call({ op: 'participations', perSecond: 1, path: '/sellers/v1/marketplaceParticipations' });
   return (r.payload ?? []).map((p: any) => ({ id: p.marketplace?.id, name: p.marketplace?.name, store: p.storeName, active: !!p.participation?.isParticipating, suspended: !!p.participation?.hasSuspendedListings }));
@@ -132,7 +141,7 @@ function toListing(it: any): Listing {
     createdDate: s?.createdDate ?? null,
   };
 }
-const INCLUDE = ['summaries', 'attributes', 'offers', 'fulfillmentAvailability', 'issues', 'productTypes'];
+const INCLUDE = ['summaries', 'attributes', 'offers', 'fulfillmentAvailability', 'issues'];
 const search = (query: Record<string, string | string[] | undefined>) => call({
   op: 'searchListings', perSecond: 4, path: `/listings/2021-08-01/items/${encodeURIComponent(sellerId())}`,
   query: { marketplaceIds: MARKETPLACE_ID, includedData: INCLUDE, pageSize: '20', ...query },
@@ -165,74 +174,98 @@ export async function allListings(): Promise<{ listings: Listing[]; complete: bo
   return { listings: [...out.values()], complete: false };
 }
 
-/** Fresh details of particular SKUs, 20 per call. */
-export async function listingsBySku(skus: string[]): Promise<Map<string, Listing>> {
+/** Stock at Amazon and on its way there, per SKU. */
+export async function fbaStock(): Promise<Map<string, { available: number; inbound: number }>> {
   needProduction();
-  const out = new Map<string, Listing>();
-  // The list is comma-separated, so a SKU that contains a comma is asked for on its own.
-  const plain = skus.filter(s => !s.includes(','));
-  for (let i = 0; i < plain.length; i += 20) {
-    const r = await search({ identifiersType: 'SKU', identifiers: plain.slice(i, i + 20) });
-    for (const it of r.items ?? []) out.set(it.sku, toListing(it));
-  }
-  for (const sku of skus.filter(s => s.includes(','))) {
-    try {
-      out.set(sku, toListing(await call({ op: 'getListing', perSecond: 4, path: `/listings/2021-08-01/items/${encodeURIComponent(sellerId())}/${encodeURIComponent(sku)}`, query: { marketplaceIds: MARKETPLACE_ID, includedData: INCLUDE } })));
-    } catch (e: any) { if (e?.httpStatus !== 404) throw e; }
-  }
-  return out;
-}
-
-/** Seller-shipped orders of the last 30 days that are not shipped yet. No customer details are requested. */
-export async function openOrders(): Promise<any[]> {
-  needProduction();
-  const out: any[] = [];
-  const createdAfter = new Date(Date.now() - 30 * 86_400_000).toISOString();
-  let paginationToken: string | undefined;
-  for (let page = 0; page < 10; page++) {
-    const r = await call({ op: 'searchOrders', perSecond: 1, path: '/orders/2026-01-01/orders', query: {
-      createdAfter, marketplaceIds: MARKETPLACE_ID, fulfilledBy: 'MERCHANT', fulfillmentStatuses: ['PENDING', 'UNSHIPPED', 'PARTIALLY_SHIPPED'],
-      includedData: 'FULFILLMENT', maxResultsPerPage: '100', paginationToken } });
-    out.push(...(r.orders ?? []));
-    paginationToken = r.pagination?.nextToken;
-    if (!paginationToken) return out;
-  }
-  // Working out stock from half the orders could sell a unit twice.
-  throw new AmazonError('More than 1,000 open Amazon orders, so stock was not worked out');
-}
-
-/** Products already in Amazon's catalogue for these barcodes (up to 20). */
-export async function catalogueByEan(eans: string[]): Promise<{ asin: string; name: string; brand: string | null; eans: string[] }[]> {
-  needProduction();
-  const out: { asin: string; name: string; brand: string | null; eans: string[] }[] = [];
-  let pageToken: string | undefined;
-  for (let page = 0; page < 5; page++) {
-    const r = await call({ op: 'catalogue', perSecond: 1.5, path: '/catalog/2022-04-01/items', query: {
-      identifiersType: 'EAN', identifiers: eans, marketplaceIds: MARKETPLACE_ID, includedData: ['summaries', 'identifiers'], pageSize: '20', pageToken } });
-    for (const it of r.items ?? []) {
-      const s = (it.summaries ?? []).find((v: any) => v.marketplaceId === MARKETPLACE_ID);
-      const ids = (it.identifiers ?? []).filter((v: any) => v.marketplaceId === MARKETPLACE_ID).flatMap((v: any) => v.identifiers ?? []);
-      out.push({ asin: it.asin, name: s?.itemName ?? it.asin, brand: s?.brand ?? null, eans: ids.map((v: any) => String(v.identifier)) });
+  const out = new Map<string, { available: number; inbound: number }>();
+  let nextToken: string | undefined;
+  for (let page = 0; page < 200; page++) {
+    const r = await call({ op: 'fbaStock', perSecond: 1.8, path: '/fba/inventory/v1/summaries', query: { details: 'true', granularityType: 'Marketplace', granularityId: MARKETPLACE_ID, marketplaceIds: MARKETPLACE_ID, nextToken } });
+    for (const s of r.payload?.inventorySummaries ?? []) {
+      const d = s.inventoryDetails ?? {};
+      const cur = out.get(s.sellerSku) ?? { available: 0, inbound: 0 };
+      cur.available += Number(d.fulfillableQuantity ?? 0);
+      cur.inbound += Number(d.inboundWorkingQuantity ?? 0) + Number(d.inboundShippedQuantity ?? 0) + Number(d.inboundReceivingQuantity ?? 0);
+      out.set(s.sellerSku, cur);
     }
-    pageToken = r.pagination?.nextToken;
-    if (!pageToken) break;
+    nextToken = r.pagination?.nextToken;
+    if (!nextToken) return out;
   }
   return out;
 }
 
-/**
- * Sets the quantity of one seller-shipped listing. With preview = true Amazon only
- * checks the change and saves nothing. "merge" leaves handling time etc. as they are.
- */
-export async function setQuantity(sku: string, productType: string, quantity: number, preview: boolean): Promise<{ status: string; problems: string[] }> {
+export interface CatalogueItem { asin: string; name: string; brand: string | null; ean: string | null; eans: string[]; image: string | null; productType: string | null }
+/** Amazon's own search, in the order Amazon returns it. */
+export async function searchCatalogue(q: { ean?: string; keywords?: string }): Promise<CatalogueItem[]> {
   needProduction();
-  if (!preview && !liveAllowed()) throw new AmazonError('Changes to Amazon are locked on the server (AMAZON_ALLOW_LIVE)');
-  if (!Number.isInteger(quantity) || quantity < 0) throw new AmazonError('Bad quantity');
+  const r = await call({ op: 'catalogue', perSecond: 1.5, path: '/catalog/2022-04-01/items', query: {
+    ...(q.ean ? { identifiersType: 'EAN', identifiers: q.ean } : { keywords: String(q.keywords ?? '').replace(/,/g, ' ').trim() }),
+    marketplaceIds: MARKETPLACE_ID, includedData: ['summaries', 'identifiers', 'images', 'productTypes'], pageSize: q.ean ? '10' : '15' } });
+  const here = (a: any[] | undefined) => (a ?? []).find((v: any) => v.marketplaceId === MARKETPLACE_ID);
+  return (r.items ?? []).filter((it: any) => here(it.summaries)?.itemClassification !== 'VARIATION_PARENT').map((it: any) => {
+    const s = here(it.summaries);
+    const eans = (here(it.identifiers)?.identifiers ?? []).filter((v: any) => ['EAN', 'UPC', 'GTIN'].includes(v.identifierType)).map((v: any) => String(v.identifier));
+    const im = here(it.images)?.images ?? [];
+    const main = im.filter((x: any) => x.variant === 'MAIN').sort((a: any, b: any) => Math.abs((a.height ?? 0) - 160) - Math.abs((b.height ?? 0) - 160))[0];
+    return { asin: it.asin, name: s?.itemName ?? it.asin, brand: s?.brand ?? null, ean: eans[0] ?? null, eans, image: main?.link ?? null, productType: here(it.productTypes)?.productType ?? null };
+  });
+}
+
+export interface Permission { status: 'ok' | 'approval' | 'blocked'; message: string | null; link: string | null }
+/** May this account sell a new unit on this product page? */
+export async function permission(asin: string): Promise<Permission> {
+  needProduction();
+  const r = await call({ op: 'restrictions', perSecond: 4, path: '/listings/2021-08-01/restrictions', query: { asin, conditionType: 'new_new', sellerId: sellerId(), marketplaceIds: MARKETPLACE_ID } });
+  const reasons = (r.restrictions ?? []).filter((x: any) => x.marketplaceId === MARKETPLACE_ID && (!x.conditionType || x.conditionType === 'new_new')).flatMap((x: any) => x.reasons ?? []);
+  if (!reasons.length) return { status: 'ok', message: null, link: null };
+  const need = reasons.every((x: any) => x.reasonCode === 'APPROVAL_REQUIRED');
+  return { status: need ? 'approval' : 'blocked', message: String(reasons[0].message ?? ''), link: reasons.flatMap((x: any) => x.links ?? [])[0]?.resource ?? null };
+}
+
+// ── New offer on an existing Amazon page ───────────────────────────────────
+/**
+ * Adds our offer (FBA) to an existing product page. With preview = true Amazon only checks
+ * it and saves nothing.
+ */
+export async function putOffer(o: { sku: string; asin: string; price: number; productType: string | null; channelCode: string }, preview: boolean): Promise<{ status: string; problems: string[] }> {
+  if (preview) needProduction(); else needLive();
+  const m = { marketplace_id: MARKETPLACE_ID };
   const r = await call({
-    op: preview ? 'previewListing' : 'patchListing', perSecond: preview ? 0.9 : 4, method: 'PATCH',
-    path: `/listings/2021-08-01/items/${encodeURIComponent(sellerId())}/${encodeURIComponent(sku)}`,
+    op: preview ? 'previewOffer' : 'putOffer', perSecond: preview ? 0.9 : 4, method: 'PUT',   // same SKU, same result: safe to retry
+    path: `/listings/2021-08-01/items/${encodeURIComponent(sellerId())}/${encodeURIComponent(o.sku)}`,
     query: { marketplaceIds: MARKETPLACE_ID, includedData: 'issues', mode: preview ? 'VALIDATION_PREVIEW' : undefined },
-    body: { productType, patches: [{ op: 'merge', path: '/attributes/fulfillment_availability', value: [{ fulfillment_channel_code: 'DEFAULT', quantity }] }] },
+    body: { productType: o.productType || 'PRODUCT', requirements: 'LISTING_OFFER_ONLY', attributes: {
+      condition_type: [{ value: 'new_new', ...m }],
+      merchant_suggested_asin: [{ value: o.asin, ...m }],
+      purchasable_offer: [{ currency: 'INR', our_price: [{ schedule: [{ value_with_tax: o.price }] }], ...m }],
+      fulfillment_availability: [{ fulfillment_channel_code: o.channelCode }],
+    } },
   });
   return { status: String(r.status ?? ''), problems: (r.issues ?? []).filter((i: any) => i.severity === 'ERROR').map((i: any) => String(i.message ?? '')) };
 }
+
+// ── FBA inbound (Amazon's India steps) ─────────────────────────────────────
+const IN = '/inbound/fba/2024-03-20';
+const plan = (id: string) => `${IN}/inboundPlans/${encodeURIComponent(id)}`;
+const ship = (p: string, s: string) => `${plan(p)}/shipments/${encodeURIComponent(s)}`;
+const get = (op: string, path: string, query?: any) => { needProduction(); return call({ op, perSecond: 1.8, path, query }); };
+const post = (op: string, path: string, body: unknown = {}) => { needLive(); return call({ op, perSecond: 1.8, method: 'POST', path, body, once: true }); };
+
+export interface InItem { msku: string; quantity: number; labelOwner: string; prepOwner: string }
+export const inbound = {
+  operation: (id: string) => get('operation', `${IN}/operations/${encodeURIComponent(id)}`),
+  createPlan: (name: string, sourceAddress: unknown, items: InItem[]) => post('createPlan', `${IN}/inboundPlans`, { name, destinationMarketplaces: [MARKETPLACE_ID], sourceAddress, items }),
+  /** India only: the whole plan goes to the warehouse chosen in the ERP. */
+  generatePlacement: (p: string, warehouseId: string, items: InItem[]) => post('generatePlacement', `${plan(p)}/placementOptions`, { customPlacement: [{ warehouseId, items }] }),
+  placements: (p: string) => get('placements', `${plan(p)}/placementOptions`, { pageSize: '20' }),
+  shipment: (p: string, s: string) => get('shipment', ship(p, s)),
+  setPacking: (p: string, packageGroupings: unknown[]) => post('setPacking', `${plan(p)}/packingInformation`, { packageGroupings }),
+  confirmPlacement: (p: string, o: string) => post('confirmPlacement', `${plan(p)}/placementOptions/${encodeURIComponent(o)}/confirmation`),
+  generateTransport: (p: string, placementOptionId: string, configs: unknown[]) => post('generateTransport', `${plan(p)}/transportationOptions`, { placementOptionId, shipmentTransportationConfigurations: configs }),
+  transports: (p: string, placementOptionId: string, shipmentId: string) => get('transports', `${plan(p)}/transportationOptions`, { pageSize: '20', placementOptionId, shipmentId }),
+  confirmTransport: (p: string, transportationSelections: unknown[]) => post('confirmTransport', `${plan(p)}/transportationOptions/confirmation`, { transportationSelections }),
+  generateSlots: (p: string, s: string) => post('generateSlots', `${ship(p, s)}/selfShipAppointmentSlots`),
+  slots: (p: string, s: string) => get('slots', `${ship(p, s)}/selfShipAppointmentSlots`, { pageSize: '100' }),
+  book: (p: string, s: string, slotId: string, reasonComment?: string) => post('book', `${ship(p, s)}/selfShipAppointmentSlots/${encodeURIComponent(slotId)}/schedule`, reasonComment ? { reasonComment } : {}),
+  cancelPlan: (p: string) => { needLive(); return call({ op: 'cancelPlan', perSecond: 1.8, method: 'PUT', path: `${plan(p)}/cancellation`, once: true }); },
+};
