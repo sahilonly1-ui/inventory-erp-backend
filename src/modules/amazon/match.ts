@@ -40,12 +40,13 @@ const KINDS: [string, RegExp][] = [
 ];
 /** These say what it is even when another kind is named as well ("Partybox Wireless Mic", "Watch charger"). */
 const ACCESSORY = new Set(['mic', 'case', 'charger', 'cable', 'powerbank']);
-export function kindsOf(text: string): Set<string> {
+export function kindsOf(text: string, all = false): Set<string> {
   // "with mic" and "with charger" are features, not the thing itself.
-  const t = ` ${words(text.replace(/\b(with|and|\+|&)\s+(built[- ]?in\s+|dual\s+|in[- ]?line\s+)?(mics?|microphones?|charger|adapter|cable|strap|subwoofer)\b/gi, ' ')).join(' ')} `;
+  const t = ` ${words(text.replace(/\b(with|without|no|and|\+|&)\s+(built[- ]?in\s+|dual\s+|in[- ]?line\s+)?(mics?|microphones?|charger|adapter|cable|strap|subwoofer)\b/gi, ' ')).join(' ')} `;
   const found = KINDS.filter(([, re]) => re.test(t)).map(([k]) => k);
   const accessory = found.filter(k => ACCESSORY.has(k));
-  if (accessory.length) return new Set(accessory);
+  // Further down a long title an accessory is often just a feature: then every kind that is named counts.
+  if (accessory.length && !all) return new Set(accessory);
   if (found.length) return new Set(found);
   return memOf(text).storage && /\d\s*(gb|tb)/i.test(text) ? new Set(['phone']) : new Set();
 }
@@ -72,7 +73,7 @@ function pageFacts(p: PageLite): PageFacts {
   const both = `${p.sku ?? ''} ${p.name}`, w = words(both);
   // The first part of the title and the SKU say what it is; the rest lists features and what is in the box.
   const title = headOf(p.name), k = kindsOf(`${p.sku ?? ''} ${title}`);
-  const f = { both, page: new Set(w), squashed: w.join(''), title, kinds: k.size ? k : kindsOf(p.name), mem: memOf(p.name), skuMem: memOf(String(p.sku ?? '')) };
+  const f = { both, page: new Set(w), squashed: w.join(''), title, kinds: k.size ? k : kindsOf(p.name, true), mem: memOf(p.name), skuMem: memOf(String(p.sku ?? '')) };
   pages.set(p, f); return f;
 }
 const erps = new WeakMap<object, { bw: Set<string>; kind: Set<string>; model: string[] }>();

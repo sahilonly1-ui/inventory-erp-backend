@@ -227,7 +227,7 @@ export async function permission(asin: string): Promise<Permission> {
  * Adds our offer (FBA) to an existing product page. With preview = true Amazon only checks
  * it and saves nothing.
  */
-export async function putOffer(o: { sku: string; asin: string; price: number; productType: string | null; channelCode: string }, preview: boolean): Promise<{ status: string; problems: string[] }> {
+export async function putOffer(o: { sku: string; asin: string; price: number; mrp: number | null; productType: string | null; channelCode: string }, preview: boolean): Promise<{ status: string; problems: string[] }> {
   if (preview) needProduction(); else needLive();
   const m = { marketplace_id: MARKETPLACE_ID };
   const r = await call({
@@ -237,10 +237,12 @@ export async function putOffer(o: { sku: string; asin: string; price: number; pr
     body: { productType: o.productType || 'PRODUCT', requirements: 'LISTING_OFFER_ONLY', attributes: {
       condition_type: [{ value: 'new_new', ...m }],
       merchant_suggested_asin: [{ value: o.asin, ...m }],
-      purchasable_offer: [{ currency: 'INR', our_price: [{ schedule: [{ value_with_tax: o.price }] }], ...m }],
+      // The India store wants the MRP inside the offer.
+      purchasable_offer: [{ currency: 'INR', audience: 'ALL', our_price: [{ schedule: [{ value_with_tax: o.price }] }], ...(o.mrp ? { maximum_retail_price: [{ schedule: [{ value_with_tax: o.mrp }] }] } : {}), ...m }],
       fulfillment_availability: [{ fulfillment_channel_code: o.channelCode }],
     } },
   });
+  if (r.issues?.length) logger.info({ asin: o.asin, productType: o.productType, issues: r.issues.slice(0, 10).map((i: any) => ({ code: i.code, message: i.message, severity: i.severity, names: i.attributeNames })) }, 'Amazon: notes on the offer');
   return { status: String(r.status ?? ''), problems: (r.issues ?? []).filter((i: any) => i.severity === 'ERROR').map((i: any) => String(i.message ?? '')) };
 }
 

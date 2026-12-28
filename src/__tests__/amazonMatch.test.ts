@@ -56,6 +56,8 @@ describe('cases from the real account', () => {
     ['Samsung S23 FE Silicone Case (White / Gray) (EF-PS711TWEGIN)', 'Samsung', 'Samsung Galaxy S23 FE Silicone Case, Mint and Gray', 'Samsung S23 FE Silicone Case (Mint/Gray)'],
     ['JBL Encore 2 Party Box', 'JBL', 'JBL Partybox Encore Essential2 Wireless Bluetooth Party Speaker, AI Sound Boost', 'JBL Encore Essential 2 Party Box (Black)'],
     ['Samsung S23 FE Silicone Case (White / Gray) (EF-PS711TWEGIN)', 'Samsung', 'Samsung Galaxy S23 FE Silicone Case, Graphite', 'Samsung S23 FE Silicone Case (Graphite)'],
+    ['JBL GO4 Portable Bluetooth Speaker (Sand)', 'JBL', 'JBL Go 4, Wireless Ultra Portable Bluetooth Speaker, Pro Sound, Vibrant Colors, Water & Dust Proof, Type C (Without Mic, Blue)', ''],
+    ['JBL GO4 Portable Bluetooth Speaker (Sand)', 'JBL', 'ZORBES Silicone Cover for JBL GO4 Bluetooth Speaker Precision Fit Skin', ''],
   ];
   it.each(wrong)('never sure about %s', (model, brand, name, sku) => expect(v(model, brand, name, sku)).not.toBe('same'));
   const right: [string, string, string, string][] = [
@@ -83,6 +85,7 @@ describe('cases from the real account', () => {
     ['Samsung S23 FE Silicone Case (Mint / Gray)', 'Samsung', 'Samsung Galaxy S23 FE Silicone Case, Mint and Gray', 'Samsung S23 FE Silicone Case (Mint/Gray)'],
     ['Marshall Emberton 2 Bluetooth Speaker (Black/Brass)', 'Marshall', 'Marshall Emberton II Portable Bluetooth Speaker (Black & Brass)', 'Marshall Emberton 2 (Black & Brass)'],
     ['Mi Super Bass Wireless Headphones (Black and Red)', 'Xiaomi', 'MI Super Bass Bluetooth Wireless On Ear Headphones with Mic (Black and Red)', 'Mi Super Bass Headphones (Black-Red)'],
+    ['JBL GO4 Portable Bluetooth Speaker (Sand)', 'JBL', 'JBL Go 4, Wireless Ultra Portable Bluetooth Speaker, Pro Sound, Vibrant Colors, Water & Dust Proof, Type C (Without Mic, Sand)', ''],
   ];
   it.each(right)('still finds %s', (model, brand, name, sku) => { const r = judge({ model, brand }, { name, sku }); expect([r.verdict, r.problem]).toEqual(['same', null]); });
 });
