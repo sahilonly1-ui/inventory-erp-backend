@@ -279,6 +279,8 @@ export async function offer(b: { productId: string; asin: string; price: number;
     const i = b.batteryInfo ?? {};
     info = { wh: Number(i.wh), grams: Number(i.grams), count: Number(i.count), cells: Number(i.cells) };
     if (!(info.wh > 0 && info.wh <= 1000 && info.grams > 0 && info.grams <= 20000)) throw new Error('Fill in the watt-hours and the weight of the battery');
+    // Real lithium-ion gives at most about 0.3 Wh per gram. More than that means a wrong number, often on Amazon's own page.
+    if (info.wh / info.grams > 0.4) throw new Error(`${info.wh} watt-hours cannot come from a battery of ${info.grams} g. Check both numbers with the box`);
     if (![info.count, info.cells].every(n => Number.isInteger(n) && n >= 1 && n <= 100)) throw new Error('Fill in how many batteries and cells there are');
   }
   const sku = await skuFor(p.model, b.asin);

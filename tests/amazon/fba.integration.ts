@@ -115,6 +115,7 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
   check('battery must be answered', /battery/.test(await fails(() => svc.offer({ productId: 'MAG', asin: 'B0MAGPAD11', price: 700, send: false }, 'u'))), true);
   check('battery details are needed', /watt-hours/.test(await fails(() => svc.offer({ productId: 'MAG', asin: 'B0MAGPAD11', price: 700, send: false, battery: 'inside', batteryInfo: { wh: 0, grams: 5, count: 1, cells: 1 } }, 'u'))), true);
   await svc.offer({ productId: 'MAG', asin: 'B0MAGPAD11', price: 700, productType: 'CHARGER', send: false, battery: 'inside', batteryInfo: { wh: 5.5, grams: 30, count: 1, cells: 1 } }, 'u');
+  check('impossible battery weight refused', /cannot come from/.test(await fails(() => svc.offer({ productId: 'MAG', asin: 'B0MAGPAD11', price: 700, send: false, battery: 'inside', batteryInfo: { wh: 25.9, grams: 3.7, count: 1, cells: 1 } }, 'u'))), true);
   check('sending is locked', /locked/.test(await fails(() => svc.offer({ productId: 'MAG', asin: 'B0MAGPAD11', price: 700, send: true, battery: 'none' }, 'u'))), true);
   process.env.AMAZON_ALLOW_LIVE = 'yes';
   check('below cost needs a yes', /below cost/.test(await fails(() => svc.offer({ productId: 'MAG', asin: 'B0MAGPAD11', price: 300, send: true, battery: 'none' }, 'u'))), true);
