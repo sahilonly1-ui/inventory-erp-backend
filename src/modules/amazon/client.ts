@@ -223,11 +223,15 @@ export async function permission(asin: string): Promise<Permission> {
 }
 
 // ── New offer on an existing Amazon page ───────────────────────────────────
+/** The seller's own statement about batteries. It is a safety declaration, so it always comes from the admin. */
+export const BATTERY = ['none', 'inside', 'separate'] as const;
+export type Battery = typeof BATTERY[number];
+
 /**
  * Adds our offer (FBA) to an existing product page. With preview = true Amazon only checks
  * it and saves nothing.
  */
-export async function putOffer(o: { sku: string; asin: string; price: number; mrp: number | null; productType: string | null; channelCode: string }, preview: boolean): Promise<{ status: string; problems: string[] }> {
+export async function putOffer(o: { sku: string; asin: string; price: number; mrp: number | null; battery: Battery; productType: string | null; channelCode: string }, preview: boolean): Promise<{ status: string; problems: string[] }> {
   if (preview) needProduction(); else needLive();
   const m = { marketplace_id: MARKETPLACE_ID };
   const r = await call({
@@ -240,6 +244,10 @@ export async function putOffer(o: { sku: string; asin: string; price: number; mr
       // The India store wants the MRP inside the offer.
       purchasable_offer: [{ currency: 'INR', audience: 'ALL', our_price: [{ schedule: [{ value_with_tax: o.price }] }], ...(o.mrp ? { maximum_retail_price: [{ schedule: [{ value_with_tax: o.mrp }] }] } : {}), ...m }],
       fulfillment_availability: [{ fulfillment_channel_code: o.channelCode }],
+      // Lithium batteries fall under the transport rules for dangerous goods, also inside a device.
+      supplier_declared_dg_hz_regulation: [{ value: o.battery === 'none' ? 'not_applicable' : 'transportation', ...m }],
+      batteries_required: [{ value: o.battery !== 'none', ...m }],
+      batteries_included: [{ value: o.battery !== 'none', ...m }],
     } },
   });
   if (r.issues?.length) logger.info({ asin: o.asin, productType: o.productType, issues: r.issues.slice(0, 10).map((i: any) => ({ code: i.code, message: i.message, severity: i.severity, names: i.attributeNames })) }, 'Amazon: notes on the offer');

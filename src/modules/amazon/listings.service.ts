@@ -243,7 +243,9 @@ export async function findPages(productId: string, words?: string) {
   const rows = all.map((c, i) => { const v = judge(p, { name: c.name, ean: eanAsins.has(c.asin) ? p.ean : c.ean }); return { asin: c.asin, name: c.name, brand: c.brand, image: c.image, productType: c.productType, position: byName.includes(c) ? i + 1 : null, barcode: eanAsins.has(c.asin), verdict: v.verdict, note: v.problem, permission: null as amz.Permission | null }; });
   for (const r of rows.filter(r => r.verdict !== 'no').slice(0, 6)) r.permission = await amz.permission(r.asin).catch(() => null);
   const best = rows.find(r => r.verdict === 'same' && r.permission?.status === 'ok') ?? null;
-  return { product: { productId: p.id, model: p.model, brand: p.brand, ean: p.ean, stock: Number(p.stock), mrp: p.mrp }, searched: text, suggested: best?.asin ?? null, results: rows.sort((a, b) => Number(a.verdict === 'no') - Number(b.verdict === 'no')) };
+  // Same product first, then the ones to check, the rest last. Within a group Amazon's order stays.
+  const order = { same: 0, maybe: 1, no: 2 };
+  return { product: { productId: p.id, model: p.model, brand: p.brand, ean: p.ean, stock: Number(p.stock), mrp: p.mrp }, searched: text, suggested: best?.asin ?? null, results: rows.sort((a, b) => order[a.verdict] - order[b.verdict]) };
 }
 
 // ── Adding our offer ───────────────────────────────────────────────────────
@@ -256,7 +258,7 @@ export async function skuFor(model: string, asin: string): Promise<string> {
   throw new Error('Could not make a new SKU for this product');
 }
 
-export async function offer(b: { productId: string; asin: string; price: number; productType?: string | null; send: boolean; belowCost?: boolean }, userId: string | null) {
+export async function offer(b: { productId: string; asin: string; price: number; productType?: string | null; send: boolean; belowCost?: boolean; battery?: string | null }, userId: string | null) {
   const [p] = await q(`SELECT * FROM (${productsSql}) t WHERE t.id=$1`, b.productId);
   if (!p) throw new Error('ERP product not found');
   if (!/^[A-Z0-9]{10}$/.test(b.asin)) throw new Error('Choose an Amazon page first');
@@ -270,8 +272,10 @@ export async function offer(b: { productId: string; asin: string; price: number;
   if (b.send && low && !b.belowCost) throw new Error(`Price is below cost (₹${p.cost}). Confirm that this is right`);
   const perm = await amz.permission(b.asin);
   if (perm.status !== 'ok') throw new Error(`Amazon does not let you sell here yet: ${perm.message ?? 'approval needed'}`);
+  const battery = amz.BATTERY.find(v => v === b.battery);
+  if (!battery) throw new Error('Say whether this product has a battery');
   const sku = await skuFor(p.model, b.asin);
-  const o = { sku, asin: b.asin, price, mrp: Number(p.mrp) > 0 ? Number(p.mrp) : null, productType: /^[A-Z0-9_]{2,60}$/.test(b.productType ?? '') ? b.productType! : null, channelCode: 'AMAZON_IN' };
+  const o = { sku, asin: b.asin, price, mrp: Number(p.mrp) > 0 ? Number(p.mrp) : null, battery, productType: /^[A-Z0-9_]{2,60}$/.test(b.productType ?? '') ? b.productType! : null, channelCode: 'AMAZON_IN' };
   if (!o.mrp) throw new Error('Amazon India needs the MRP. Fill it in Product Master first');
   const check = await amz.putOffer(o, true);
   if (check.status !== 'VALID') return { sent: false, valid: false, sku, belowCost: low, problems: check.problems.length ? check.problems : [`Amazon answered ${check.status || 'nothing'}`] };
@@ -281,7 +285,7 @@ export async function offer(b: { productId: string; asin: string; price: number;
   await x(`INSERT INTO amazon_listings (sku, asin, ean, name, price, channel, status) VALUES ($1,$2,$3,$4,$5,'fba','New') ON CONFLICT (sku) DO NOTHING`, sku, b.asin, p.ean, p.model, price);
   index = null;
   await fixListing(b.productId, sku, userId);
-  await x(`INSERT INTO amazon_sync_log ("runId", "productId", sku, name, status, reason, dry, "createdBy") VALUES (gen_random_uuid()::text,$1,$2,$3,'listed',$4,false,$5)`, b.productId, sku, p.model, `New offer on ${b.asin} at ₹${price}`, userId);
+  await x(`INSERT INTO amazon_sync_log ("runId", "productId", sku, name, status, reason, dry, "createdBy") VALUES (gen_random_uuid()::text,$1,$2,$3,'listed',$4,false,$5)`, b.productId, sku, p.model, `New offer on ${b.asin} at ₹${price}, battery: ${battery}`, userId);
   logger.info({ sku, asin: b.asin }, 'Amazon: new offer sent');
   return { sent: true, valid: true, sku, belowCost: low, problems: [] };
 }

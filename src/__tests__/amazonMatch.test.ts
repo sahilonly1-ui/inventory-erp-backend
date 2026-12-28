@@ -58,6 +58,7 @@ describe('cases from the real account', () => {
     ['Samsung S23 FE Silicone Case (White / Gray) (EF-PS711TWEGIN)', 'Samsung', 'Samsung Galaxy S23 FE Silicone Case, Graphite', 'Samsung S23 FE Silicone Case (Graphite)'],
     ['JBL GO4 Portable Bluetooth Speaker (Sand)', 'JBL', 'JBL Go 4, Wireless Ultra Portable Bluetooth Speaker, Pro Sound, Vibrant Colors, Water & Dust Proof, Type C (Without Mic, Blue)', ''],
     ['JBL GO4 Portable Bluetooth Speaker (Sand)', 'JBL', 'ZORBES Silicone Cover for JBL GO4 Bluetooth Speaker Precision Fit Skin', ''],
+    ['JBL GO4 Portable Bluetooth Speaker (Sand)', 'JBL', 'ZORBES Compatible with JBL GO4, Bluetooth Speaker Silicone Cover, Precision-fit, Anti-Slip Skin Cover', ''],
   ];
   it.each(wrong)('never sure about %s', (model, brand, name, sku) => expect(v(model, brand, name, sku)).not.toBe('same'));
   const right: [string, string, string, string][] = [

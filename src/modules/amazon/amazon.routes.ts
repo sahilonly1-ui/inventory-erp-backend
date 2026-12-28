@@ -45,7 +45,7 @@ router.post('/brands/check', h(req => svc.checkBrands(Array.isArray(req.body?.br
 
 router.get('/find/:productId', h(req => svc.findPages(req.params.productId, req.query.q ? String(req.query.q) : undefined)));
 // Only checks with Amazon unless send is exactly true.
-router.post('/offer', h(req => svc.offer({ productId: String(req.body?.productId ?? ''), asin: String(req.body?.asin ?? ''), price: Number(req.body?.price), productType: req.body?.productType ?? null, send: req.body?.send === true, belowCost: req.body?.belowCost === true }, me(req))));
+router.post('/offer', h(req => svc.offer({ productId: String(req.body?.productId ?? ''), asin: String(req.body?.asin ?? ''), price: Number(req.body?.price), productType: req.body?.productType ?? null, send: req.body?.send === true, belowCost: req.body?.belowCost === true, battery: req.body?.battery ?? null }, me(req))));
 
 router.get('/shipments', h(() => shipments.list()));
 router.post('/shipments', h(req => shipments.create(req.body ?? {}, me(req))));

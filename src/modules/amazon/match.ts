@@ -73,7 +73,7 @@ function pageFacts(p: PageLite): PageFacts {
   const both = `${p.sku ?? ''} ${p.name}`, w = words(both);
   // The first part of the title and the SKU say what it is; the rest lists features and what is in the box.
   const title = headOf(p.name), k = kindsOf(`${p.sku ?? ''} ${title}`);
-  const f = { both, page: new Set(w), squashed: w.join(''), title, kinds: k.size ? k : kindsOf(p.name, true), mem: memOf(p.name), skuMem: memOf(String(p.sku ?? '')) };
+  const f = { both, page: new Set(w), squashed: w.join(''), title, kinds: k.size ? k : kindsOf(p.name, !/\bcompatible (with|for)\b/i.test(title)), mem: memOf(p.name), skuMem: memOf(String(p.sku ?? '')) };
   pages.set(p, f); return f;
 }
 const erps = new WeakMap<object, { bw: Set<string>; kind: Set<string>; model: string[] }>();
