@@ -108,6 +108,7 @@ export async function brandAnswers(brands: string[]) {
   }
 }
 
+let told = false;
 /** Every 15 minutes: read the listings once a day, then check what has not been checked today. A restart just carries on. */
 export async function tick() {
   if (!connected() || job) return;
@@ -119,5 +120,6 @@ export async function tick() {
     if (!tried || Date.now() - new Date(tried).getTime() > 3 * 3600_000) { await setMeta('listingsTriedAt', new Date().toISOString()); await svc.refreshListings(); while (svc.isRefreshing()) await new Promise(r => setTimeout(r, 3000)); }
   }
   if (svc.isRefreshing()) return;
+  if (!told) { told = true; import('./prices.service').then(m => m.priceHealth()).catch(() => undefined); }
   await checkPages();
 }

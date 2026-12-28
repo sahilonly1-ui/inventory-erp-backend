@@ -66,7 +66,7 @@ export async function readPrices(ids?: string[]): Promise<void> {
       }
     }
     if (!ids) await setMeta('pricesInfo', { at: new Date().toISOString(), entries: saved, pages: asins.length });
-    logger.info({ entries: saved, pages: asins.length }, 'Amazon: market prices read');
+    logger.info({ entries: saved, pages: asins.length, withPrice: [...prices.values()].filter(p => p.price).length }, 'Amazon: market prices read');
     forgetList();
   } catch (e: any) { logger.warn({ err: e?.message }, 'Amazon: market prices not read'); }
   finally {
@@ -74,4 +74,11 @@ export async function readPrices(ids?: string[]): Promise<void> {
     const next = again; again = null;
     if (next) void readPrices([...next]);
   }
+}
+
+/** For the server log after a start: how many pages have a price, and how the entries were saved. */
+export async function priceHealth() {
+  const [a] = await q(`SELECT COUNT(*)::int AS pages, COUNT(price)::int AS priced, MIN(price)::float AS lowest, MAX(price)::float AS highest FROM amazon_prices`);
+  const b = await q(`SELECT status, COUNT(*)::int AS n FROM (SELECT DISTINCT ON ("itemId") "itemId", status FROM price_snapshots WHERE store='amazon' AND method='amazon-api' ORDER BY "itemId", "fetchedAt" DESC) t GROUP BY status`);
+  logger.info({ ...a, entries: b }, 'Amazon: price health');
 }
