@@ -157,58 +157,74 @@ const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 5
 // throwaway browser session instead: one Flipkart page there, and for each product one call to
 // Flipkart's own page API (the call its location picker makes) with the pincode.
 const PIN = process.env.PINCODE || '160022';
-let fkSide = null, fkSideFails = 0, fkRenewals = 0, fkXua = null;
+let fkSide = null, fkSideFails = 0, fkRenewals = 0, fkXua = null, fkQueue = Promise.resolve();
 function watchFlipkartUa(context) {
   context.on('request', r => { if (/rome\.api\.flipkart\.com/.test(r.url())) { const h = r.headers()['x-user-agent']; if (h) fkXua = h; } });
 }
-function flipkartSidePage(mainCtx) {
-  // The promise is kept, so products read at the same time share one session.
-  return fkSide ??= (async () => {
-    const browser = mainCtx.browser();
-    if (!browser) return null;
-    const ctx = await browser.newContext({ userAgent: UA, locale: 'en-IN', timezoneId: 'Asia/Kolkata', viewport: { width: 1366, height: 900 }, extraHTTPHeaders: { 'Accept-Language': 'en-IN,en;q=0.9' } });
-    await ctx.addInitScript(() => { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); });
-    watchFlipkartUa(ctx);
-    await ctx.route('**/*', route => (['image', 'media', 'font'].includes(route.request().resourceType()) ? route.abort() : route.continue()));
-    const page = await ctx.newPage();
-    await page.goto('https://www.flipkart.com/', { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
-    await sleep(5000);
-    return page;
-  })();
+/** The separate session: { page, warm }. warm = Flipkart has already taken the pincode in it. */
+async function flipkartSideSession(mainCtx) {
+  if (fkSide) return fkSide;
+  const browser = mainCtx.browser();
+  if (!browser) return null;
+  const ctx = await browser.newContext({ userAgent: UA, locale: 'en-IN', timezoneId: 'Asia/Kolkata', viewport: { width: 1366, height: 900 }, extraHTTPHeaders: { 'Accept-Language': 'en-IN,en;q=0.9' } });
+  await ctx.addInitScript(() => { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); });
+  watchFlipkartUa(ctx);
+  await ctx.route('**/*', route => (['image', 'media', 'font'].includes(route.request().resourceType()) ? route.abort() : route.continue()));
+  const page = await ctx.newPage();
+  await page.goto('https://www.flipkart.com/', { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+  await sleep(5000);
+  return (fkSide = { page, warm: false });
 }
 /**
  * The product as a customer at the showroom's pincode gets it: { price, mrp, buyable }, or null when
  * Flipkart doesn't answer — the reading then goes out without a pincode and is not used for the website.
+ * One product at a time: see the note on the first answer below.
  */
-async function flipkartAtPin(mainCtx, url) {
+function flipkartAtPin(mainCtx, url) {
+  const next = fkQueue.then(() => flipkartAtPinNow(mainCtx, url)).catch(() => null);
+  fkQueue = next;
+  return next;
+}
+async function flipkartAtPinNow(mainCtx, url) {
   if (fkSideFails >= 4) {
     // Refused several times in a row: a new session, a few times per run; then stop slowing pages down.
     if (fkRenewals >= 4) return null;
     fkRenewals++; fkSideFails = 0;
     const old = fkSide; fkSide = null;
-    Promise.resolve(old).then(p => p?.context().close()).catch(() => {});
+    await old?.page.context().close().catch(() => {});
   }
+  const miss = () => { fkSideFails++; console.log(`  flipkart: price for ${PIN} not answered`); return null; };
   try {
-    const page = await flipkartSidePage(mainCtx);
-    if (!page) return null;
+    const side = await flipkartSideSession(mainCtx);
+    if (!side) return null;
     const u = new URL(url);
-    let t = null;
-    for (let k = 0; k < 3 && !t; k++) {
-      if (k) await sleep(2500);
-      t = await page.evaluate(async ({ pin, xua, pageUri }) => {
-        const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', {
-          method: 'POST', credentials: 'include',
-          headers: { 'Content-Type': 'application/json', 'X-User-Agent': xua || (navigator.userAgent + ' FKUA/msite/0.0.4/msite/Mobile') },
-          body: JSON.stringify({ pageUri, locationContext: { pincode: pin }, isReloadRequest: true }),
-        });
-        return res.status === 200 ? await res.text() : null;
-      }, { pin: PIN, xua: fkXua, pageUri: u.pathname + u.search }).catch(() => null);
+    const ask = async () => {
+      for (let k = 0; k < 3; k++) {
+        if (k) await sleep(2500);
+        const t = await side.page.evaluate(async ({ pin, xua, pageUri }) => {
+          const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', {
+            method: 'POST', credentials: 'include',
+            headers: { 'Content-Type': 'application/json', 'X-User-Agent': xua || (navigator.userAgent + ' FKUA/msite/0.0.4/msite/Mobile') },
+            body: JSON.stringify({ pageUri, locationContext: { pincode: pin }, isReloadRequest: true }),
+          });
+          return res.status === 200 ? await res.text() : null;
+        }, { pin: PIN, xua: fkXua, pageUri: u.pathname + u.search }).catch(() => null);
+        if (t) return t;
+      }
+      return null;
+    };
+    // The FIRST answer of a session only takes the pincode: its price is still the no-location one
+    // (Poco C71: ₹8,999, then ₹12,999 from the second answer on). It is always thrown away.
+    if (!side.warm) {
+      if (!(await ask())) return miss();
+      side.warm = true;
+      await sleep(1200);
     }
-    const out = parseFlipkartPin(t, PIN);
-    if (!out) { fkSideFails++; console.log(`  flipkart: price for ${PIN} not answered`); return null; }
+    const out = parseFlipkartPin(await ask(), PIN);
+    if (!out) return miss();
     fkSideFails = 0;
     return out;
-  } catch { fkSideFails++; return null; }
+  } catch { return miss(); }
 }
 
 async function open(page, url, { waitPrice = true } = {}) {

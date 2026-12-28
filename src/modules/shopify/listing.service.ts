@@ -193,7 +193,7 @@ export async function botJobs(limit = 5) {
 
 export interface PageResult {
   ok: boolean; error?: string; title?: string; family?: string; images?: string[]; highlights?: string[]; description?: string;
-  showcase?: string[]; variants?: { family?: string; url?: string; colour?: string; ram?: number | null; storage?: number | null; price?: number | null; mrp?: number | null; inStock?: boolean | null; images?: string[] }[];
+  showcase?: string[]; variants?: { family?: string; url?: string; colour?: string; ram?: number | null; storage?: number | null; price?: number | null; mrp?: number | null; inStock?: boolean | null; pincode?: string | null; images?: string[] }[];
 }
 
 const numOrNull = (v: unknown) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; };
