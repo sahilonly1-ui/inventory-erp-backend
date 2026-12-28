@@ -66,14 +66,14 @@ const headOf = (name: string) => name.split(/[|(,]|\s-\s/)[0];
 
 // Working out what a name says is the slow part, and each name is compared hundreds of times: remember it per object.
 type Erp = { model: string; brand: string; ean?: string | null; category?: string | null };
-interface PageFacts { both: string; page: Set<string>; squashed: string; title: string; kinds: Set<string>; mem: ReturnType<typeof memOf>; skuMem: ReturnType<typeof memOf> }
+interface PageFacts { both: string; page: Set<string>; glue: Set<string>; squashed: string; title: string; kinds: Set<string>; mem: ReturnType<typeof memOf>; skuMem: ReturnType<typeof memOf> }
 const pages = new WeakMap<object, PageFacts>();
 function pageFacts(p: PageLite): PageFacts {
   const old = pages.get(p); if (old) return old;
   const both = `${p.sku ?? ''} ${p.name}`, w = words(both);
   // The first part of the title and the SKU say what it is; the rest lists features and what is in the box.
   const title = headOf(p.name), k = kindsOf(`${p.sku ?? ''} ${title}`);
-  const f = { both, page: new Set(w), squashed: w.join(''), title, kinds: k.size ? k : kindsOf(p.name, !/\bcompatible (with|for)\b/i.test(title)), mem: memOf(p.name), skuMem: memOf(String(p.sku ?? '')) };
+  const f = { both, page: new Set(w), glue: new Set(w.flatMap(t => { const m = t.match(/^([a-z]{2,})(\d+\+?)$/); return m ? [m[1], `${m[1]}|${m[2]}`] : []; })), squashed: w.join(''), title, kinds: k.size ? k : kindsOf(p.name, !/\bcompatible (with|for)\b/i.test(title)), mem: memOf(p.name), skuMem: memOf(String(p.sku ?? '')) };
   pages.set(p, f); return f;
 }
 const erps = new WeakMap<object, { bw: Set<string>; kind: Set<string>; model: string[] }>();
@@ -86,17 +86,19 @@ function erpFacts(e: Erp) {
 
 export function judge(erp: { model: string; brand: string; ean?: string | null; category?: string | null }, p: PageLite): Verdict {
   const byBarcode = bare(erp.ean).length >= 7 && bare(erp.ean) === bare(p.ean);
-  const { both, page, squashed, title, kinds: theirKind, mem: b, skuMem: c } = pageFacts(p);
+  const { both, page, glue, squashed, title, kinds: theirKind, mem: b, skuMem: c } = pageFacts(p);
   const { bw, kind, model } = erpFacts(erp);
   const has = (t: string) => page.has(t) || (t.length >= 3 && /\d/.test(t) && squashed.includes(t));
   const no = (problem: string, score = 0): Verdict => ({ verdict: byBarcode ? 'maybe' : 'no', score, problem, byBarcode });
 
   const codes = model.filter(codeIn);
-  const missing = codes.filter(t => !has(t));
+  // "Vibe 2" is also written "Vibe2": a short number may be stuck to the word before it.
+  const glued = (t: string) => t.length < 3 && glue.has(`${model[model.indexOf(t) - 1]}|${t}`);
+  const missing = codes.filter(t => !has(t) && !glued(t));
   if (missing.length) return no(`"${missing.join(' ')}" is not in the Amazon name`);
   if (kind.size && theirKind.size && ![...kind].some(k => theirKind.has(k))) return no(`different kind of product (${[...theirKind].join(', ')} on Amazon)`);
   const names = model.filter(t => !codeIn(t) && !COMMON.has(t));
-  const hit = names.filter(has).length;
+  const hit = names.filter(t => has(t) || glue.has(t)).length;
   const score = names.length ? hit / names.length : codes.length ? 1 : 0;
   const brandSeen = [...bw].some(b => has(b));
   if (!brandSeen && !byBarcode) return no('another brand');

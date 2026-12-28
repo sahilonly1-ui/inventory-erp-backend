@@ -935,3 +935,33 @@ CREATE TABLE IF NOT EXISTS security_settings (
   value JSONB NOT NULL,
   "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Amazon: the identity of a listing and its photo
+ALTER TABLE amazon_listings ADD COLUMN IF NOT EXISTS fnsku TEXT;
+ALTER TABLE amazon_listings ADD COLUMN IF NOT EXISTS image TEXT;
+-- The Amazon page of each product in stock and whether we may sell there, looked at once a day.
+-- openedAt = the day Amazon changed its answer from no to yes
+CREATE TABLE IF NOT EXISTS amazon_pages (
+  "productId" TEXT PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+  asin TEXT,
+  name TEXT,
+  image TEXT,
+  "productType" TEXT,
+  "foundBy" TEXT,
+  "position" INTEGER,
+  verdict TEXT,
+  note TEXT,
+  permission TEXT,
+  message TEXT,
+  link TEXT,
+  "openedAt" TIMESTAMPTZ,
+  "searchedAt" TIMESTAMPTZ,
+  "checkedAt" TIMESTAMPTZ
+);
+-- What an Amazon page sells for now, from Amazon's pricing API
+CREATE TABLE IF NOT EXISTS amazon_prices (
+  asin TEXT PRIMARY KEY,
+  price NUMERIC(12,2),
+  offers INTEGER NOT NULL DEFAULT 0,
+  "checkedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);

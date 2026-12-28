@@ -1,7 +1,7 @@
 import { prisma } from '../../config/prisma';
 import { logger } from '../../config/logger';
 import { BadRequestError, NotFoundError } from '../../common/errors';
-import { STORES, STORE_KEYS, storePaused, StoreKey, storeDef, officialDomains, normaliseStoreUrl, normaliseAdminUrl, searchUrl, resolveLink, isShortLink, storeOfUrl, urlIdentity, soldVia } from './stores';
+import { STORES, STORE_KEYS, storePaused, amazonFromApi, StoreKey, storeDef, officialDomains, normaliseStoreUrl, normaliseAdminUrl, searchUrl, resolveLink, isShortLink, storeOfUrl, urlIdentity, soldVia } from './stores';
 import { sellableStockSql } from '../../common/sellableStock';
 import { notListedRetryHours, leadingNotListed } from './notListed';
 import { variantName, variantKey } from './variant';
@@ -369,10 +369,13 @@ async function buildItemsNow() {
     const stores: Record<string, any> = {};
     for (const k of STORE_KEYS) {
       // Not read any more: an old price must not look current or win "best deal". The link is kept.
-      if (storePaused(k)) { stores[k] = { link: linkOf.get(`${i.id}|${k}`) ?? null, latest: null, lastGood: null }; continue; }
+      const api = k === 'amazon' && amazonFromApi();
+      if (storePaused(k) && !api) { stores[k] = { link: linkOf.get(`${i.id}|${k}`) ?? null, latest: null, lastGood: null }; continue; }
       const l = linkOf.get(`${i.id}|${k}`);
-      const last = latestOf.get(`${i.id}|${k}`);
-      const g = goodOf.get(`${i.id}|${k}`);
+      // From before Amazon's API took over: an old scraped price is not shown as if it were new.
+      const ours = (r: any) => (api && r?.method !== 'amazon-api' ? undefined : r);
+      const last = ours(latestOf.get(`${i.id}|${k}`));
+      const g = ours(goodOf.get(`${i.id}|${k}`));
       // The last good reading is only shown when the latest one isn't usable: not sent twice otherwise (keeps the list small).
       const latestUsable = last && ['ok', 'suspect'].includes(last.status);
       stores[k] = { link: l ?? null, latest: clean(last) ?? null, lastGood: latestUsable ? null : clean(g) ?? null };
@@ -648,7 +651,10 @@ export async function removeLink(itemId: string, store: StoreKey) {
 export async function requestRefresh(id: string, rediscover = false) {
   if (rediscover) await x(`DELETE FROM price_watch_links WHERE "itemId"=$1 AND "lockedByUser"=false`, id);
   await x(`UPDATE price_watch_items SET requested=true WHERE id=$1`, id);
+  amazonToo([id]);
 }
+/** Amazon is asked through its API at the same time as the scraper reads the other stores. */
+const amazonToo = (ids: string[]) => { if (amazonFromApi()) import('../amazon/prices.service').then(m => m.readPrices(ids)).catch(() => undefined); };
 
 /**
  * Queue exactly these products for the agent (the ones the admin has filtered
@@ -661,6 +667,7 @@ export async function requestMany(ids: string[], replace = true) {
   if (replace) await x(`UPDATE price_watch_items SET requested=false WHERE requested=true`);
   const n = await x(
     `UPDATE price_watch_items SET requested=true WHERE id = ANY($1::text[]) AND active=true AND dismissed=false`, clean);
+  amazonToo(clean);
   // The showroom PC scraper picks queued items up within seconds by itself;
   // only start the (slower) GitHub run when it is offline.
   if (localWorkerOnline()) return { queued: Number(n), dispatched: true, via: 'local' };
@@ -956,6 +963,21 @@ export async function agentSubmit(itemId: string, results: AgentResult[], method
   await x(`INSERT INTO price_watch_settings(key,value,"updatedAt") VALUES('lastAgentRun',$1::jsonb,now())
            ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,"updatedAt"=now()`, JSON.stringify({ at: new Date().toISOString() }));
   return { saved };
+}
+
+/** One reading of one store from somewhere else than the scraper: the scraper's own queue and times stay as they are. */
+export async function saveReading(itemId: string, r: AgentResult, method: string) {
+  const [item] = await q(`SELECT i.brand, p."sellingPrice"::float AS "ourPrice" FROM price_watch_items i LEFT JOIN products p ON p.id=i."productId" WHERE i.id=$1`, itemId);
+  if (!item) return;
+  const [link] = await q(`SELECT * FROM price_watch_links WHERE "itemId"=$1 AND store=$2`, itemId, r.store);
+  const [prev] = await q(`SELECT price::float FROM price_snapshots WHERE "itemId"=$1 AND store=$2 AND status='ok' ORDER BY "fetchedAt" DESC LIMIT 1`, itemId, r.store);
+  const v: any = verify(r, prev?.price ?? null, item.brand, item.ourPrice ?? null, !!link?.lockedByUser);
+  if (v.url && (await q(`SELECT 1 AS y FROM price_watch_rejected WHERE "itemId"=$1 AND store=$2 AND url=$3 LIMIT 1`, itemId, r.store, v.url)).length) return;
+  if (!link?.lockedByUser && v.url) await x(
+    `INSERT INTO price_watch_links("itemId",store,url,"notListed","discoveredAt","updatedAt") VALUES($1,$2,$3,false,now(),now())
+     ON CONFLICT("itemId",store) DO UPDATE SET url=EXCLUDED.url,"notListed"=false,"updatedAt"=now() WHERE price_watch_links."lockedByUser"=false`, itemId, r.store, v.url);
+  await x(`INSERT INTO price_snapshots("itemId",store,url,status,price,mrp,"inStock",title,offers,notes,method) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'[]'::jsonb,$9,$10)`,
+    itemId, r.store, v.url ?? link?.url ?? null, v.status, v.price ?? null, v.mrp ?? null, v.inStock ?? r.inStock ?? null, v.title ?? r.title ?? null, (v.notes ?? []).join(' · ') || null, method);
 }
 
 /**

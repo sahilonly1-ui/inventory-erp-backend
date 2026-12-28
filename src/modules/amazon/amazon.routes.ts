@@ -6,6 +6,7 @@ import { authenticate } from '../../middlewares/authenticate';
 import { WILDCARD } from '../../constants/permissions';
 import * as svc from './listings.service';
 import * as amz from './client';
+import * as pages from './pages.service';
 import * as shipments from './shipments.service';
 import { saveSettings } from './store';
 
@@ -36,16 +37,17 @@ router.post('/test', h(() => svc.testConnection()));
 router.get('/stock', h(() => svc.stock()));
 router.post('/listings/import', h(req => svc.importReport(String(req.body?.text ?? ''))));
 router.post('/listings/refresh', h(() => svc.refreshListings()));
-router.post('/fix-all', h(req => svc.fixAll(me(req))));
+router.post('/fix-all', h(req => svc.fixAll(me(req), (Array.isArray(req.body?.items) ? req.body.items : []).map((i: any) => ({ productId: String(i?.productId ?? ''), sku: String(i?.sku ?? '') })))));
 router.put('/fix/:productId', h(req => svc.fixListing(req.params.productId, String(req.body?.sku ?? ''), me(req))));
 router.delete('/fix/:productId', h(req => svc.unfix(req.params.productId)));
 
 router.get('/brands', h(() => svc.brands()));
 router.put('/brands', h(req => svc.setBrand(String(req.body?.brand ?? ''), String(req.body?.status ?? ''), req.body?.note ?? null)));
-router.post('/brands/check', h(req => svc.checkBrands(Array.isArray(req.body?.brands) ? req.body.brands.map(String) : [])));
+router.post('/brands/check', h(req => pages.checkPages({ brands: Array.isArray(req.body?.brands) ? req.body.brands.map(String) : [], force: true })));
 
-router.get('/find/:productId', h(req => svc.findPages(req.params.productId, req.query.q ? String(req.query.q) : undefined)));
+router.get('/find/:productId', h(req => svc.findPages(req.params.productId, { words: req.query.q ? String(req.query.q) : undefined, by: req.query.by === 'ean' || req.query.by === 'name' ? req.query.by : undefined, token: req.query.token ? String(req.query.token) : undefined })));
 // Only checks with Amazon unless send is exactly true.
+router.get('/permission/:asin', h(async req => { const asin = String(req.params.asin); if (!/^[A-Z0-9]{10}$/.test(asin)) throw new Error('Choose an Amazon page first'); return amz.permission(asin); }));
 router.get('/battery/:asin', h(async req => { const asin = String(req.params.asin); if (!/^[A-Z0-9]{10}$/.test(asin)) throw new Error('Choose an Amazon page first'); return amz.pageBattery(asin); }));
 router.post('/offer', h(req => svc.offer({ productId: String(req.body?.productId ?? ''), asin: String(req.body?.asin ?? ''), price: Number(req.body?.price), productType: req.body?.productType ?? null, send: req.body?.send === true, belowCost: req.body?.belowCost === true, battery: req.body?.battery ?? null, batteryInfo: req.body?.batteryInfo ?? null }, me(req))));
 

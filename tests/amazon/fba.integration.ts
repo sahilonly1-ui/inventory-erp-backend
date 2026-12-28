@@ -15,7 +15,7 @@ require.cache[prismaPath] = { id: prismaPath, filename: prismaPath, loaded: true
 
 const IN = 'A21TJRUUN4KGV';
 const calls: { method: string; path: string; q: URLSearchParams; body: any }[] = [];
-const F: any = { perm: {}, catalogue: [], opFail: null, opPolls: 1, split: false, slots: 3, putStatus: 'ACCEPTED', die: null };
+const F: any = { prices: {}, perm: {}, catalogue: [], opFail: null, opPolls: 1, split: false, slots: 3, putStatus: 'ACCEPTED', die: null };
 let ops = 0; const seen: Record<string, number> = {};
 let lastPlanItems: any[] = [];
 (globalThis as any).fetch = async (u: string, init: any = {}) => {
@@ -32,6 +32,7 @@ let lastPlanItems: any[] = [];
     if (F.opFail) { const f = F.opFail; F.opFail = null; return reply(200, { operationId: id, operationStatus: 'FAILED', operationProblems: [{ severity: 'ERROR', code: 'X', message: f }] }); }
     return reply(200, { operationId: id, operationStatus: 'SUCCESS', operationProblems: [] });
   }
+  if (path.startsWith('/batches/')) return reply(200, { responses: body.requests.map((r: any) => ({ status: { statusCode: 200 }, body: { asin: r.asin, ...(F.prices[r.asin] ? { featuredBuyingOptions: [{ buyingOptionType: 'New', segmentedFeaturedOffers: [{ listingPrice: { amount: F.prices[r.asin] }, featuredOfferSegments: [{ segmentDetails: { glanceViewWeightPercentage: 100 } }] }] }] } : {}) } })) });
   if (path.endsWith('/restrictions')) { const p = F.perm[url.searchParams.get('asin')!]; return reply(200, { restrictions: p ? [{ marketplaceId: IN, conditionType: 'new_new', reasons: [{ reasonCode: p, message: 'You need approval to list in this brand.', links: [{ resource: 'https://x', verb: 'GET' }] }] }] : [] }); }
   if (path.startsWith('/catalog')) { const ean = url.searchParams.get('identifiers'); return reply(200, { items: F.catalogue.filter((c: any) => !ean || c.ean === ean).map((c: any) => ({ asin: c.asin, summaries: [{ marketplaceId: IN, itemName: c.name, brand: 'b' }], identifiers: [{ marketplaceId: IN, identifiers: [{ identifierType: 'EAN', identifier: c.ean ?? '1' }] }], images: [], productTypes: [{ marketplaceId: IN, productType: 'CELLULAR_PHONE' }] })) }); }
   if (path.startsWith('/listings/') && method === 'PUT') return reply(200, { status: url.searchParams.get('mode') ? 'VALID' : F.putStatus, issues: [] });
@@ -52,6 +53,7 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
 
 (async () => {
   const svc = require(B + '/src/modules/amazon/listings.service.ts');
+  const pages = require(B + '/src/modules/amazon/pages.service.ts');
   const sh = require(B + '/src/modules/amazon/shipments.service.ts');
   const { saveSettings } = require(B + '/src/modules/amazon/store.ts');
   const db = (s: string, ...p: any[]) => pool.query(s, p);
@@ -79,14 +81,15 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
   check('listed product found by name, memory and colour', [(await st('NEO')).state, (await st('NEO')).listing.asin], ['listed', 'B0HTVNCWYD']);
   check('live offer comes before the old one', [(await st('G77')).listing.asin, (await st('G77')).options.length], ['B0HJZK7W94', 2]);
   check('not listed', (await st('MAG')).state, 'none');
-  check('one page → fixed; two pages → left for the admin', (await svc.fixAll('u')).fixed, 1);
+  check('one page → fixed; two pages → left for the admin', [...(await svc.sureMatches()).entries()].length, 1);
+  check('only what was shown and ticked is fixed', [await svc.fixAll('u', [{ productId: 'G77', sku: 'g77 old' }]), await svc.fixAll('u', [{ productId: 'NEO', sku: 'Moto Edge 70 Neo 8/128GB (Milky Blue)' }])], [{ fixed: 0, changed: 1 }, { fixed: 1, changed: 0 }]);
   check('fixed', [(await st('NEO')).state, (await st('G77')).state], ['fixed', 'listed']);
   await svc.fixListing('G77', 'Moto g77 Power black 4/128GB', 'u');
   check('another product cannot take the same listing', /already used/.test(await fails(() => svc.fixListing('MAG', 'Moto g77 Power black 4/128GB', 'u'))), true);
   check('no calls to Amazon so far', calls.length, 0);
   await svc.setBrand('Sony', 'approval', 'need approval');
   check('brand answer set by hand', (await svc.brands()).find((b: any) => b.brand === 'Sony').status, 'approval');
-  check('brand check needs the connection', /not connected/.test(await fails(() => svc.checkBrands([]))), true);
+  check('brand check needs the connection', /not connected/.test(await fails(() => pages.checkPages())), true);
 
   console.log('\nDraft shipment, no Amazon connection:\n');
   check('unfixed product refused', /Choose the Amazon listing/.test(await fails(() => sh.create({ items: [{ productId: 'MAG', quantity: 1 }] }, 'u'))), true);
@@ -103,6 +106,11 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
   Object.assign(process.env, { AMAZON_CLIENT_ID: 'c', AMAZON_CLIENT_SECRET: 's', AMAZON_REFRESH_TOKEN: 'r', AMAZON_SELLER_ID: 'ME', AMAZON_ENV: 'production' });
   F.catalogue = [{ asin: 'B0WRONG0000', name: 'Infinix Note 40 5G (Titan Gold, 256 GB)', ean: '4894947017148' }, { asin: 'B0MAGPAD11', name: 'Infinix Magpad Wireless Magnetic Charger (Gray)' }, { asin: 'B0MAGPAD22', name: 'Infinix Magpad Magnetic Charger Gray' }];
   const f = await svc.findPages('MAG');
+  check('barcode is tried first', !!calls.find(c => c.path.startsWith('/catalog')).q.get('identifiers'), true);
+  F.catalogue.push({ asin: 'B0SONYEAN0', name: 'Sony MDR-EX15AP In-Ear Headphones with Mic (Black)', ean: '4905524938258' }); calls.length = 0;
+  const e = await svc.findPages('SONY');
+  check('right page by barcode → the name is not searched', [e.by, e.suggested, calls.filter(c => c.path.startsWith('/catalog')).length], ['ean', 'B0SONYEAN0', 1]);
+  check('and by name when asked', (await svc.findPages('SONY', { by: 'name' })).by, 'name');
   check('first right page in Amazon\'s order is suggested, not the wrong one with our barcode', f.suggested, 'B0MAGPAD11');
   check('the wrong page carries a reason', !!f.results.find((r: any) => r.asin === 'B0WRONG0000').note, true);
   F.perm.B0MAGPAD22 = 'APPROVAL_REQUIRED';
@@ -125,8 +133,26 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
   check('offer sent as FBA on that page', [of.sent, writes().length, put.body.requirements, put.body.attributes.merchant_suggested_asin[0].value, put.body.attributes.fulfillment_availability[0].fulfillment_channel_code, put.body.attributes.purchasable_offer[0].our_price[0].schedule[0].value_with_tax], [true, 1, 'LISTING_OFFER_ONLY', 'B0MAGPAD11', 'AMAZON_IN', 700]);
   check('and becomes the fixed listing', [(await st('MAG')).state, of.sku.length <= 40], ['fixed', true]);
   F.perm.B0HTVNCWYD = 'APPROVAL_REQUIRED';
-  await svc.checkBrands(['Motorola']); for (let i = 0; i < 100 && (await svc.status()).checkingBrands; i++) await new Promise(r => setTimeout(r, 50));
+  const checked = async (o: any) => { await pages.checkPages(o); for (let i = 0; i < 400 && (await svc.status()).checkingBrands; i++) await new Promise(r => setTimeout(r, 50)); };
+  await checked({ brands: ['Motorola'], force: true });
   check('brand with both answers is "mixed"', (await svc.brands()).find((b: any) => b.brand === 'Motorola').status, 'mixed');
+  F.perm.B0SONYEAN0 = 'APPROVAL_REQUIRED';
+  await checked({});
+  check('daily check: page found and its answer kept', [(await st('SONY')).page.asin, (await st('SONY')).page.permission, (await st('SONY')).page.openedAt], ['B0SONYEAN0', 'approval', null]);
+  calls.length = 0; await checked({});
+  check('not asked twice on one day', calls.length, 0);
+  delete F.perm.B0SONYEAN0; await db(`UPDATE amazon_pages SET "checkedAt"=now()-interval '1 day'`); await checked({});
+  check('Amazon opened it: noticed the next day', [(await st('SONY')).page.permission, !!(await st('SONY')).page.openedAt], ['ok', true]);
+  const pr = require(B + '/src/modules/amazon/prices.service.ts'); F.prices = { B0SONYEAN0: 799 };
+  for (const t of ['price_snapshots', 'price_watch_links', 'price_watch_group_products', 'price_watch_items', 'price_watch_settings']) await db(`DELETE FROM ${t}`);
+  await db(`INSERT INTO price_watch_items (id, "productId", name, brand) VALUES ('W1','SONY','Sony MDR-EX15AP','Sony')`);
+  await pr.readPrices();
+  const snap = (await db(`SELECT price::float, status, "inStock", method FROM price_snapshots WHERE "itemId"='W1'`)).rows;
+  check('Market Prices gets the price from the API', snap, [{ price: 799, status: 'ok', inStock: true, method: 'amazon-api' }]);
+  check('and the product shows it', (await st('SONY')).page.price, 799);
+  process.env.AMAZON_ALLOW_LIVE = 'listings';
+  check('"listings" opens listings, not shipments', [(await svc.status()).listingAllowed, (await svc.status()).liveAllowed], [true, false]);
+  process.env.AMAZON_ALLOW_LIVE = 'yes';
 
   console.log('\nShipment, step by step:\n');
   calls.length = 0; F.opFail = 'ERROR: Moto Edge 70 Neo 8/128GB (Milky Blue) does not require labelOwner but SELLER was assigned. Accepted values: [NONE]';

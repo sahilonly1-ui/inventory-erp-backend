@@ -1,0 +1,104 @@
+/**
+ * Once a day, for every product in stock: which Amazon page it belongs on (by EAN, otherwise by
+ * name) and whether we may sell there. Amazon often lifts a restriction without telling anyone,
+ * so a "no" that turned into a "yes" is remembered with its day.
+ * Everything here only reads from Amazon.
+ */
+import { logger } from '../../config/logger';
+import * as amz from './client';
+import { q, x, getMeta, setMeta } from './store';
+import * as svc from './listings.service';
+
+const DAY = 24 * 3600_000;
+const SEARCH_AGAIN = 7 * DAY;
+const connected = () => !amz.missingKeys().length && amz.environment() === 'production';
+
+let job: { done: number; total: number } | null = null;
+export const running = () => job;
+
+/** products: exactly these, otherwise every product in stock that is due. force = ask again although it was asked today. */
+export async function checkPages(o: { brands?: string[]; productIds?: string[]; force?: boolean } = {}): Promise<{ started: boolean }> {
+  if (job) return { started: false };
+  if (!connected()) throw new Error('Amazon is not connected yet. Until then use "Open in Seller Central" and set the answer by hand');
+  job = { done: 0, total: 0 };
+  try {
+    const { products } = await svc.stock();
+    const rows = new Map((await q(`SELECT * FROM amazon_pages`)).map(r => [r.productId, r]));
+    const age = (t: any) => (t ? Date.now() - new Date(t).getTime() : Infinity);
+    const brandKeys = o.brands?.length ? new Set(o.brands.map(svc.key)) : null;
+    const due = products.filter(p => (!brandKeys || brandKeys.has(svc.key(p.brand))) && (!o.productIds || o.productIds.includes(p.productId))
+      && (o.force || age(rows.get(p.productId)?.checkedAt) > 22 * 3600_000));
+    job.total = due.length;
+    void run(due, rows, age).catch(e => logger.warn({ err: e?.message }, 'Amazon: daily check stopped')).finally(() => { job = null; });
+    return { started: true };
+  } catch (e) { job = null; throw e; }
+}
+
+async function run(due: any[], rows: Map<string, any>, age: (t: any) => number) {
+  const opened: string[] = [];
+  let failed = 0;
+  for (const p of due) {
+    const old = rows.get(p.productId);
+    try {
+      const own = (p.state === 'fixed' || p.state === 'listed') ? p.listing : null;
+      let page: any;
+      if (own?.asin) page = { asin: own.asin, name: own.name, image: own.image ?? null, productType: null, foundBy: 'listing', position: null, verdict: 'same', note: null, permission: null };
+      // A page that was not surely the right one, or not open for us, is looked for again: a better one may exist by now.
+      else if (old?.asin && old.foundBy !== 'listing' && old.verdict === 'same' && age(old.searchedAt) < SEARCH_AGAIN) page = { ...old, permission: null };
+      else {
+        const f = await svc.findPages(p.productId);
+        const r = f.results.find(r => r.verdict === 'same' && r.permission?.status === 'ok') ?? f.results.find(r => r.verdict === 'same')
+          ?? f.results.find(r => r.verdict === 'maybe' && r.permission?.status === 'ok') ?? f.results.find(r => r.verdict === 'maybe');
+        page = r ? { ...r, foundBy: r.barcode ? 'ean' : 'name', searched: true } : { asin: null, searched: true };
+      }
+      const perm: amz.Permission | null = page.asin ? page.permission ?? await amz.permission(page.asin) : null;
+      const isOpen = !!perm && perm.status === 'ok' && !!old?.permission && old.permission !== 'ok' && old.asin === page.asin;
+      if (isOpen) opened.push(p.model);
+      await x(`INSERT INTO amazon_pages ("productId", asin, name, image, "productType", "foundBy", "position", verdict, note, permission, message, link, "openedAt", "searchedAt", "checkedAt")
+               VALUES ($1,$2,$3,$4,$5,$6,$7::int,$8,$9,$10,$11,$12, CASE WHEN $13::boolean THEN now() END, CASE WHEN $14::boolean THEN now() ELSE $15::timestamptz END, now())
+               ON CONFLICT ("productId") DO UPDATE SET asin=EXCLUDED.asin, name=EXCLUDED.name, image=EXCLUDED.image, "productType"=EXCLUDED."productType", "foundBy"=EXCLUDED."foundBy", "position"=EXCLUDED."position",
+                 verdict=EXCLUDED.verdict, note=EXCLUDED.note, permission=EXCLUDED.permission, message=EXCLUDED.message, link=EXCLUDED.link,
+                 "openedAt"=CASE WHEN EXCLUDED.permission='ok' THEN COALESCE(EXCLUDED."openedAt", CASE WHEN amazon_pages.asin=EXCLUDED.asin THEN amazon_pages."openedAt" END) END,
+                 "searchedAt"=EXCLUDED."searchedAt", "checkedAt"=now()`,
+        p.productId, page.asin ?? null, page.name ?? null, page.image ?? null, page.productType ?? null, page.foundBy ?? null, page.position ?? null, page.verdict ?? null, page.note ?? null,
+        perm?.status ?? null, perm?.message ?? null, perm?.link ?? null, isOpen, !!page.searched, old?.searchedAt ?? null);
+    } catch (e: any) {
+      failed++;
+      logger.warn({ err: e?.message, product: p.model }, 'Amazon: page check failed for a product');
+      // Amazon is not answering at all: stop, the next tick goes on with the rest.
+      if (failed >= 15 && job && failed > job.done / 2) throw e;
+    }
+    if (job) job.done++;
+  }
+  await brandAnswers([...new Set(due.map(p => p.brand))]);
+  const last = { at: new Date().toISOString(), checked: due.length - failed, failed, opened: opened.slice(0, 50) };
+  await setMeta('pagesInfo', last);
+  logger.info(last, 'Amazon: product pages checked');
+}
+
+/** The answer per brand, from the answers for its products in stock. A brand set by hand without any product answer stays. */
+export async function brandAnswers(brands: string[]) {
+  const rows = await q(`SELECT p.brand, g.permission, g.message FROM amazon_pages g JOIN products p ON p.id=g."productId" WHERE g.permission IS NOT NULL AND g."checkedAt" > now() - interval '3 days'`);
+  for (const b of brands) {
+    const mine = rows.filter(r => svc.key(r.brand) === svc.key(b));
+    if (!mine.length) continue;
+    const okN = mine.filter(r => r.permission === 'ok').length;
+    const kinds = new Set(mine.map(r => r.permission));
+    // "Some products only" means that at least one can be sold.
+    const st = kinds.size === 1 ? [...kinds][0] : okN ? 'mixed' : 'approval';
+    await svc.setBrand(b, st, `${okN} of ${mine.length} checked products can be sold${st === 'ok' ? '' : `. Amazon says: ${mine.find(r => r.message)?.message ?? 'not allowed'}`}`, 'amazon');
+  }
+}
+
+/** Every 15 minutes: read the listings once a day, then check what has not been checked today. A restart just carries on. */
+export async function tick() {
+  if (!connected() || job) return;
+  const info = await getMeta('listingsInfo');
+  const old = !info?.at || Date.now() - new Date(info.at).getTime() > 22 * 3600_000;
+  if (old) {
+    const tried = await getMeta('listingsTriedAt');
+    if (!tried || Date.now() - new Date(tried).getTime() > 3 * 3600_000) { await setMeta('listingsTriedAt', new Date().toISOString()); await svc.refreshListings(); return; }
+  }
+  if (svc.isRefreshing()) return;
+  await checkPages();
+}

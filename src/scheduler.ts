@@ -3,6 +3,8 @@ import { logger } from './config/logger';
 import { sendDailyStockInBackup } from './modules/reports/dailyBackup.service';
 import { tick as priceWatchTick } from './modules/pricewatch/pricewatch.service';
 import { tick as shopifyTick, stockChanged as shopifyStockChanged } from './modules/shopify/sync.service';
+import { tick as amazonTick } from './modules/amazon/pages.service';
+import { readPrices as amazonPrices } from './modules/amazon/prices.service';
 import { domainEvents, StockChangedEvent } from './common/events';
 
 // Day-end in the showroom's timezone, not the server's — Render runs UTC, so
@@ -19,6 +21,7 @@ function todayInTz(tz: string): string {
 export function startScheduler(): void {
   startPriceWatch();
   startShopifySync();
+  startAmazon();
   if (process.env.BACKUP_ENABLED === 'false') {
     logger.info('Daily backup scheduler disabled via BACKUP_ENABLED=false');
     return;
@@ -50,6 +53,14 @@ function startPriceWatch(): void {
     try { await priceWatchTick(); }
     catch (err) { logger.error({ err }, 'Price watch tick threw'); }
   }, { timezone: TZ });
+}
+
+// Amazon (reading only): once a day the listings and "may we sell it?" for every product in stock,
+// checked every 15 minutes so a restart just carries on. Prices for Market Prices every 3 hours.
+function startAmazon(): void {
+  const safe = (name: string, f: () => Promise<void>) => async () => { try { await f(); } catch (err: any) { logger.error({ err: err?.message }, `${name} failed`); } };
+  cron.schedule('4,19,34,49 * * * *', safe('Amazon daily check', amazonTick), { timezone: TZ });
+  cron.schedule('40 7,10,13,16,19,22 * * *', safe('Amazon prices', () => amazonPrices()), { timezone: TZ });
 }
 
 // ERP → Shopify: a stock movement is pushed within ~15 s, and a full check of every

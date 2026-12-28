@@ -11,9 +11,12 @@ import { logger } from '../../config/logger';
 import { sellableStockSql } from '../../common/sellableStock';
 import * as amz from './client';
 import { judge, ListingIndex, parseReport } from './match';
+import { memOf } from '../shopify/listing.rules';
+import { baseColours } from '../shopify/listing.meta';
+import { running } from './pages.service';
 import { q, x, getMeta, setMeta, getSettings } from './store';
 
-const key = (b: string | null | undefined) => String(b ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+export const key = (b: string | null | undefined) => String(b ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
 
 /** EAN-8, UPC-A and EAN-13 with a correct check digit. In-house codes are not looked up on Amazon. */
 export function validBarcode(s: string | null | undefined): boolean {
@@ -24,17 +27,17 @@ export function validBarcode(s: string | null | undefined): boolean {
 }
 
 // ── Your listings ──────────────────────────────────────────────────────────
-interface Listing { sku: string; asin: string | null; ean: string | null; name: string; price: number | null; quantity: number | null; channel: string; status: string | null; fbaAvailable: number | null; fbaInbound: number | null }
+interface Listing { sku: string; asin: string | null; ean: string | null; name: string; price: number | null; quantity: number | null; channel: string; status: string | null; fbaAvailable: number | null; fbaInbound: number | null; fnsku: string | null; image: string | null }
 
 async function saveListings(rows: any[], full: boolean) {
   const [{ n: before }] = await q(`SELECT COUNT(*)::int AS n FROM amazon_listings`);
   // A cut-off file must not make hundreds of listings look unlisted.
   if (full && before > 50 && rows.length < before / 2) throw new Error(`This list has only ${rows.length} listings and the ERP already knows ${before}. It looks incomplete, so nothing was changed`);
   for (let i = 0; i < rows.length; i += 500) {
-    await x(`INSERT INTO amazon_listings (sku, asin, ean, name, price, quantity, channel, status, "fbaAvailable", "fbaInbound", "updatedAt")
-             SELECT r.sku, r.asin, r.ean, r.name, r.price, r.quantity, r.channel, r.status, r."fbaAvailable", r."fbaInbound", now()
-             FROM jsonb_to_recordset($1::jsonb) AS r(sku text, asin text, ean text, name text, price numeric, quantity int, channel text, status text, "fbaAvailable" int, "fbaInbound" int)
-             ON CONFLICT (sku) DO UPDATE SET asin=COALESCE(EXCLUDED.asin, amazon_listings.asin), ean=COALESCE(EXCLUDED.ean, amazon_listings.ean), name=EXCLUDED.name, price=EXCLUDED.price, quantity=EXCLUDED.quantity,
+    await x(`INSERT INTO amazon_listings (sku, asin, ean, name, price, quantity, channel, status, "fbaAvailable", "fbaInbound", fnsku, image, "updatedAt")
+             SELECT r.sku, r.asin, r.ean, r.name, r.price, r.quantity, r.channel, r.status, r."fbaAvailable", r."fbaInbound", r.fnsku, r.image, now()
+             FROM jsonb_to_recordset($1::jsonb) AS r(sku text, asin text, ean text, name text, price numeric, quantity int, channel text, status text, "fbaAvailable" int, "fbaInbound" int, fnsku text, image text)
+             ON CONFLICT (sku) DO UPDATE SET asin=COALESCE(EXCLUDED.asin, amazon_listings.asin), ean=COALESCE(EXCLUDED.ean, amazon_listings.ean), fnsku=COALESCE(EXCLUDED.fnsku, amazon_listings.fnsku), image=COALESCE(EXCLUDED.image, amazon_listings.image), name=EXCLUDED.name, price=EXCLUDED.price, quantity=EXCLUDED.quantity,
                channel=EXCLUDED.channel, status=COALESCE(EXCLUDED.status, amazon_listings.status), "fbaAvailable"=COALESCE(EXCLUDED."fbaAvailable", amazon_listings."fbaAvailable"), "fbaInbound"=COALESCE(EXCLUDED."fbaInbound", amazon_listings."fbaInbound"), "updatedAt"=now()`,
       JSON.stringify(rows.slice(i, i + 500)));
   }
@@ -53,6 +56,7 @@ export async function importReport(text: string) {
 }
 
 let refreshing: { startedAt: string } | null = null;
+export const isRefreshing = () => !!refreshing;
 /** Reads every listing and the stock at Amazon through the API. Takes a few minutes, so it runs on its own. */
 export async function refreshListings() {
   if (refreshing) return { started: false };
@@ -65,7 +69,7 @@ export async function refreshListings() {
       const stock = await amz.fbaStock().catch(e => { logger.warn({ err: e?.message }, 'Amazon: FBA stock not read'); return new Map<string, any>(); });
       const rows = listings.map(l => ({ sku: l.sku, asin: l.asin, ean: l.barcodes[0] ?? null, name: l.name, price: l.price, quantity: l.fulfillment.find(f => f.fulfillmentChannelCode === 'DEFAULT')?.quantity ?? null,
         channel: l.fulfillment.some(f => String(f.fulfillmentChannelCode).startsWith('AMAZON')) ? 'fba' : 'merchant', status: l.status.includes('BUYABLE') ? 'Active' : 'Inactive',
-        fbaAvailable: stock.get(l.sku)?.available ?? (stock.size ? 0 : null), fbaInbound: stock.get(l.sku)?.inbound ?? (stock.size ? 0 : null) }));
+        fbaAvailable: stock.get(l.sku)?.available ?? (stock.size ? 0 : null), fbaInbound: stock.get(l.sku)?.inbound ?? (stock.size ? 0 : null), fnsku: l.fnsku ?? stock.get(l.sku)?.fnsku ?? null, image: l.image }));
       await saveListings(rows, complete);
       await setMeta('listingsError', null);
     } catch (e: any) { logger.warn({ err: e?.message }, 'Amazon: listings not read'); await setMeta('listingsError', String(e?.message || e)).catch(() => undefined); }
@@ -77,7 +81,7 @@ export async function refreshListings() {
 let index: { ix: ListingIndex<Listing>; bySku: Map<string, Listing> } | null = null;
 async function listingIndex() {
   if (!index) {
-    const rows = (await q(`SELECT sku, asin, ean, name, price::float AS price, quantity, channel, status, "fbaAvailable", "fbaInbound" FROM amazon_listings`)) as Listing[];
+    const rows = (await q(`SELECT sku, asin, ean, name, price::float AS price, quantity, channel, status, "fbaAvailable", "fbaInbound", fnsku, image FROM amazon_listings`)) as Listing[];
     index = { ix: new ListingIndex(rows), bySku: new Map(rows.map(r => [r.sku, r])) };
   }
   return index;
@@ -85,9 +89,9 @@ async function listingIndex() {
 
 // ── Status ─────────────────────────────────────────────────────────────────
 export async function status() {
-  const [settings, info, error, lastTest, [c]] = await Promise.all([getSettings(), getMeta('listingsInfo'), getMeta('listingsError'), getMeta('lastTest'), q(`SELECT COUNT(*)::int AS n FROM amazon_listings`)]);
-  return { settings, environment: amz.environment(), missingKeys: amz.missingKeys(), liveAllowed: amz.liveAllowed(), connected: !amz.missingKeys().length && amz.environment() === 'production',
-    listings: c?.n ?? 0, listingsInfo: info, listingsError: error, refreshing: !!refreshing, checkingBrands: brandJob, lastTest };
+  const [pagesInfo, settings, info, error, lastTest, [c]] = await Promise.all([getMeta('pagesInfo'), getSettings(), getMeta('listingsInfo'), getMeta('listingsError'), getMeta('lastTest'), q(`SELECT COUNT(*)::int AS n FROM amazon_listings`)]);
+  return { settings, environment: amz.environment(), missingKeys: amz.missingKeys(), liveAllowed: amz.liveAllowed(), listingAllowed: amz.listingAllowed(), connected: !amz.missingKeys().length && amz.environment() === 'production',
+    listings: c?.n ?? 0, listingsInfo: info, listingsError: error, refreshing: !!refreshing, checkingBrands: running(), pagesInfo, lastTest };
 }
 export async function testConnection() {
   let r: { ok: boolean; message: string };
@@ -104,9 +108,9 @@ export async function testConnection() {
 }
 
 // ── ERP stock against Amazon ───────────────────────────────────────────────
-const productsSql = `SELECT p.id, p.model, p.brand, p.ean, c.name AS category, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, ${sellableStockSql('p')}::int AS stock, l.sku AS "linkedSku", l.asin AS "linkedAsin", l.name AS "linkedName"
-  FROM products p LEFT JOIN product_categories c ON c.id=p."categoryId" LEFT JOIN amazon_links l ON l."productId"=p.id WHERE p."isDeleted"=false`;
-const view = (l: Listing) => ({ sku: l.sku, asin: l.asin, name: l.name, price: l.price, status: l.status, channel: l.channel, fbaAvailable: l.fbaAvailable, fbaInbound: l.fbaInbound });
+const productsSql = `SELECT p.id, p.model, p.brand, p.ean, c.name AS category, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, ${sellableStockSql('p')}::int AS stock, l.sku AS "linkedSku", l.asin AS "linkedAsin", l.name AS "linkedName", sp.price::float AS "ourPrice"
+  FROM products p LEFT JOIN product_categories c ON c.id=p."categoryId" LEFT JOIN amazon_links l ON l."productId"=p.id LEFT JOIN spec_prices sp ON sp."productId"=p.id WHERE p."isDeleted"=false`;
+const view = (l: Listing) => ({ sku: l.sku, asin: l.asin, name: l.name, price: l.price, status: l.status, channel: l.channel, fbaAvailable: l.fbaAvailable, fbaInbound: l.fbaInbound, fnsku: l.fnsku, image: l.image });
 
 function matchesOf(p: any, ix: ListingIndex<Listing>, taken: Map<string, string>) {
   return ix.find(p).filter(m => !taken.has(m.item.sku) || taken.get(m.item.sku) === p.id)
@@ -114,16 +118,18 @@ function matchesOf(p: any, ix: ListingIndex<Listing>, taken: Map<string, string>
     .sort((a, b) => Number(b.v.verdict === 'same') - Number(a.v.verdict === 'same') || Number(b.item.status === 'Active') - Number(a.item.status === 'Active'));
 }
 
+const pageView = (g: any) => (g ? { asin: g.asin, name: g.name, image: g.image, productType: g.productType, foundBy: g.foundBy, position: g.position, verdict: g.verdict, note: g.note, permission: g.permission, message: g.message, link: g.link, openedAt: g.openedAt, checkedAt: g.checkedAt, price: g.price ?? null } : null);
 export async function stock() {
   const [products, brands, { ix, bySku }, info] = await Promise.all([q(`SELECT * FROM (${productsSql}) t WHERE t.stock > 0 ORDER BY t.brand, t.model`), q(`SELECT * FROM amazon_brands`), listingIndex(), getMeta('listingsInfo')]);
-  const linked = await q(`SELECT "productId", sku FROM amazon_links`);
+  const [linked, found] = await Promise.all([q(`SELECT "productId", sku FROM amazon_links`), q(`SELECT g.*, a.price::float AS price FROM amazon_pages g LEFT JOIN amazon_prices a ON a.asin=g.asin`)]);
+  const pageOf = new Map(found.map(f => [f.productId, f]));
   const taken = new Map<string, string>(linked.map(l => [l.sku, l.productId]));
   const brandOf = new Map(brands.map(b => [b.brandKey, b.status]));
   return { listingsAt: info?.at ?? null, known: bySku.size > 0, products: products.map(p => {
-    const base = { productId: p.id, model: p.model, brand: p.brand, ean: p.ean, category: p.category, stock: Number(p.stock), brandStatus: brandOf.get(key(p.brand)) ?? 'unknown' };
+    const base = { productId: p.id, model: p.model, brand: p.brand, ean: p.ean, category: p.category, stock: Number(p.stock), brandStatus: brandOf.get(key(p.brand)) ?? 'unknown', mrp: p.mrp ?? null, cost: p.cost ?? null, ourPrice: p.ourPrice ?? null, page: pageView(pageOf.get(p.id)) };
     if (p.linkedSku) {
       const l = bySku.get(p.linkedSku);
-      return { ...base, state: 'fixed', listing: l ? view(l) : { sku: p.linkedSku, asin: p.linkedAsin, name: p.linkedName, price: null, status: bySku.size ? 'Not found' : null, channel: 'fba', fbaAvailable: null, fbaInbound: null }, options: [] };
+      return { ...base, state: 'fixed', listing: l ? view(l) : { sku: p.linkedSku, asin: p.linkedAsin, name: p.linkedName, price: null, status: bySku.size ? 'Not found' : null, channel: 'fba', fbaAvailable: null, fbaInbound: null, fnsku: null, image: null }, options: [] };
     }
     const m = matchesOf(p, ix, taken);
     const same = m.filter(r => r.v.verdict === 'same');
@@ -147,8 +153,8 @@ export async function fixListing(productId: string, sku: string, userId: string 
 }
 export async function unfix(productId: string) { await x(`DELETE FROM amazon_links WHERE "productId"=$1`, productId); return { ok: true }; }
 
-/** Fixes every product that has exactly one matching Amazon page. Two different pages: the admin chooses. */
-export async function fixAll(userId: string | null) {
+/** The sure matches: products that have exactly one matching Amazon page. Two different pages: the admin chooses. */
+export async function sureMatches(): Promise<Map<string, string>> {
   const { products } = await stock();
   const claims = new Map<string, string[]>();
   for (const p of products) {
@@ -156,9 +162,14 @@ export async function fixAll(userId: string | null) {
     const same = (p.options as any[]).filter(o => o.same);
     if (new Set(same.map(o => o.asin ?? o.sku)).size === 1) claims.set(same[0].sku, [...(claims.get(same[0].sku) ?? []), p.productId]);
   }
-  let fixed = 0;
-  for (const [sku, ids] of claims) if (ids.length === 1) { await fixListing(ids[0], sku, userId); fixed++; }
-  return { fixed };
+  return new Map([...claims].filter(([, ids]) => ids.length === 1).map(([sku, ids]) => [ids[0], sku]));
+}
+/** Fixes the matches the admin ticked, exactly as they were shown. One that has changed since is left out. */
+export async function fixAll(userId: string | null, items: { productId: string; sku: string }[]) {
+  const sure = await sureMatches();
+  let fixed = 0, changed = 0;
+  for (const i of items.slice(0, 3000)) if (sure.get(i.productId) === i.sku) { await fixListing(i.productId, i.sku, userId); fixed++; } else changed++;
+  return { fixed, changed };
 }
 
 // ── Brands ─────────────────────────────────────────────────────────────────
@@ -185,67 +196,52 @@ export async function setBrand(brand: string, st: string, note: string | null, s
   return { ok: true };
 }
 
-let brandJob: { done: number; total: number } | null = null;
-/** Asks Amazon about up to 5 in-stock products of each brand. Amazon decides per product page, so a brand can be "mixed". */
-export async function checkBrands(list: string[]) {
-  if (brandJob) return { started: false };
-  if (amz.missingKeys().length || amz.environment() !== 'production') throw new Error('Amazon is not connected yet. Until then use "Open in Seller Central" and set the answer by hand');
-  const { products } = await stock();
-  const want = [...new Set((list.length ? list : products.map(p => p.brand)).map(key))];
-  brandJob = { done: 0, total: want.length };
-  void (async () => {
-    try {
-      for (const k of want) {
-        const mine = products.filter(p => key(p.brand) === k);
-        const answers: { model: string; asin: string; r: amz.Permission }[] = [];
-        for (const p of mine.sort((a, b) => Number(!!b.listing?.asin) - Number(!!a.listing?.asin)).slice(0, 12)) {
-          if (answers.length >= 5) break;
-          try {
-            let asin = p.listing?.asin ?? null;
-            if (!asin && validBarcode(p.ean)) asin = (await amz.searchCatalogue({ ean: p.ean })).find(c => judge(p, { name: c.name, ean: p.ean }).problem === null)?.asin ?? null;
-            if (asin) answers.push({ model: p.model, asin, r: await amz.permission(asin) });
-          } catch (e: any) { logger.warn({ err: e?.message, brand: k }, 'Amazon: brand check failed for a product'); }
-        }
-        // No product was found by its barcode: ask about pages of the same brand that Amazon shows for our product names.
-        if (!answers.length) for (const p of mine.slice(0, 3)) {
-          if (answers.length >= 3) break;
-          try {
-            const seen = new Set(answers.map(a => a.asin));
-            for (const c of (await amz.searchCatalogue({ keywords: searchText(p.model, p.brand) })).filter(c => key(c.brand ?? '') === k && !seen.has(c.asin)).slice(0, 3 - answers.length)) answers.push({ model: p.model, asin: c.asin, r: await amz.permission(c.asin) });
-          } catch (e: any) { logger.warn({ err: e?.message, brand: k }, 'Amazon: brand check failed for a product'); }
-        }
-        if (answers.length) {
-          const kinds = new Set(answers.map(a => a.r.status));
-          const okN = answers.filter(a => a.r.status === 'ok').length;
-          // "Some products only" means that at least one can be sold.
-          const st = kinds.size === 1 ? [...kinds][0] : okN ? 'mixed' : kinds.has('approval') ? 'approval' : 'mixed';
-          await setBrand(k, st, `${okN} of ${answers.length} checked products can be sold${st === 'ok' ? '' : `. Amazon says: ${answers.find(a => a.r.message)?.r.message ?? 'not allowed'}`}`, 'amazon');
-        }
-        if (brandJob) brandJob.done++;
-      }
-    } finally { brandJob = null; }
-  })();
-  return { started: true };
-}
-
 // ── Finding the right Amazon page for a product ────────────────────────────
 const searchText = (model: string, brand: string) => (model.toLowerCase().includes(brand.toLowerCase()) ? model : `${brand} ${model}`).replace(/[()|,]/g, ' ').replace(/\s+/g, ' ').trim();
 
-export async function findPages(productId: string, words?: string) {
+const memLabel = (name: string) => { const m = memOf(name); return m.storage ? (m.ram ? `${m.ram} GB + ${m.storage} GB` : `${m.storage} GB`) : null; };
+/** The same words without the parts sellers write in many ways (colour, "5G", extras). */
+const shortText = (model: string, brand: string) => searchText(model.replace(/\([^()]*\)/g, ' ').replace(/\b[45]g\b/gi, ' '), brand);
+
+/**
+ * Amazon's pages for a product. by = "ean": the barcode only, "name": the words only. Without it the
+ * barcode is tried first, and the name only when the barcode finds no page that fits.
+ */
+export async function findPages(productId: string, o: { words?: string; by?: 'ean' | 'name'; token?: string } = {}) {
   const [p] = await q(`SELECT * FROM (${productsSql}) t WHERE t.id=$1`, productId);
   if (!p) throw new Error('ERP product not found');
-  const text = String(words ?? '').trim() || searchText(p.model, p.brand);
-  const byName = await amz.searchCatalogue({ keywords: text });
-  const byEan = validBarcode(p.ean) && !words ? await amz.searchCatalogue({ ean: String(p.ean).trim() }) : [];
+  const typed = String(o.words ?? '').trim();
+  const text = typed || searchText(p.model, p.brand);
+  const ean = validBarcode(p.ean) ? String(p.ean).trim() : null;
+  const byEan = ean && !typed && !o.token && o.by !== 'name' ? await amz.searchCatalogue({ ean }) : [];
   const eanAsins = new Set(byEan.map(c => c.asin));
+  const look = (c: amz.CatalogueItem) => judge(p, { name: c.name, ean: eanAsins.has(c.asin) ? p.ean : c.ean });
+  const fits = byEan.filter(c => look(c).verdict === 'same');
+  // Several pages carry the barcode: Amazon's search order decides between them, so the name is searched as well.
+  const wantName = o.by === 'name' || !!typed || !!o.token || (o.by !== 'ean' && fits.length !== 1);
+  let byName: amz.CatalogueItem[] = [], next: string | null = null;
+  if (wantName) {
+    ({ items: byName, next } = await amz.cataloguePage({ keywords: text, token: o.token }));
+    const short = shortText(p.model, p.brand);
+    if (!typed && !o.token && !fits.length && short !== text && !byName.some(c => look(c).verdict === 'same')) {
+      const more = await amz.searchCatalogue({ keywords: short });
+      byName = [...byName, ...more.filter(m => !byName.some(c => c.asin === m.asin))];
+    }
+  }
   // Amazon's own order is kept: the page Amazon shows first is offered first.
   const all = [...byName, ...byEan.filter(c => !byName.some(n => n.asin === c.asin))];
-  const rows = all.map((c, i) => { const v = judge(p, { name: c.name, ean: eanAsins.has(c.asin) ? p.ean : c.ean }); return { asin: c.asin, name: c.name, brand: c.brand, image: c.image, productType: c.productType, position: byName.includes(c) ? i + 1 : null, barcode: eanAsins.has(c.asin), verdict: v.verdict, note: v.problem, permission: null as amz.Permission | null }; });
+  const rows = all.map((c, i) => {
+    const v = look(c);
+    return { asin: c.asin, name: c.name, brand: c.brand, image: c.image, productType: c.productType, position: byName.includes(c) && !o.token ? i + 1 : null, barcode: eanAsins.has(c.asin), memory: memLabel(c.name), colour: baseColours(c.name)[0] ?? null,
+      verdict: v.verdict, note: v.problem, permission: null as amz.Permission | null };
+  });
   for (const r of rows.filter(r => r.verdict !== 'no').slice(0, 6)) r.permission = await amz.permission(r.asin).catch(() => null);
-  const best = rows.find(r => r.verdict === 'same' && r.permission?.status === 'ok') ?? null;
-  // Same product first, then the ones to check, the rest last. Within a group Amazon's order stays.
+  const good = rows.filter(r => r.verdict === 'same' && r.permission?.status === 'ok');
+  const best = good.find(r => r.barcode) ?? good[0] ?? null;
+  // Same product first, then the ones to check, the rest last. Within a group the barcode, then Amazon's order.
   const order = { same: 0, maybe: 1, no: 2 };
-  return { product: { productId: p.id, model: p.model, brand: p.brand, ean: p.ean, stock: Number(p.stock), mrp: p.mrp }, searched: text, suggested: best?.asin ?? null, results: rows.sort((a, b) => order[a.verdict] - order[b.verdict]) };
+  return { product: { productId: p.id, model: p.model, brand: p.brand, ean: p.ean, stock: Number(p.stock), mrp: p.mrp }, searched: text, by: byName.length || !byEan.length ? (byEan.length ? 'both' : 'name') : 'ean', eanFound: byEan.length, eanUsable: !!ean, next,
+    suggested: best?.asin ?? null, results: rows.sort((a, b) => order[a.verdict] - order[b.verdict] || Number(b.barcode) - Number(a.barcode)) };
 }
 
 // ── Adding our offer ───────────────────────────────────────────────────────

@@ -59,6 +59,7 @@ describe('cases from the real account', () => {
     ['JBL GO4 Portable Bluetooth Speaker (Sand)', 'JBL', 'JBL Go 4, Wireless Ultra Portable Bluetooth Speaker, Pro Sound, Vibrant Colors, Water & Dust Proof, Type C (Without Mic, Blue)', ''],
     ['JBL GO4 Portable Bluetooth Speaker (Sand)', 'JBL', 'ZORBES Silicone Cover for JBL GO4 Bluetooth Speaker Precision Fit Skin', ''],
     ['JBL GO4 Portable Bluetooth Speaker (Sand)', 'JBL', 'ZORBES Compatible with JBL GO4, Bluetooth Speaker Silicone Cover, Precision-fit, Anti-Slip Skin Cover', ''],
+    ['HMD Vibe 2 5G 6/128GB (Nordic Blue)', 'HMD', 'HMD Vibe 5G (Nordic Blue, 6GB RAM, 128GB Storage)', ''],
   ];
   it.each(wrong)('never sure about %s', (model, brand, name, sku) => expect(v(model, brand, name, sku)).not.toBe('same'));
   const right: [string, string, string, string][] = [
@@ -87,6 +88,7 @@ describe('cases from the real account', () => {
     ['Marshall Emberton 2 Bluetooth Speaker (Black/Brass)', 'Marshall', 'Marshall Emberton II Portable Bluetooth Speaker (Black & Brass)', 'Marshall Emberton 2 (Black & Brass)'],
     ['Mi Super Bass Wireless Headphones (Black and Red)', 'Xiaomi', 'MI Super Bass Bluetooth Wireless On Ear Headphones with Mic (Black and Red)', 'Mi Super Bass Headphones (Black-Red)'],
     ['JBL GO4 Portable Bluetooth Speaker (Sand)', 'JBL', 'JBL Go 4, Wireless Ultra Portable Bluetooth Speaker, Pro Sound, Vibrant Colors, Water & Dust Proof, Type C (Without Mic, Sand)', ''],
+    ['HMD Vibe 2 5G 6/128GB (Nordic Blue)', 'HMD', 'HMD Vibe2 5G (Nordic Blue, 6GB RAM, 128GB Storage)', ''],
   ];
   it.each(right)('still finds %s', (model, brand, name, sku) => { const r = judge({ model, brand }, { name, sku }); expect([r.verdict, r.problem]).toEqual(['same', null]); });
 });

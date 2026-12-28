@@ -5,7 +5,8 @@
  * database, never sent to the browser and never logged:
  *   AMAZON_CLIENT_ID, AMAZON_CLIENT_SECRET, AMAZON_REFRESH_TOKEN, AMAZON_SELLER_ID
  *   AMAZON_ENV = sandbox (default) | production
- *   AMAZON_ALLOW_LIVE = yes   without it nothing can be created or changed on Amazon
+ *   AMAZON_ALLOW_LIVE = yes        listings and shipments may be made; "listings" opens only new listings
+ *                                  without it nothing can be created or changed on Amazon
  */
 import { logger } from '../../config/logger';
 
@@ -20,6 +21,8 @@ const val = (k: string) => (process.env[k] ?? '').trim();
 export const environment = (): 'sandbox' | 'production' => (val('AMAZON_ENV').toLowerCase() === 'production' ? 'production' : 'sandbox');
 export const missingKeys = (): string[] => KEYS.filter(k => !val(k));
 export const liveAllowed = () => environment() === 'production' && val('AMAZON_ALLOW_LIVE').toLowerCase() === 'yes';
+/** New listings may be opened on their own (AMAZON_ALLOW_LIVE=listings) while shipments stay locked. */
+export const listingAllowed = () => liveAllowed() || (environment() === 'production' && val('AMAZON_ALLOW_LIVE').toLowerCase() === 'listings');
 export const sellerId = () => val('AMAZON_SELLER_ID');
 
 export class AmazonError extends Error { constructor(msg: string, public httpStatus = 0) { super(msg); } }
@@ -124,7 +127,7 @@ export async function participations() {
 export interface Listing {
   sku: string; asin: string | null; name: string; brand: string | null; productType: string | null; barcodes: string[];
   status: string[]; price: number | null; fulfillment: { fulfillmentChannelCode?: string; quantity?: number }[];
-  problems: string[]; createdDate: string | null;
+  problems: string[]; createdDate: string | null; fnsku: string | null; image: string | null;
 }
 function toListing(it: any): Listing {
   const here = (a: any[] | undefined) => (a ?? []).find(v => v.marketplaceId === MARKETPLACE_ID);
@@ -138,7 +141,7 @@ function toListing(it: any): Listing {
     status: s?.status ?? [], price: offer?.price?.amount != null ? Number(offer.price.amount) : null,
     fulfillment: it.fulfillmentAvailability ?? [],
     problems: (it.issues ?? []).filter((i: any) => i.severity === 'ERROR').map((i: any) => String(i.message ?? '')).slice(0, 3),
-    createdDate: s?.createdDate ?? null,
+    createdDate: s?.createdDate ?? null, fnsku: s?.fnSku ?? null, image: s?.mainImage?.link ?? null,
   };
 }
 const INCLUDE = ['summaries', 'attributes', 'offers', 'fulfillmentAvailability', 'issues'];
@@ -175,15 +178,15 @@ export async function allListings(): Promise<{ listings: Listing[]; complete: bo
 }
 
 /** Stock at Amazon and on its way there, per SKU. */
-export async function fbaStock(): Promise<Map<string, { available: number; inbound: number }>> {
+export async function fbaStock(): Promise<Map<string, { available: number; inbound: number; fnsku: string | null }>> {
   needProduction();
-  const out = new Map<string, { available: number; inbound: number }>();
+  const out = new Map<string, { available: number; inbound: number; fnsku: string | null }>();
   let nextToken: string | undefined;
   for (let page = 0; page < 200; page++) {
     const r = await call({ op: 'fbaStock', perSecond: 1.8, path: '/fba/inventory/v1/summaries', query: { details: 'true', granularityType: 'Marketplace', granularityId: MARKETPLACE_ID, marketplaceIds: MARKETPLACE_ID, nextToken } });
     for (const s of r.payload?.inventorySummaries ?? []) {
       const d = s.inventoryDetails ?? {};
-      const cur = out.get(s.sellerSku) ?? { available: 0, inbound: 0 };
+      const cur = out.get(s.sellerSku) ?? { available: 0, inbound: 0, fnsku: s.fnSku ?? null };
       cur.available += Number(d.fulfillableQuantity ?? 0);
       cur.inbound += Number(d.inboundWorkingQuantity ?? 0) + Number(d.inboundShippedQuantity ?? 0) + Number(d.inboundReceivingQuantity ?? 0);
       out.set(s.sellerSku, cur);
@@ -196,19 +199,44 @@ export async function fbaStock(): Promise<Map<string, { available: number; inbou
 
 export interface CatalogueItem { asin: string; name: string; brand: string | null; ean: string | null; eans: string[]; image: string | null; productType: string | null }
 /** Amazon's own search, in the order Amazon returns it. */
-export async function searchCatalogue(q: { ean?: string; keywords?: string }): Promise<CatalogueItem[]> {
+export async function searchCatalogue(q: { ean?: string; keywords?: string }): Promise<CatalogueItem[]> { return (await cataloguePage(q)).items; }
+/** One page of results; `next` gives the following page. */
+export async function cataloguePage(q: { ean?: string; keywords?: string; token?: string }): Promise<{ items: CatalogueItem[]; next: string | null }> {
   needProduction();
   const r = await call({ op: 'catalogue', perSecond: 1.5, path: '/catalog/2022-04-01/items', query: {
     ...(q.ean ? { identifiersType: 'EAN', identifiers: q.ean } : { keywords: String(q.keywords ?? '').replace(/,/g, ' ').trim() }),
-    marketplaceIds: MARKETPLACE_ID, includedData: ['summaries', 'identifiers', 'images', 'productTypes'], pageSize: q.ean ? '10' : '15' } });
+    marketplaceIds: MARKETPLACE_ID, includedData: ['summaries', 'identifiers', 'images', 'productTypes'], pageSize: '20', pageToken: q.token } });
   const here = (a: any[] | undefined) => (a ?? []).find((v: any) => v.marketplaceId === MARKETPLACE_ID);
-  return (r.items ?? []).filter((it: any) => here(it.summaries)?.itemClassification !== 'VARIATION_PARENT').map((it: any) => {
+  const items = (r.items ?? []).filter((it: any) => here(it.summaries)?.itemClassification !== 'VARIATION_PARENT').map((it: any) => {
     const s = here(it.summaries);
     const eans = (here(it.identifiers)?.identifiers ?? []).filter((v: any) => ['EAN', 'UPC', 'GTIN'].includes(v.identifierType)).map((v: any) => String(v.identifier));
     const im = here(it.images)?.images ?? [];
     const main = im.filter((x: any) => x.variant === 'MAIN').sort((a: any, b: any) => Math.abs((a.height ?? 0) - 160) - Math.abs((b.height ?? 0) - 160))[0];
     return { asin: it.asin, name: s?.itemName ?? it.asin, brand: s?.brand ?? null, ean: eans[0] ?? null, eans, image: main?.link ?? null, productType: here(it.productTypes)?.productType ?? null };
   });
+  return { items, next: r.pagination?.nextToken ?? null };
+}
+
+export interface MarketPrice { price: number | null; offers: number; featured: boolean }
+/**
+ * Amazon's own answer to "what does this page sell for now": the featured offer, otherwise the
+ * lowest new offer. Up to 20 pages per call, one call every 30 seconds (Amazon's limit).
+ */
+export async function marketPrices(asins: string[]): Promise<Map<string, MarketPrice>> {
+  needProduction();
+  const uri = '/products/pricing/2022-05-01/items/competitiveSummary';
+  const r = await call({ op: 'marketPrices', perSecond: 1 / 31, method: 'POST', path: `/batches${uri}`, body: { requests: asins.slice(0, 20).map(asin => ({
+    asin, marketplaceId: MARKETPLACE_ID, method: 'GET', uri, includedData: ['featuredBuyingOptions', 'lowestPricedOffers'], lowestPricedOffersInputs: [{ itemCondition: 'New', offerType: 'Consumer' }] })) } });
+  const out = new Map<string, MarketPrice>();
+  for (const x of r.responses ?? []) {
+    if (!x?.body?.asin || Number(x.status?.statusCode ?? 200) >= 400) continue;
+    const share = (o: any) => Math.max(0, ...(o.featuredOfferSegments ?? []).map((s: any) => Number(s.segmentDetails?.glanceViewWeightPercentage ?? 0)));
+    const amount = (o: any) => { const n = Number(o?.listingPrice?.amount); return n > 0 ? n : null; };
+    const featured = (x.body.featuredBuyingOptions ?? []).filter((f: any) => f.buyingOptionType === 'New').flatMap((f: any) => f.segmentedFeaturedOffers ?? []).filter((o: any) => amount(o)).sort((a: any, b: any) => share(b) - share(a));
+    const low = (x.body.lowestPricedOffers ?? []).flatMap((l: any) => l.offers ?? []).filter((o: any) => amount(o) && (!o.subCondition || o.subCondition === 'New')).sort((a: any, b: any) => amount(a)! - amount(b)!);
+    out.set(x.body.asin, { price: amount(featured[0]) ?? amount(low[0]), offers: Math.max(low.length, featured.length), featured: !!featured.length });
+  }
+  return out;
 }
 
 export interface Permission { status: 'ok' | 'approval' | 'blocked'; message: string | null; link: string | null }
@@ -260,7 +288,8 @@ export async function pageBattery(asin: string): Promise<{ battery: Battery | nu
  * it and saves nothing.
  */
 export async function putOffer(o: { sku: string; asin: string; price: number; mrp: number | null; battery: Battery; info: BatteryInfo | null; productType: string | null; channelCode: string }, preview: boolean): Promise<{ status: string; problems: string[] }> {
-  if (preview) needProduction(); else needLive();
+  needProduction();
+  if (!preview && !listingAllowed()) throw new AmazonError('Making listings on Amazon is locked on the server (AMAZON_ALLOW_LIVE)');
   const m = { marketplace_id: MARKETPLACE_ID };
   const r = await call({
     op: preview ? 'previewOffer' : 'putOffer', perSecond: preview ? 0.9 : 4, method: 'PUT',   // same SKU, same result: safe to retry
