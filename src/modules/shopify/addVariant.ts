@@ -10,7 +10,7 @@ import { prisma } from '../../config/prisma';
 import { logger } from '../../config/logger';
 import { sellableStockSql } from '../../common/sellableStock';
 import { gql } from './client';
-import { brandKey, websiteMrp, websiteQuantity } from './rules';
+import { brandKey, websiteMrp, websiteQuantity, usableStatus } from './rules';
 import { memOf, colourOf } from './listing.rules';
 import { getSettings, link, verifyLink, forgetVariantCache, otherVariant } from './sync.service';
 
@@ -94,10 +94,10 @@ export async function addAsVariant(productId: string, shopifyProductId: string, 
   const [rule] = await q(`SELECT store FROM shopify_price_rules WHERE "brandKey"=$1`, brandKey(p.brand));
   let storeMrp: number | null = null;
   if (rule && p.itemId) {
-    const [snap] = await q(`SELECT price::float AS price, mrp::float AS mrp, "inStock", status, title, "fetchedAt" FROM price_snapshots
+    const [snap] = await q(`SELECT price::float AS price, mrp::float AS mrp, "inStock", status, pincode, title, "fetchedAt" FROM price_snapshots
                             WHERE "itemId"=$1 AND store=$2 ORDER BY "fetchedAt" DESC LIMIT 1`, p.itemId, rule.store);
     const fresh = snap && (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 <= s.maxAgeHours;
-    if (snap && snap.status === 'ok' && fresh && (snap.inStock !== false || s.followOutOfStock) && snap.price > 0 && !otherVariant(p.model, snap.title)
+    if (snap && usableStatus(rule.store, snap.status, snap.pincode) === 'ok' && fresh && (snap.inStock !== false || s.followOutOfStock) && snap.price > 0 && !otherVariant(p.model, snap.title)
         && (!cost || snap.price >= cost) && (!mrp || snap.price <= mrp)) { price = Math.round(snap.price); priceFrom = rule.store; storeMrp = snap.mrp ?? null; }
   }
   if (price == null) {

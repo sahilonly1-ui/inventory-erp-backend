@@ -20,7 +20,7 @@ import { sellableStockSql } from '../../common/sellableStock';
 import { STORE_KEYS } from '../pricewatch/stores';
 import { gql, installedShops } from './client';
 import { SHOPIFY_SCOPES, REQUIRED_SCOPES } from './oauth';
-import { brandKey, compareAtFor, decidePrice, websiteMrp, websiteQuantity } from './rules';
+import { brandKey, compareAtFor, decidePrice, websiteMrp, websiteQuantity, usableStatus, SHOWROOM_PIN } from './rules';
 import { memOf, familyKey } from './listing.rules';
 import { suggest, isExact, linkLooksWrong, linkProblem, VariantLite } from './match';
 
@@ -779,8 +779,9 @@ async function runOnce(opts: RunOptions) {
   // Latest clean reading per item+store, for the items we need.
   const need = links.filter(l => l.itemId && ruleOf.has(brandKey(l.brand))).map(l => l.itemId);
   const snaps = need.length ? await q(`
-    SELECT DISTINCT ON ("itemId", store) "itemId", store, status, price::float AS price, mrp::float AS mrp, "inStock", title, "fetchedAt"
+    SELECT DISTINCT ON ("itemId", store) "itemId", store, status, pincode, price::float AS price, mrp::float AS mrp, "inStock", title, "fetchedAt"
     FROM price_snapshots WHERE "itemId" = ANY($1::text[]) ORDER BY "itemId", store, "fetchedAt" DESC`, [...new Set(need)]) : [];
+  for (const r of snaps) r.status = usableStatus(r.store, r.status, r.pincode);
   const snapOf = (itemId: string, store: string) => snaps.find(r => r.itemId === itemId && r.store === store);
 
   const log: LogRow[] = [];
@@ -830,7 +831,8 @@ async function runOnce(opts: RunOptions) {
       });
       if (d.action === 'none') { settled.push(l.productId); continue; }
       if (d.action === 'skip') {
-        if (snap?.inStock === false) oosProducts.push(l.productId);
+        // Out of stock, or not the price for our pincode: a change waiting for approval is dropped too.
+        if (snap?.inStock === false || snap?.status === 'no_pincode') oosProducts.push(l.productId);
         log.push({ kind: 'price', productId: l.productId, variantId: v.variantId, name, oldValue: String(v.price ?? ''), newValue: '', status: 'skipped', reason: `${store}: ${d.reason}` });
         summary.skipped++; continue;
       }
@@ -1119,12 +1121,14 @@ export async function approveHold(productId: string) {
   if (!h) throw new Error('Nothing waiting for this product');
   if (!(h.proposed >= 1)) throw new Error('Proposed price is not valid');
   // Never approve an out-of-date price: the store must still show it, read recently.
-  const [snap] = await q(`SELECT price::float AS price, "inStock", "fetchedAt" FROM price_snapshots WHERE store=$1 AND "itemId" = COALESCE(
+  const [snap] = await q(`SELECT price::float AS price, status, pincode, "inStock", "fetchedAt" FROM price_snapshots WHERE store=$1 AND "itemId" = COALESCE(
                             (SELECT "itemId" FROM price_watch_group_products WHERE "productId"=$2 LIMIT 1), (SELECT id FROM price_watch_items WHERE "productId"=$2 LIMIT 1))
                           ORDER BY "fetchedAt" DESC LIMIT 1`, h.store, productId);
+  if (snap && usableStatus(h.store, snap.status, snap.pincode) === 'no_pincode')
+    throw new Error(`This Flipkart price is not confirmed for pincode ${SHOWROOM_PIN} — press Refresh to read it again`);
   if (snap && snap.price != null && Math.round(snap.price) !== Math.round(h.proposed))
     throw new Error(`The ${h.store} price changed since (now ₹${Math.round(snap.price)}) — press Refresh`);
-  if (snap?.inStock === false && (!s.followOutOfStock || Number(h.proposedPrice) < Number(h.currentPrice))) throw new Error(`${h.store} now shows it out of stock — a lower price from an out-of-stock store is not used. Press Refresh`);
+  if (snap?.inStock === false && (!s.followOutOfStock || Number(h.proposed) < Number(h.currentPrice))) throw new Error(`${h.store} now shows it out of stock — a lower price from an out-of-stock store is not used. Press Refresh`);
   const ageH = snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : Infinity;
   if (ageH > s.maxAgeHours) throw new Error(`The ${h.store} price was read ${Number.isFinite(ageH) ? Math.round(ageH) + ' h' : 'too long'} ago — press Refresh to read it again`);
   // Price above the ERP MRP (the brand raised it): the website MRP follows the store page's MRP.
@@ -1230,7 +1234,7 @@ export async function chain(productId: string) {
   const members = item ? await q(`SELECT p.id, p.model, (p.id=$2) AS me FROM price_watch_group_products g JOIN products p ON p.id=g."productId" WHERE g."itemId"=$1 ORDER BY p.model`, item.id, productId) : [];
   const [rule] = await q(`SELECT store, brand FROM shopify_price_rules WHERE "brandKey"=$1`, brandKey(p.brand));
   const pages = item ? await q(`SELECT store, url, "notListed" FROM price_watch_links WHERE "itemId"=$1 ORDER BY store`, item.id) : [];
-  const [snap] = item && rule ? await q(`SELECT status, price::float AS price, mrp::float AS mrp, "inStock", title, "fetchedAt", url FROM price_snapshots
+  const [snap] = item && rule ? await q(`SELECT status, pincode, price::float AS price, mrp::float AS mrp, "inStock", title, "fetchedAt", url FROM price_snapshots
                                          WHERE "itemId"=$1 AND store=$2 ORDER BY "fetchedAt" DESC LIMIT 1`, item.id, rule.store) : [];
   const [hold] = await q(`SELECT "proposedPrice"::float AS price, status, reason FROM shopify_price_holds WHERE "productId"=$1`, productId);
 
@@ -1248,7 +1252,7 @@ export async function chain(productId: string) {
     if (other) next = { action: 'skip', text: `The ${rule.store} page shows another variant (${other}) — fix the ${rule.store} page below.` };
     else {
       const d = decidePrice({
-        current: v.price, market: snap?.price ?? null, marketStatus: snap?.status ?? null,
+        current: v.price, market: snap?.price ?? null, marketStatus: snap ? usableStatus(rule.store, snap.status, snap.pincode) : null,
         marketAgeHours: snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : null, marketInStock: snap?.inStock ?? null, followOutOfStock: s.followOutOfStock,
         mrp: p.mrp, cost: p.cost, maxChangePct: s.maxChangePct, maxAgeHours: s.maxAgeHours,
       });

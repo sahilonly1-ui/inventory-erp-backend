@@ -1,6 +1,6 @@
 import * as M from '../modules/shopify/listing.meta';
 /** Run: npx ts-node --transpile-only src/__tests__/shopifyRules.test.ts */
-import { websiteQuantity, decidePrice, compareAtFor, brandKey, PriceInput } from '../modules/shopify/rules';
+import { websiteQuantity, decidePrice, usableStatus, compareAtFor, brandKey, PriceInput } from '../modules/shopify/rules';
 import { suggest, isExact, norm, VariantLite } from '../modules/shopify/match';
 
 let failures = 0;
@@ -75,6 +75,16 @@ const go3 = [
 check('EAN + matching colour is exact', suggest({ id: 'p', model: 'Apple iPhone 15 (128GB, Black)', sku: 'x', brand: 'Apple', ean: '195949035937' }, go3).filter(isExact).map(s => s.variantId), ['ip']);
 check('EAN on the wrong colour is not exact', suggest({ id: 'p', model: 'JBL Go 3 (Green)', sku: 'x', brand: 'JBL', ean: '6925281975691' }, go3).filter(isExact).map(s => s.variantId), ['green']);
 check('EAN with a different storage is not exact', suggest({ id: 'p', model: 'Apple iPhone 15 (256GB, Black)', sku: 'x', brand: 'Apple', ean: '195949035937' }, go3).filter(isExact).length, 0);
+
+console.log('\nFlipkart price needs the showroom pincode:\n');
+{
+  const base = { current: 12999, marketAgeHours: 1, marketInStock: true, followOutOfStock: true, mrp: 16999, cost: 5000, maxChangePct: 50, maxAgeHours: 36 };
+  check('a lower price without pincode is not used', decidePrice({ ...base, market: 8999, marketStatus: usableStatus('flipkart', 'ok', null) }).action, 'skip');
+  check('a higher price without pincode is not used', decidePrice({ ...base, market: 15999, marketStatus: usableStatus('flipkart', 'ok', null) }).action, 'skip');
+  check('another pincode is not used', usableStatus('flipkart', 'ok', '110001'), 'no_pincode');
+  check('read for 160022 is used', usableStatus('flipkart', 'ok', '160022'), 'ok');
+  check('other stores unaffected', usableStatus('amazon', 'ok', null), 'ok');
+}
 
 console.log('\nNew listings:\n');
 const L = require('../modules/shopify/listing.rules');

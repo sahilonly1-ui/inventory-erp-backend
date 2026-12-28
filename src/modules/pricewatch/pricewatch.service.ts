@@ -5,6 +5,7 @@ import { STORES, STORE_KEYS, storePaused, StoreKey, storeDef, officialDomains, n
 import { sellableStockSql } from '../../common/sellableStock';
 import { notListedRetryHours, leadingNotListed } from './notListed';
 import { variantName, variantKey } from './variant';
+import { SHOWROOM_PIN } from '../shopify/rules';
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
 const x = (sql: string, ...p: unknown[]) => prisma.$executeRawUnsafe(sql, ...p);
@@ -790,6 +791,8 @@ export interface AgentOffer {
 export interface AgentResult {
   store: string; url?: string | null; status?: string; price?: number | null; mrp?: number | null;
   inStock?: boolean | null; title?: string | null; priceText?: string | null; offers?: AgentOffer[]; note?: string | null; offerRaw?: string | null;
+  /** Delivery pincode the price was read for (Flipkart). */
+  pincode?: string | null;
 }
 
 const OFFER_TYPES = ['instant_discount', 'cashback', 'no_cost_emi', 'exchange', 'coupon', 'other'];
@@ -849,6 +852,10 @@ export function verify(r: AgentResult, expected: number | null, brand: string | 
   if (r.priceText && !String(r.priceText).replace(/[,\s]/g, '').includes(String(Math.round(price)))) {
     status = 'suspect'; notes.push(`Price text "${r.priceText}" doesn't match ₹${price}`);
   }
+  // Flipkart without the showroom's pincode shows the cheapest seller anywhere in India: not a price
+  // a customer here gets, so it is flagged and never used as best deal or for the website.
+  const pincode = r.pincode ? String(r.pincode).slice(0, 10) : null;
+  if (store === 'flipkart' && pincode !== SHOWROOM_PIN) { status = 'suspect'; notes.push(`Price not confirmed for pincode ${SHOWROOM_PIN} — may be a seller who does not deliver here`); }
   const mrp0 = numOrNull(r.mrp);
   const mrp = mrp0 && mrp0 >= price ? mrp0 : null;
 
@@ -876,7 +883,7 @@ export function verify(r: AgentResult, expected: number | null, brand: string | 
   const bestOffer = best && best.value > 0 ? offerLabel(best) : null;
   if (r.note) notes.push(String(r.note).slice(0, /^Stock from:/.test(String(r.note)) ? 1100 : 300));
   return {
-    status, url, price, mrp, offers, effectivePrice, bestOffer, notes,
+    status, url, price, mrp, offers, effectivePrice, bestOffer, notes, pincode,
     inStock: typeof r.inStock === 'boolean' ? r.inStock : null,
     title: r.title ? String(r.title).slice(0, 300) : null,
     priceText: r.priceText ? String(r.priceText).slice(0, 80) : null,
@@ -929,11 +936,11 @@ export async function agentSubmit(itemId: string, results: AgentResult[], method
     }
     {
       await x(
-        `INSERT INTO price_snapshots("itemId",store,url,status,price,mrp,"inStock",title,offers,"effectivePrice","bestOffer","priceText",notes,method,"offerRaw")
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15)`,
+        `INSERT INTO price_snapshots("itemId",store,url,status,price,mrp,"inStock",title,offers,"effectivePrice","bestOffer","priceText",notes,method,"offerRaw",pincode)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12,$13,$14,$15,$16)`,
         itemId, r.store, v.url ?? link?.url ?? null, v.status, v.price ?? null, v.mrp ?? null, v.inStock ?? null, v.title ?? null,
         JSON.stringify(v.offers ?? []), v.effectivePrice ?? null, v.bestOffer ?? null, v.priceText ?? null, (v.notes ?? []).join(' · ') || null, method,
-        (v as any).offerRaw ?? null);
+        (v as any).offerRaw ?? null, (v as any).pincode ?? null);
     }
     saved.push({ store: r.store, status: v.status, notes: v.notes });
   }

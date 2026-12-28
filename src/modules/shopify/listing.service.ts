@@ -21,7 +21,7 @@ import { builtInTemplate, GENERIC } from '../specs/specs.templates';
 import { dispatchScraper } from '../pricewatch/pricewatch.service';
 import { gql } from './client';
 import { getSettings, forgetVariantCache } from './sync.service';
-import { brandKey } from './rules';
+import { brandKey, usableStatus, SHOWROOM_PIN } from './rules';
 import { specsMetafields, categoryWants, seoDescription, type CategoryEntries, type CategoryWant, type MetaInput } from './listing.meta';
 import { cleanImages, cleanSpecs, listingDescription, showcaseHtml, familyKey, familyName, handleOf, planVariants, tagsFor, taxonomyTerm, PageVariant, memOf, type PlannedVariant } from './listing.rules';
 
@@ -469,13 +469,16 @@ export async function createListing(jobId: string): Promise<string> {
   const existingId: string | null = job.shopifyProductId || erpRows.find(p => p.linkedProduct)?.linkedProduct || null;
 
   // Market Prices reading of the brand's store, used when the store page gave no price for a variant.
-  const snaps = await q(`SELECT DISTINCT ON ("itemId") "itemId", status, price::float AS price, "fetchedAt" FROM price_snapshots
+  const snaps = await q(`SELECT DISTINCT ON ("itemId") "itemId", status, pincode, price::float AS price, "fetchedAt" FROM price_snapshots
                          WHERE "itemId" = ANY($1::text[]) AND store=$2 ORDER BY "itemId", "fetchedAt" DESC`, [...new Set(erpRows.map(p => p.itemId).filter(Boolean))], job.store);
   const snapOf = new Map<string, any>(snaps.map(r => [r.itemId, r]));
+  // Flipkart prices on the listing page itself are read without a delivery pincode, so they may be a
+  // seller's who doesn't deliver here (see usableStatus): the Market Prices reading is used instead.
+  if (job.store === 'flipkart' && Array.isArray(page.variants)) page.variants = page.variants.map((v: any) => (v?.pincode === SHOWROOM_PIN ? v : { ...v, price: null }));
   const plan = planVariants(erpRows.map(p => {
     const sn = snapOf.get(p.itemId);
     return { id: p.id, model: p.model, ean: p.ean, mrp: p.mrp, cost: p.cost, stock: p.stock,
-      marketPrice: sn ? { price: sn.price, status: sn.status, ageHours: (Date.now() - new Date(sn.fetchedAt).getTime()) / 3_600_000 } : null,
+      marketPrice: sn ? { price: sn.price, status: usableStatus(job.store, sn.status, sn.pincode), ageHours: (Date.now() - new Date(sn.fetchedAt).getTime()) / 3_600_000 } : null,
       existingVariantId: p.linkedProduct && ours.has(p.linkedProduct) ? p.linkedVariant : null };
   }), Array.isArray(page.variants) ? page.variants : [{ colour: '', ram: null, storage: null, price: null, mrp: null, inStock: null, images: page.images ?? [] }], s.maxAgeHours,
     familyName(erpRows[0].model) || page.family || job.name, job.allowed ?? []);

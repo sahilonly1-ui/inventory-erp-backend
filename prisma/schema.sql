@@ -675,6 +675,9 @@ CREATE INDEX IF NOT EXISTS price_watch_group_products_item ON price_watch_group_
 
 -- Offer lines as shown on the store page, kept with each result (to check offers).
 ALTER TABLE price_snapshots ADD COLUMN IF NOT EXISTS "offerRaw" TEXT;
+-- Delivery pincode the price was read for. Flipkart's price depends on it: without a location it
+-- shows the cheapest seller anywhere in India, who may not deliver to the showroom's pincode.
+ALTER TABLE price_snapshots ADD COLUMN IF NOT EXISTS pincode TEXT;
 
 -- Festival calendar for the ERP's festive look, read from Drik Panchang (one row per event per day).
 CREATE TABLE IF NOT EXISTS festive_events (

@@ -42,6 +42,16 @@ export type PriceDecision =
 
 const good = (n: number | null | undefined): n is number => typeof n === 'number' && Number.isFinite(n) && n > 0;
 
+/**
+ * Flipkart's price depends on the delivery pincode: a visitor without a location is shown the
+ * cheapest seller anywhere in India, who may not deliver here (Poco C71: ₹8,999 without a pincode,
+ * ₹12,999 for 160022 — the website copied ₹8,999 and an order came in). A Flipkart reading may set a
+ * website price only when it was read for the showroom's pincode; any other counts as 'no_pincode'.
+ */
+export const SHOWROOM_PIN = '160022';
+export const usableStatus = (store: string, status: string | null, pincode: string | null | undefined): string | null =>
+  store === 'flipkart' && status === 'ok' && pincode !== SHOWROOM_PIN ? 'no_pincode' : status;
+
 export function decidePrice(i: PriceInput): PriceDecision {
   const d = decideInner(i);
   if (i.marketInStock === false && i.followOutOfStock && (d.action === 'apply' || d.action === 'hold')) {
@@ -53,6 +63,7 @@ export function decidePrice(i: PriceInput): PriceDecision {
   return d;
 }
 function decideInner(i: PriceInput): PriceDecision {
+  if (i.marketStatus === 'no_pincode') return { action: 'skip', reason: `price not confirmed for pincode ${SHOWROOM_PIN} — website price kept` };
   if (i.marketStatus !== 'ok') return { action: 'skip', reason: `store reading not clean (${i.marketStatus ?? 'none'})` };
   if (!good(i.market)) return { action: 'skip', reason: 'no price on the store page' };
   if (i.marketAgeHours === null || !(i.marketAgeHours <= i.maxAgeHours)) return { action: 'skip', reason: `store reading older than ${i.maxAgeHours}h` };
