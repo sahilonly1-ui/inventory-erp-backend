@@ -12,6 +12,10 @@ const ask = (page, pageUri) => page.evaluate(async pageUri => {
   const near = (t.match(/"text":"(Not deliverable[^"]*|Delivery by[^"]*|Currently out of stock[^"]*)"/g) || []).slice(0, 2).join();
   return [g(/"ppd":\{"fsp":([\d.]+)/), g(/"nonBuyable":(true|false)/) === 'true' ? 'NB' : 'buy', g(/"availabilityStatus":"([^"]+)"/), g(/"listingId":"([^"]+)"/).slice(-9), near].join(' ');
 }, pageUri).catch(e => 'ERR ' + e.message.slice(0, 50));
+const p0 = await context.newPage(); let xua = null;
+context.on('request', r => { const h = r.headers()['x-user-agent']; if (/rome\.api/.test(r.url()) && h) xua = h; });
+await p0.goto(LIST[0].url, { waitUntil: 'domcontentloaded' }).catch(() => {}); await p0.waitForTimeout(5000);
+console.log('PROBE same header ' + (xua === await p0.evaluate(() => navigator.userAgent + ' FKUA/msite/0.0.4/msite/Mobile')) + ' first ' + await ask(p0, new URL(LIST[0].url).pathname + new URL(LIST[0].url).search)); await p0.close();
 const page = await context.newPage();
 await page.goto('https://www.flipkart.com/', { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
 await page.waitForTimeout(5000);
