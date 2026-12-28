@@ -29,6 +29,56 @@ describe('same product or not', () => {
   });
 });
 
+/** Wrong matches seen in the shop's own data on 28 Dec 2026, and right ones that must stay. */
+describe('cases from the real account', () => {
+  const wrong: [string, string, string, string][] = [
+    ['JBL Partybox Wireless Mic (JBLPBWIRLESSMIC)', 'JBL', 'JBL Partybox 310 | Portable Bluetooth Party Speaker | 240W Monstrous Pro Sound', 'JBL Party Box 310 (Black)'],
+    ['JBl Tune Buds True Wireless In-Ear Noise Cancelling Earbuds (Black) (JBLTBUDSBLK)', 'JBL', 'JBL Tune 165BT by Harman Wireless in Ear Neckband Headphone with Mic (Black)', 'JBL 165BT Wireless Headphone (Black)'],
+    ['JBl Tune Buds True Wireless In-Ear Noise Cancelling Earbuds (Blue)', 'JBL', 'JBL Tune 700BT by Harman, 27-Hours Playtime with Quick Charging, Wireless Over Ear Headphones (Blue)', 'JBL Tune 700BT Headphones (Blue)'],
+    ['Nothing CMF Buds 2 (Dark Grey)', 'Nothing', 'Nothing Phone (2) (Dark Grey, 12GB RAM + 256GB)', 'Nothing Phone 2 5G 12/256GB (Grey)'],
+    ['Realme 100W Soundbar (Black)', 'Realme', 'Realme 11 Pro+ 5G (Astral Black, 12GB RAM, 256GB Storage) | 120 Hz Curved Display | 100W Charging', 'Realme 11 Pro+ 5G 12/256GB (Black)'],
+    ['Realme Buds Air (Black)', 'Realme', 'realme Buds Air 2 True Wireless in Ear Earbuds with Mic, Active Noise Cancellation (Closer Black)', 'Realme Buds Air 2 (Black)'],
+    ['Realme Buds Air 2 (Closer Gold)', 'Realme', 'realme Buds Air 2 Bluetooth Truly Wireless in Ear Earbuds with mic, ANC (Closer White)', 'Realme Buds Air 2 (White)'],
+    ['Realme Watch 2 (Black)', 'Realme', 'realme Band 2 Space Grey', 'Realme Band 2 (Grey)'],
+    ['Realme Pad X 4/64GB (Glacier Blue) (Wifi Only)', 'Realme', 'realme Pad X WiFi Tablet | 4GB RAM 64GB ROM (Expandable), 27.9cm (11 inch) (Glowing Grey)', 'Realme Pad X 4/64GB (Grey) Wifi Only'],
+    ['Samsung A07 5G 4/128GB (Light Violet)', 'Samsung', 'Samsung Galaxy A07 5G (Light Green, 4GB RAM, 128GB Storage)_Other Offers', 'Samsung A07 5G 4/128GB (Green)'],
+    ['Samsung A37 5G 8/256GB (Awesome Lavender)', 'Samsung', 'Samsung Galaxy A37 5G (Awesome Charcoal, 8GB RAM, 256GB Storage), Agentic AI', 'Samsung A37 8/256GB (Charcoal)'],
+    ['Samsung S23 FE Silicone Case (Graphite)', 'Samsung', 'Samsung Galaxy S23 FE Silicone Case, Mint and Gray', 'Samsung S23 FE Silicone Case (Mint/Gray)'],
+    ['Samsung Watch 4 Classic Bluetooth (Black)', 'Samsung', 'Samsung Galaxy Watch4 Classic LTE (4.6cm, Black, Compatible with Android only)', 'Samsung Watch 4 Classic LTE (Black)'],
+    ['Pebble Prism Ultra Smart Watch (PFB20 Green)', 'Pebble', 'Pebble Prism Ultra 1.69" HD Display with Bluetooth Calling Smartwatch Gold', 'Pebble Prism Ultra (PFB20 Gold)'],
+    ['Moto G06 Power 4/64GB (Pantone Laurel Oak)', 'Motorola', 'Moto g06 Power (Pantone Tendril, 64 GB) (4 GB RAM)', 'Moto G06 Power 4/64GB (Pantone Tendril)'],
+    ['Moto G37 5G 4/64GB (Pantone Capri Cyan)', 'Motorola', 'Motorola Moto g37 5G (Pantone Nautical Blue, 64GB Storage, 4GB RAM) | 5G Smartphone', 'Moto G37 4/64GB (Blue)'],
+    ['Moto G96 5G 8/256GB (Pantone Cattleya Orchid)', 'Motorola', 'Moto G96 5G AI Smartphone (Ashleigh Blue, 8GB RAM+ 256GB Storage) | Snapdragon', 'Moto G96 5G 8/256Gb (Blue)'],
+    ['Sony Wireless Stereo Headset Earbuds (White) (WF-C500)', 'Sony', 'Sony Mdr-Zx110Ap Wired On Ear Stereo Headphones With Mic (White)', 'Sony MDR-ZX110AP Wired Headphones(White)'],
+    ['Redmi Buds 6 (Ivy Green)', 'Xiaomi', 'Xiaomi 11i 5G (Camo Green, 6GB RAM, 128GB Storage),Medium', 'Xiaomi 11i 5G 6/128GB (Green)'],
+    ['Redmi Earbuds S (Black)', 'Xiaomi', 'Redmi Note 13 Pro+ (Fusion Black, 8GB RAM, 256GB Storage) | World\'s First', 'Redmi Note 13 Pro+ Black, 8GB 256GB'],
+  ];
+  it.each(wrong)('never sure about %s', (model, brand, name, sku) => expect(v(model, brand, name, sku)).not.toBe('same'));
+  const right: [string, string, string, string][] = [
+    ['JBL Bar 500 Pro 5.1 Soundbar With Wireless Subwoofer (Black)', 'JBL', 'JBL Bar 500 Pro Dolby Atmos® Soundbar with Wireless Subwoofer, 5.1 Channel', 'JBL Bar 500 Pro 5.1 Soundbar (Black)'],
+    ['JBL EasySing Wireless Dual Mic', 'JBL', 'JBL EasySing Mics, Two Wireless Microphones with AI Vocal Removal (Black) | AI-Powered', 'JBL EasySing Dual Mic (Black)'],
+    ['JBL Live Beam 3 True Wireless Earbuds (Black)', 'JBL', 'JBL Live Beam 3 TWS,Hi-Res Audio True ANC Earbuds,Smart Case with Touch Display (Black)', 'JBL New Live Beam 3 Headphones (Black)'],
+    ['JBL Partybox 110 Portable Party Speaker 160W (Black)', 'JBL', 'JBL Partybox 110, BITA Award Winner- Best Party Speaker, 160W, Deep Bass', 'JBL PartyBox 110 160 Watt (Black)'],
+    ['JBL Tour One M2 Wireless Over Ear Noise Cancelling Headphones (Black)', 'JBL', 'JBL Tour One M2 Adaptive Noise Cancelling Bluetooth Over Ear Headphones,Spatial (Black)', 'JBL Tour One M2 Headphone (Black)'],
+    ['Moto Edge 70 Fusion 12/256GB (Pantone Blue Surf )', 'Motorola', 'Motorola Edge 70 Fusion 5G (Pantone Blue Surf, 12GB RAM, 256GB Storage) | AI', 'Moto Edge 70 Fusion 12/256 (BlueSurf)'],
+    ['Moto G37 Power 5G 4/128GB (Pantone Impenetrable Black)', 'Motorola', 'Motorola Moto g37 Power 5G (Pantone Impenetrable, 128GB Storage, 4GB RAM) | 7000mAh', 'Moto G37 Power 5G 4/128GB (Impenetrable)'],
+    ['Moto G67 Power 5G 8/128GB (Pantone Curacao Blue)', 'Motorola', 'Motorola G67 Power (Pantone Blue Curacao, 8GB RAM, 128GB Storage)', 'Moto G67 Power 5G 8/128GB (Blue)'],
+    ['Moto Pad 60 Neo 8/128GB (Pantone Bronze Green)', 'Motorola', 'Moto Pad 60 Neo 5G (Pantone Bronze Green, 128, GB, 8, GB)', 'Moto Pad 60 Neo 5G 8/128GB (Green)'],
+    ['Nothing Phone 4A 8/256GB (Black)', 'Nothing', 'Nothing Phone (4a) 5G (Black, 8GB RAM, 256GB Storage) | Snapdragon 7s Gen 4', 'Nothing Phone 4a Black, 8/256'],
+    ['OnePlus Smart TV Y Series Y1 32 Inch', 'OnePlus', 'OnePlus 80 cm (32 inches) Y Series HD Ready LED Smart Android TV 32Y1 (Black)', 'OnePlus Smart TV Y Series Y1 32 Inch'],
+    ['Pebble Calling Smart Watch Mettle (Gold) (PFB50)', 'Pebble', 'Pebble Mettle 1.32" Round HD Display, BT Calling, Voice Assistance', 'Pebble Mettle (Gold) (PFB50)'],
+    ['Realme Buds Air 2 (Black)', 'Realme', 'realme Buds Air 2 True Wireless in Ear Earbuds with Mic, Active Noise Cancellation (Closer Black)', 'Realme Buds Air 2 (Black)'],
+    ['Realme Buds Air 3 (Starry Blue)', 'Realme', 'realme Buds Air 3 True Wireless in-Ear Earbuds with 42dB Active Noise Cancellation (Starry Blue)', 'Realme Buds Air 3 (Blue)'],
+    ['Realme TechLife Watch S100 (Black)', 'Realme', 'realme TechLife Watch S100 1.69 HD Display with Temperature Sensor Smartwatch (Black Strap, Free Size)', 'Realme Tech Life Watch S100 (Black)'],
+    ['Samsung A17 5G 6/128GB (Light Blue)', 'Samsung', 'Samsung Galaxy A17 5G (Blue, 6GB RAM, 128GB Storage) | 50 MP No Shake Camera', 'Samsung A17 5G 6/128GB (Blue)'],
+    ['Samsung F17 5G 6/128GB (Violet Pop)', 'Samsung', 'Samsung Galaxy F17 5G (Violet Pop, 128 GB) (6 GB RAM)', 'Samsung F17 5G 6/128GB (Violet)'],
+    ['Samsung Book3 Pro 360 Laptop i5 16/512GB (Graphite) (NP960QFG-KA2IN)', 'Samsung', 'Samsung Galaxy Book3 Pro 360 Intel 13th Gen i5 EvoTM 40.62cm(16") Touchscreen Laptop (16 GB/512 GB SSD, Graphite)', 'Samsung Book3 Pro 360 16/512 (Graphite)'],
+    ['Redmi Earbuds 2C (Black)', 'Xiaomi', 'Redmi Earbuds 2C Truly Wireless in Ear Earbuds with Mic, Bluetooth 5.0, Upto 12hrs (Black)', 'Redmi Earbuds 2C (Black)'],
+    ['Redmi Power Bank 20000 18W (Black)', 'Xiaomi', 'Redmi 20000mAh Li-Polymer Power Bank, USB Type-C Inputand Micro USB Ports, 18W Fast Charging (Black)', 'Redmi Power Bank 20000 18w (Black)'],
+  ];
+  it.each(right)('still finds %s', (model, brand, name, sku) => { const r = judge({ model, brand }, { name, sku }); expect([r.verdict, r.problem]).toEqual(['same', null]); });
+});
+
 describe('finding listings quickly', () => {
   it('700 products against 3,000 listings', () => {
     const list = Array.from({ length: 3000 }, (_, i) => ({ sku: `Moto G${i % 90} Power ${4 + (i % 3) * 4}/${128 * (1 + (i % 2))}GB (${['Black', 'Blue', 'Green'][i % 3]})`, name: `Motorola Moto G${i % 90} Power 5G`, asin: `B0${i}` }));

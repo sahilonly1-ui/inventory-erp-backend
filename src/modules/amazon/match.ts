@@ -18,7 +18,7 @@ const VARIANT = new Set(['pro', 'ultra', 'plus', 'max', 'lite', 'neo', 'fusion',
 /** Words that say what a thing is, not which one it is. */
 const COMMON = new Set(['with', 'and', 'for', 'the', 'in', 'on', 'of', 'by', 'a', 'to', 'new', 'wireless', 'wired', 'bluetooth', 'portable', 'true', 'smart', 'watch', 'smartwatch', 'speaker', 'soundbar',
   'earbuds', 'earphones', 'earphone', 'headphone', 'headphones', 'headset', 'over', 'ear', 'noise', 'cancelling', 'cable', 'charger', 'adapter', 'adaptor', 'power', 'bank', 'powerbank', 'smartphone', 'mobile', 'phone',
-  '5g', '4g', 'ram', 'rom', 'storage', 'gb', 'tb', 'inch', 'tv', 'led', 'music', 'player', 'android', 'waterproof', 'type', 'usb', 'pantone', 'without', 'buds', 'tws', 'wearable', 'calling']);
+  '5g', '4g', 'ram', 'rom', 'storage', 'gb', 'tb', 'inch', 'tv', 'led', 'music', 'player', 'android', 'waterproof', 'type', 'usb', 'pantone', 'without', 'buds', 'tws', 'wearable', 'calling', 'laptop', 'tablet', 'notebook']);
 const ALIAS: Record<string, string[]> = { motorola: ['moto'], nothing: ['cmf'], carvaan: ['saregama'], redmi: ['xiaomi', 'mi'], xiaomi: ['redmi', 'mi'], samsung: ['galaxy'], boat: ['boat'] };
 
 const isMem = (t: string) => /^\d+(gb|tb)$/.test(t);
@@ -32,10 +32,38 @@ export function brandWords(brand: string): string[] {
   return [...b, ...b.flatMap(x => ALIAS[x] ?? [])];
 }
 
+/** What kind of thing a name describes. Two names that both say it and disagree are different products. */
+const KINDS: [string, RegExp][] = [
+  ['mic', /\b(mics?|microphones?)\b/], ['case', /\b(case|cover|sleeve|strap|screen guard|tempered)\b/], ['charger', /\b(charger|adapter|adaptor|magpad)\b/], ['cable', /\bcable\b/], ['powerbank', /\bpower ?bank\b/],
+  ['laptop', /\b(laptop|notebook|book\d*)\b/], ['tablet', /\b(tablet|tab|pad)\b/], ['tv', /\b(tv|television)\b/], ['soundbar', /\bsound ?bar\b/], ['speaker', /\b(speakers?|party ?box)\b/],
+  ['watch', /\b(smart ?)?watch(es)?\d*\b/], ['band', /\bband\b/], ['neckband', /\bneck ?band\b/], ['buds', /\b(ear ?)?buds\b|\btws\b|\btrue(ly)? wireless\b|\btruly wireless\b/], ['headphone', /\bheadphones?\b|\bheadset\b|\b(over|on) ear\b/],
+];
+/** These say what it is even when another kind is named as well ("Partybox Wireless Mic", "Watch charger"). */
+const ACCESSORY = new Set(['mic', 'case', 'charger', 'cable', 'powerbank']);
+export function kindsOf(text: string): Set<string> {
+  // "with mic" and "with charger" are features, not the thing itself.
+  const t = ` ${words(text.replace(/\b(with|and|\+|&)\s+(built[- ]?in\s+|dual\s+|in[- ]?line\s+)?(mics?|microphones?|charger|adapter|cable|strap|subwoofer)\b/gi, ' ')).join(' ')} `;
+  const found = KINDS.filter(([, re]) => re.test(t)).map(([k]) => k);
+  const accessory = found.filter(k => ACCESSORY.has(k));
+  if (accessory.length) return new Set(accessory);
+  if (found.length) return new Set(found);
+  return memOf(text).storage && /\d\s*(gb|tb)/i.test(text) ? new Set(['phone']) : new Set();
+}
+
+/** Model numbers in a name, without sizes and ratings ("160 Watt", "80 cm", "44MM"). */
+const UNIT = '(?:w|watts?|mm|cm|m|mah|inch(?:es)?|ch|channels?|hz|khz|k|mp|db|h|hours?|hrs?|v|amp|a|gb|tb|kg|g|ml)';
+const codesOf = (s: string) => words(modelPart(s).replace(/(\d)\.(\d)/g, '$1p$2').replace(new RegExp(`\\b\\d+(?:p\\d+)?\\s*-?\\s*${UNIT}\\b`, 'gi'), ' ')).filter(codeIn);
+
+/** Words of a colour name that single it out: "Pantone Capri Cyan" → capri, "Light Blue" → nothing. */
+const PLAIN = new Set(['pantone', 'light', 'dark', 'deep', 'awesome', 'bright', 'matte', 'metallic', 'classic', 'stylish', 'new', 'colour', 'color', 'black', 'white', 'blue', 'green', 'red', 'pink', 'purple', 'violet', 'gray', 'grey', 'silver', 'gold', 'golden', 'orange', 'yellow', 'brown', 'beige', 'navy', 'rose', 'cyan',
+  'wifi', 'only', 'lte', 'bluetooth', 'gps', 'storage', 'ram', 'other', 'offers', 'compatible', 'android', 'ios']);
+const shadeWords = (s: string) => words(s).filter(t => t.length > 3 && !/\d/.test(t) && !COMMON.has(t) && !PLAIN.has(t));
+const inBrackets = (s: string) => [...s.matchAll(/\(([^()]*)\)/g)].map(m => m[1]).join(' , ');
+
 /** The part of a long Amazon title that names the product: before the first "|", "(" or ",". */
 const headOf = (name: string) => name.split(/[|(,]|\s-\s/)[0];
 
-export function judge(erp: { model: string; brand: string; ean?: string | null }, p: PageLite): Verdict {
+export function judge(erp: { model: string; brand: string; ean?: string | null; category?: string | null }, p: PageLite): Verdict {
   const byBarcode = bare(erp.ean).length >= 7 && bare(erp.ean) === bare(p.ean);
   const both = `${p.sku ?? ''} ${p.name}`;
   const page = new Set(words(both));
@@ -43,6 +71,12 @@ export function judge(erp: { model: string; brand: string; ean?: string | null }
   const bw = new Set(brandWords(erp.brand));
   const has = (t: string) => page.has(t) || (t.length >= 3 && /\d/.test(t) && squashed.includes(t));
   const no = (problem: string, score = 0): Verdict => ({ verdict: byBarcode ? 'maybe' : 'no', score, problem, byBarcode });
+
+  const kind = (() => { const k = kindsOf(erp.model); return k.size ? k : kindsOf(erp.category ?? ''); })();
+  // The first part of the title and the SKU say what it is; the rest lists features and what is in the box.
+  const title = headOf(p.name);
+  const theirKind = (() => { const k = kindsOf(`${p.sku ?? ''} ${title}`); return k.size ? k : kindsOf(p.name); })();
+  if (kind.size && theirKind.size && ![...kind].some(k => theirKind.has(k))) return no(`different kind of product (${[...theirKind].join(', ')} on Amazon)`);
 
   const model = words(modelPart(erp.model)).filter(t => !bw.has(t));
   const codes = model.filter(codeIn);
@@ -67,13 +101,29 @@ export function judge(erp: { model: string; brand: string; ean?: string | null }
   if (a.storage && storage && a.storage !== storage) return no(`storage differs (${a.storage} GB in ERP, ${storage} GB on Amazon)`, score);
   if (a.ram && ram && a.ram !== ram) return no(`RAM differs (${a.ram} GB in ERP, ${ram} GB on Amazon)`, score);
 
+  if (kind.has('watch')) {
+    const lte = (s: string) => /\b(lte|4g|cellular)\b/i.test(s), mm = (s: string) => s.match(/\b(\d{2})\s*mm\b/i)?.[1];
+    if (/\b(bluetooth|bt)\b/i.test(erp.model.replace(/calling/i, '')) && !lte(erp.model) && lte(both)) return no('LTE version on Amazon, Bluetooth in ERP', score);
+    const x = mm(erp.model), y = mm(both);
+    if (x && y && x !== y) return no(`size differs (${x} mm in ERP, ${y} mm on Amazon)`, score);
+  }
+
   const phrase = [...erp.model.matchAll(/\(([^()]*)\)/g)].map(m => m[1]).filter(x => !/\d\s*(gb|tb)/i.test(x)).join(' ');
-  const mineC = baseColours(phrase), theirs = new Set(baseColours(both));
-  const colourWords = words(phrase).filter(t => t.length > 3 && !COMMON.has(t));
-  if (mineC.length && theirs.size && !mineC.some(x => theirs.has(x)) && !colourWords.some(t => page.has(t)))
-    return no(`colour differs (${phrase.trim()} in ERP)`, score);
-  if (mineC.length && !theirs.size && !colourWords.some(t => page.has(t)) && !byBarcode) return { verdict: 'maybe', score, problem: 'Amazon name does not say the colour', byBarcode };
+  const shades = shadeWords(phrase), named = words(phrase).length > 1 && squashed.includes(words(phrase).join(''));
+  const theirColour = `${p.sku ?? ''} , ${title} , ${inBrackets(p.name)}`;
+  const mineC = baseColours(phrase), theirs = new Set(baseColours(theirColour));
+  if (!named && mineC.length && theirs.size && !mineC.some(x => theirs.has(x))) return no(`colour differs (${phrase.trim()} in ERP)`, score);
+  // "Capri Cyan" and "Nautical Blue" are both blue, yet two products.
+  if (shades.length && !shades.some(t => page.has(t)) && shadeWords(inBrackets(p.name) + ' ' + inBrackets(String(p.sku ?? ''))).some(t => !bw.has(t) && !words(modelPart(erp.model)).includes(t)))
+    return { verdict: 'maybe', score, problem: `colour name differs (${phrase.trim()} in ERP)`, byBarcode };
+  // A number only Amazon has: "Buds Air" is not "Buds Air 2". The shop's own SKU says it best.
+  const own = words(String(p.sku ?? '')).length >= 3 ? String(p.sku) : title;
+  const mineCodes = [...codes, ...words(erp.model).filter(codeIn)];
+  const extra = codesOf(own).filter(t => !mineCodes.some(m => m.includes(t) || t.includes(m)) && !words(erp.model).join('').includes(t));
+  if (extra.length) return { verdict: 'maybe', score, problem: `"${extra[0]}" is only in the Amazon name`, byBarcode };
+  if (mineC.length && !theirs.size && !shades.some(t => page.has(t)) && !byBarcode) return { verdict: 'maybe', score, problem: 'Amazon name does not say the colour', byBarcode };
   if ((a.storage && !storage) && !byBarcode) return { verdict: 'maybe', score, problem: 'Amazon name does not say the storage', byBarcode };
+  if (shades.length && !mineC.length && !shades.some(t => page.has(t)) && !byBarcode) return { verdict: 'maybe', score, problem: 'Amazon name does not say the colour', byBarcode };
   // A name with no model number at all needs a very close match (or the barcode) to be sure.
   if (!codes.length && score < 1 && !byBarcode) return { verdict: 'maybe', score, problem: 'names are only similar', byBarcode };
   if (score < 0.8 && !byBarcode) return { verdict: 'maybe', score, problem: 'names are only similar', byBarcode };
@@ -90,7 +140,7 @@ export class ListingIndex<T extends PageLite> {
       const e = bare(l.ean); if (e.length >= 7) this.eans.set(e, [...(this.eans.get(e) ?? []), i]);
     });
   }
-  find(erp: { model: string; brand: string; ean?: string | null }): { item: T; v: Verdict }[] {
+  find(erp: { model: string; brand: string; ean?: string | null; category?: string | null }): { item: T; v: Verdict }[] {
     const ids = new Set<number>(this.eans.get(bare(erp.ean)) ?? []);
     const bw = new Set(brandWords(erp.brand));
     const lists = [...new Set(words(modelPart(erp.model)))].filter(t => !bw.has(t) && !COMMON.has(t)).map(t => this.post.get(t) ?? []).filter(a => a.length).sort((a, b) => a.length - b.length);
