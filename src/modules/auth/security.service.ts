@@ -66,8 +66,9 @@ export const setupPending = (s: SecurityState) => s.required && !(s.twoStep && s
 /** Ends every session of a person and, when asked, starts a new one for the browser in use. */
 export const endSessions = (userId: string) => x(`UPDATE refresh_tokens SET "revokedAt"=now(), "replacedByHash"=NULL WHERE "userId"=$1 AND "revokedAt" IS NULL`, userId);
 export async function newSession(user: { id: string; email: string }): Promise<TokenPair> {
+  // The live table has no default for id: Prisma's client used to fill it in.
   const { token, tokenHash } = generateOpaqueToken();
-  await x(`INSERT INTO refresh_tokens ("userId", "tokenHash", "expiresAt") VALUES ($1, $2, now() + make_interval(days => $3::int))`, user.id, tokenHash, REFRESH_TOKEN_TTL_DAYS);
+  await x(`INSERT INTO refresh_tokens (id, "userId", "tokenHash", "expiresAt", "createdAt") VALUES ($1, $2, $3, now() + make_interval(days => $4::int), now())`, crypto.randomUUID(), user.id, tokenHash, REFRESH_TOKEN_TTL_DAYS);
   return { accessToken: signAccessToken({ sub: user.id, email: user.email }), refreshToken: token };
 }
 

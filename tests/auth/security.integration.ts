@@ -37,6 +37,8 @@ const ok = (name: string, cond: unknown) => { if (!cond) fails++; console.log(`$
   ok('codes match the published test values', [[59, '287082'], [1111111109, '081804'], [1234567890, '005924'], [20000000000, '353130']].every(([t, c]) => codeAt(rfc, Math.floor(Number(t) / 30)) === c));
   ok('one step off is accepted, two are not', matchingStep(rfc, codeAt(rfc, 100), 101 * 30000) === 100 && matchingStep(rfc, codeAt(rfc, 100), 102 * 30000 + 1) === null);
 
+  // As in the live database, where the server must supply these itself.
+  await rows(`ALTER TABLE refresh_tokens ALTER COLUMN id DROP DEFAULT, ALTER COLUMN "createdAt" DROP DEFAULT`);
   await rows(`DELETE FROM refresh_tokens`); await rows(`DELETE FROM user_security`); await rows(`DELETE FROM security_settings`); await rows(`DELETE FROM users WHERE email LIKE '%@sec.test'`);
   const mk = async (email: string, pw: string) => (await rows(`INSERT INTO users (email, "passwordHash", "fullName") VALUES ($1,$2,'T') RETURNING id`, email, await hashPassword(pw)))[0].id;
   const adminId = await mk('admin@sec.test', 'oldpass1'); const staffId = await mk('staff@sec.test', 'staffpass1');
