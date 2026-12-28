@@ -55,6 +55,7 @@ describe('cases from the real account', () => {
     ['Samsung S25 Ultra 12/256GB (Titanium Silverblue)', 'Samsung', 'Samsung Galaxy S25 Ultra 5G AI Smartphone (Titanium Gray, 12GB RAM, 256GB Storage)', 'Samsung S25 Ultra 5G 12/256GB (Gray)'],
     ['Samsung S23 FE Silicone Case (White / Gray) (EF-PS711TWEGIN)', 'Samsung', 'Samsung Galaxy S23 FE Silicone Case, Mint and Gray', 'Samsung S23 FE Silicone Case (Mint/Gray)'],
     ['JBL Encore 2 Party Box', 'JBL', 'JBL Partybox Encore Essential2 Wireless Bluetooth Party Speaker, AI Sound Boost', 'JBL Encore Essential 2 Party Box (Black)'],
+    ['Samsung S23 FE Silicone Case (White / Gray) (EF-PS711TWEGIN)', 'Samsung', 'Samsung Galaxy S23 FE Silicone Case, Graphite', 'Samsung S23 FE Silicone Case (Graphite)'],
   ];
   it.each(wrong)('never sure about %s', (model, brand, name, sku) => expect(v(model, brand, name, sku)).not.toBe('same'));
   const right: [string, string, string, string][] = [

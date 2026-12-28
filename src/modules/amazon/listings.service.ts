@@ -197,19 +197,28 @@ export async function checkBrands(list: string[]) {
     try {
       for (const k of want) {
         const mine = products.filter(p => key(p.brand) === k);
-        const answers: { model: string; r: amz.Permission }[] = [];
+        const answers: { model: string; asin: string; r: amz.Permission }[] = [];
         for (const p of mine.sort((a, b) => Number(!!b.listing?.asin) - Number(!!a.listing?.asin)).slice(0, 12)) {
           if (answers.length >= 5) break;
           try {
             let asin = p.listing?.asin ?? null;
             if (!asin && validBarcode(p.ean)) asin = (await amz.searchCatalogue({ ean: p.ean })).find(c => judge(p, { name: c.name, ean: p.ean }).problem === null)?.asin ?? null;
-            if (asin) answers.push({ model: p.model, r: await amz.permission(asin) });
+            if (asin) answers.push({ model: p.model, asin, r: await amz.permission(asin) });
+          } catch (e: any) { logger.warn({ err: e?.message, brand: k }, 'Amazon: brand check failed for a product'); }
+        }
+        // No product was found by its barcode: ask about pages of the same brand that Amazon shows for our product names.
+        if (!answers.length) for (const p of mine.slice(0, 3)) {
+          if (answers.length >= 3) break;
+          try {
+            const seen = new Set(answers.map(a => a.asin));
+            for (const c of (await amz.searchCatalogue({ keywords: searchText(p.model, p.brand) })).filter(c => key(c.brand ?? '') === k && !seen.has(c.asin)).slice(0, 3 - answers.length)) answers.push({ model: p.model, asin: c.asin, r: await amz.permission(c.asin) });
           } catch (e: any) { logger.warn({ err: e?.message, brand: k }, 'Amazon: brand check failed for a product'); }
         }
         if (answers.length) {
           const kinds = new Set(answers.map(a => a.r.status));
-          const st = kinds.size === 1 ? [...kinds][0] : 'mixed';
           const okN = answers.filter(a => a.r.status === 'ok').length;
+          // "Some products only" means that at least one can be sold.
+          const st = kinds.size === 1 ? [...kinds][0] : okN ? 'mixed' : kinds.has('approval') ? 'approval' : 'mixed';
           await setBrand(k, st, `${okN} of ${answers.length} checked products can be sold${st === 'ok' ? '' : `. Amazon says: ${answers.find(a => a.r.message)?.r.message ?? 'not allowed'}`}`, 'amazon');
         }
         if (brandJob) brandJob.done++;

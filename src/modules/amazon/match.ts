@@ -128,6 +128,8 @@ export function judge(erp: { model: string; brand: string; ean?: string | null; 
   if (!named && mineC.length && theirs.size && !mineC.some(x => theirs.has(x))) return no(`colour differs (${phrase.trim()} in ERP)`, score);
   // Two-tone: "White / Gray" and "Mint / Gray" share one colour only.
   if (!named && mineC.length > 1 && theirs.size > 1 && mineC.some(x => !theirs.has(x)) && [...theirs].some(x => !mineC.includes(x))) return no(`colour differs (${phrase.trim()} in ERP)`, score);
+  // The first colour is the main one: "White / Gray" is not a plain graphite case.
+  if (!named && mineC.length > 1 && theirs.size === 1 && !theirs.has(mineC[0])) return no(`colour differs (${phrase.trim()} in ERP)`, score);
   // "Capri Cyan" and "Nautical Blue" are both blue, yet two products.
   if (shades.length && !shades.some(t => page.has(t)) && shadeWords(inBrackets(p.name) + ' ' + inBrackets(String(p.sku ?? ''))).some(t => !bw.has(t) && !words(modelPart(erp.model)).includes(t)))
     return { verdict: 'maybe', score, problem: `colour name differs (${phrase.trim()} in ERP)`, byBarcode };
