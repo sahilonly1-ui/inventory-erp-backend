@@ -912,6 +912,14 @@ export async function agentSubmit(itemId: string, results: AgentResult[], method
       Object.assign(v, { status: 'not_found', url: null, price: null, offers: [], effectivePrice: null, bestOffer: null, notes: ['Only the page you removed as wrong was found — searching again next run'] });
     }
 
+    // Flipkart refused the pincode question this time, but the same page was read for our pincode in
+    // the last day: that confirmed reading stays the latest one instead of being covered by a doubtful one.
+    if (r.store === 'flipkart' && v.price && v.pincode !== SHOWROOM_PIN) {
+      const [sure] = await q(`SELECT 1 AS y FROM price_snapshots WHERE "itemId"=$1 AND store='flipkart' AND pincode=$2 AND url IS NOT DISTINCT FROM $3 AND "fetchedAt" > now() - interval '24 hours' LIMIT 1`,
+        itemId, SHOWROOM_PIN, v.url ?? link?.url ?? null);
+      if (sure) { saved.push({ store: r.store, status: 'kept', notes: ['Not confirmed for the pincode this time — the last confirmed price is kept'] }); continue; }
+    }
+
     // Amazon often has one page per colour, and one colour can be "currently unavailable"
     // while another sells. A page found automatically that says unavailable is forgotten,
     // so the next run searches again and can land on a colour that is in stock.
