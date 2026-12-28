@@ -55,7 +55,7 @@ const UNIT = '(?:w|watts?|mm|cm|m|mah|inch(?:es)?|ch|channels?|hz|khz|k|mp|db|h|
 const codesOf = (s: string) => words(modelPart(s).replace(/(\d)\.(\d)/g, '$1p$2').replace(new RegExp(`\\b\\d+(?:p\\d+)?\\s*-?\\s*${UNIT}\\b`, 'gi'), ' ')).filter(codeIn);
 
 /** Words of a colour name that single it out: "Pantone Capri Cyan" → capri, "Light Blue" → nothing. */
-const PLAIN = new Set(['pantone', 'light', 'dark', 'deep', 'awesome', 'bright', 'matte', 'metallic', 'classic', 'stylish', 'new', 'colour', 'color', 'black', 'white', 'blue', 'green', 'red', 'pink', 'purple', 'violet', 'gray', 'grey', 'silver', 'gold', 'golden', 'orange', 'yellow', 'brown', 'beige', 'navy', 'rose', 'cyan',
+const PLAIN = new Set(['pantone', 'light', 'dark', 'deep', 'awesome', 'bright', 'matte', 'metallic', 'classic', 'stylish', 'titanium', 'new', 'colour', 'color', 'black', 'white', 'blue', 'green', 'red', 'pink', 'purple', 'violet', 'gray', 'grey', 'silver', 'gold', 'golden', 'orange', 'yellow', 'brown', 'beige', 'navy', 'rose', 'cyan',
   'wifi', 'only', 'lte', 'bluetooth', 'gps', 'storage', 'ram', 'other', 'offers', 'compatible', 'android', 'ios']);
 const shadeWords = (s: string) => words(s).filter(t => t.length > 3 && !/\d/.test(t) && !COMMON.has(t) && !PLAIN.has(t));
 const inBrackets = (s: string) => [...s.matchAll(/\(([^()]*)\)/g)].map(m => m[1]).join(' , ');
@@ -63,25 +63,37 @@ const inBrackets = (s: string) => [...s.matchAll(/\(([^()]*)\)/g)].map(m => m[1]
 /** The part of a long Amazon title that names the product: before the first "|", "(" or ",". */
 const headOf = (name: string) => name.split(/[|(,]|\s-\s/)[0];
 
+// Working out what a name says is the slow part, and each name is compared hundreds of times: remember it per object.
+type Erp = { model: string; brand: string; ean?: string | null; category?: string | null };
+interface PageFacts { both: string; page: Set<string>; squashed: string; title: string; kinds: Set<string>; mem: ReturnType<typeof memOf>; skuMem: ReturnType<typeof memOf> }
+const pages = new WeakMap<object, PageFacts>();
+function pageFacts(p: PageLite): PageFacts {
+  const old = pages.get(p); if (old) return old;
+  const both = `${p.sku ?? ''} ${p.name}`, w = words(both);
+  // The first part of the title and the SKU say what it is; the rest lists features and what is in the box.
+  const title = headOf(p.name), k = kindsOf(`${p.sku ?? ''} ${title}`);
+  const f = { both, page: new Set(w), squashed: w.join(''), title, kinds: k.size ? k : kindsOf(p.name), mem: memOf(p.name), skuMem: memOf(String(p.sku ?? '')) };
+  pages.set(p, f); return f;
+}
+const erps = new WeakMap<object, { bw: Set<string>; kind: Set<string>; model: string[] }>();
+function erpFacts(e: Erp) {
+  const old = erps.get(e); if (old) return old;
+  const bw = new Set(brandWords(e.brand)), k = kindsOf(e.model);
+  const f = { bw, kind: k.size ? k : kindsOf(e.category ?? ''), model: words(modelPart(e.model)).filter(t => !bw.has(t)) };
+  erps.set(e, f); return f;
+}
+
 export function judge(erp: { model: string; brand: string; ean?: string | null; category?: string | null }, p: PageLite): Verdict {
   const byBarcode = bare(erp.ean).length >= 7 && bare(erp.ean) === bare(p.ean);
-  const both = `${p.sku ?? ''} ${p.name}`;
-  const page = new Set(words(both));
-  const squashed = words(both).join('');
-  const bw = new Set(brandWords(erp.brand));
+  const { both, page, squashed, title, kinds: theirKind, mem: b, skuMem: c } = pageFacts(p);
+  const { bw, kind, model } = erpFacts(erp);
   const has = (t: string) => page.has(t) || (t.length >= 3 && /\d/.test(t) && squashed.includes(t));
   const no = (problem: string, score = 0): Verdict => ({ verdict: byBarcode ? 'maybe' : 'no', score, problem, byBarcode });
 
-  const kind = (() => { const k = kindsOf(erp.model); return k.size ? k : kindsOf(erp.category ?? ''); })();
-  // The first part of the title and the SKU say what it is; the rest lists features and what is in the box.
-  const title = headOf(p.name);
-  const theirKind = (() => { const k = kindsOf(`${p.sku ?? ''} ${title}`); return k.size ? k : kindsOf(p.name); })();
-  if (kind.size && theirKind.size && ![...kind].some(k => theirKind.has(k))) return no(`different kind of product (${[...theirKind].join(', ')} on Amazon)`);
-
-  const model = words(modelPart(erp.model)).filter(t => !bw.has(t));
   const codes = model.filter(codeIn);
   const missing = codes.filter(t => !has(t));
   if (missing.length) return no(`"${missing.join(' ')}" is not in the Amazon name`);
+  if (kind.size && theirKind.size && ![...kind].some(k => theirKind.has(k))) return no(`different kind of product (${[...theirKind].join(', ')} on Amazon)`);
   const names = model.filter(t => !codeIn(t) && !COMMON.has(t));
   const hit = names.filter(has).length;
   const score = names.length ? hit / names.length : codes.length ? 1 : 0;
@@ -93,10 +105,10 @@ export function judge(erp: { model: string; brand: string; ean?: string | null; 
   const mine = new Set(model.filter(t => VARIANT.has(t)));
   const lostVariant = [...mine].filter(t => !has(t));
   if (lostVariant.length) return no(`Amazon page is not the "${lostVariant.join(' ')}" model`, score);
-  const inTitle = words(headOf(p.name)).filter(t => VARIANT.has(t) && !mine.has(t) && !words(erp.model).includes(t));
+  const inTitle = words(`${headOf(p.name)} ${p.sku ?? ''}`.replace(/([a-z])(\d)/gi, '$1 $2')).filter(t => VARIANT.has(t) && !mine.has(t) && !words(erp.model).includes(t));
   if (inTitle.length) return no(`Amazon page is the "${inTitle.join(' ')}" model`, score);
 
-  const a = memOf(erp.model), b = memOf(p.name), c = memOf(String(p.sku ?? ''));
+  const a = memOf(erp.model);
   const ram = b.ram ?? c.ram, storage = b.storage ?? c.storage;
   if (a.storage && storage && a.storage !== storage) return no(`storage differs (${a.storage} GB in ERP, ${storage} GB on Amazon)`, score);
   if (a.ram && ram && a.ram !== ram) return no(`RAM differs (${a.ram} GB in ERP, ${ram} GB on Amazon)`, score);
@@ -111,8 +123,11 @@ export function judge(erp: { model: string; brand: string; ean?: string | null; 
   const phrase = [...erp.model.matchAll(/\(([^()]*)\)/g)].map(m => m[1]).filter(x => !/\d\s*(gb|tb)/i.test(x)).join(' ');
   const shades = shadeWords(phrase), named = words(phrase).length > 1 && squashed.includes(words(phrase).join(''));
   const theirColour = `${p.sku ?? ''} , ${title} , ${inBrackets(p.name)}`;
-  const mineC = baseColours(phrase), theirs = new Set(baseColours(theirColour));
+  // "Titanium" is the finish when another colour word follows: Titanium Silverblue is not grey.
+  const mineC = baseColours(shades.length ? phrase.replace(/\btitanium\b/gi, ' ') : phrase), theirs = new Set(baseColours(theirColour));
   if (!named && mineC.length && theirs.size && !mineC.some(x => theirs.has(x))) return no(`colour differs (${phrase.trim()} in ERP)`, score);
+  // Two-tone: "White / Gray" and "Mint / Gray" share one colour only.
+  if (!named && mineC.length > 1 && theirs.size > 1 && mineC.some(x => !theirs.has(x)) && [...theirs].some(x => !mineC.includes(x))) return no(`colour differs (${phrase.trim()} in ERP)`, score);
   // "Capri Cyan" and "Nautical Blue" are both blue, yet two products.
   if (shades.length && !shades.some(t => page.has(t)) && shadeWords(inBrackets(p.name) + ' ' + inBrackets(String(p.sku ?? ''))).some(t => !bw.has(t) && !words(modelPart(erp.model)).includes(t)))
     return { verdict: 'maybe', score, problem: `colour name differs (${phrase.trim()} in ERP)`, byBarcode };

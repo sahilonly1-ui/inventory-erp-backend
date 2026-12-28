@@ -52,6 +52,9 @@ describe('cases from the real account', () => {
     ['Sony Wireless Stereo Headset Earbuds (White) (WF-C500)', 'Sony', 'Sony Mdr-Zx110Ap Wired On Ear Stereo Headphones With Mic (White)', 'Sony MDR-ZX110AP Wired Headphones(White)'],
     ['Redmi Buds 6 (Ivy Green)', 'Xiaomi', 'Xiaomi 11i 5G (Camo Green, 6GB RAM, 128GB Storage),Medium', 'Xiaomi 11i 5G 6/128GB (Green)'],
     ['Redmi Earbuds S (Black)', 'Xiaomi', 'Redmi Note 13 Pro+ (Fusion Black, 8GB RAM, 256GB Storage) | World\'s First', 'Redmi Note 13 Pro+ Black, 8GB 256GB'],
+    ['Samsung S25 Ultra 12/256GB (Titanium Silverblue)', 'Samsung', 'Samsung Galaxy S25 Ultra 5G AI Smartphone (Titanium Gray, 12GB RAM, 256GB Storage)', 'Samsung S25 Ultra 5G 12/256GB (Gray)'],
+    ['Samsung S23 FE Silicone Case (White / Gray) (EF-PS711TWEGIN)', 'Samsung', 'Samsung Galaxy S23 FE Silicone Case, Mint and Gray', 'Samsung S23 FE Silicone Case (Mint/Gray)'],
+    ['JBL Encore 2 Party Box', 'JBL', 'JBL Partybox Encore Essential2 Wireless Bluetooth Party Speaker, AI Sound Boost', 'JBL Encore Essential 2 Party Box (Black)'],
   ];
   it.each(wrong)('never sure about %s', (model, brand, name, sku) => expect(v(model, brand, name, sku)).not.toBe('same'));
   const right: [string, string, string, string][] = [
@@ -75,6 +78,10 @@ describe('cases from the real account', () => {
     ['Samsung Book3 Pro 360 Laptop i5 16/512GB (Graphite) (NP960QFG-KA2IN)', 'Samsung', 'Samsung Galaxy Book3 Pro 360 Intel 13th Gen i5 EvoTM 40.62cm(16") Touchscreen Laptop (16 GB/512 GB SSD, Graphite)', 'Samsung Book3 Pro 360 16/512 (Graphite)'],
     ['Redmi Earbuds 2C (Black)', 'Xiaomi', 'Redmi Earbuds 2C Truly Wireless in Ear Earbuds with Mic, Bluetooth 5.0, Upto 12hrs (Black)', 'Redmi Earbuds 2C (Black)'],
     ['Redmi Power Bank 20000 18W (Black)', 'Xiaomi', 'Redmi 20000mAh Li-Polymer Power Bank, USB Type-C Inputand Micro USB Ports, 18W Fast Charging (Black)', 'Redmi Power Bank 20000 18w (Black)'],
+    ['Vivo V40 Pro 8/256GB (Titanium Grey)', 'Vivo', 'Vivo V40 Pro 5G AI Smartphone (Titanium Grey, 8GB RAM+ 256GB Storage)', 'Vivo V40 Pro 5G 8/256GB (Grey)'],
+    ['Samsung S23 FE Silicone Case (Mint / Gray)', 'Samsung', 'Samsung Galaxy S23 FE Silicone Case, Mint and Gray', 'Samsung S23 FE Silicone Case (Mint/Gray)'],
+    ['Marshall Emberton 2 Bluetooth Speaker (Black/Brass)', 'Marshall', 'Marshall Emberton II Portable Bluetooth Speaker (Black & Brass)', 'Marshall Emberton 2 (Black & Brass)'],
+    ['Mi Super Bass Wireless Headphones (Black and Red)', 'Xiaomi', 'MI Super Bass Bluetooth Wireless On Ear Headphones with Mic (Black and Red)', 'Mi Super Bass Headphones (Black-Red)'],
   ];
   it.each(right)('still finds %s', (model, brand, name, sku) => { const r = judge({ model, brand }, { name, sku }); expect([r.verdict, r.problem]).toEqual(['same', null]); });
 });
