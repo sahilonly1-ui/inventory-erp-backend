@@ -73,6 +73,7 @@ async function run(due: any[], rows: Map<string, any>, age: (t: any) => number, 
     }
     if (job) job.done++;
   }
+  if (!due.length) { if (full) await setMeta('pagesRules', RULES); return; }
   await brandAnswers([...new Set(due.map(p => p.brand))]);
   const last = { at: new Date().toISOString(), checked: due.length - failed, failed, opened: opened.slice(0, 50) };
   await setMeta('pagesInfo', last);
