@@ -5,6 +5,7 @@ import { BadRequestError, ForbiddenError, UnauthorizedError } from '../../common
 import { authenticate } from '../../middlewares/authenticate';
 import { WILDCARD } from '../../constants/permissions';
 import * as svc from './listings.service';
+import * as amz from './client';
 import * as shipments from './shipments.service';
 import { saveSettings } from './store';
 
@@ -45,7 +46,8 @@ router.post('/brands/check', h(req => svc.checkBrands(Array.isArray(req.body?.br
 
 router.get('/find/:productId', h(req => svc.findPages(req.params.productId, req.query.q ? String(req.query.q) : undefined)));
 // Only checks with Amazon unless send is exactly true.
-router.post('/offer', h(req => svc.offer({ productId: String(req.body?.productId ?? ''), asin: String(req.body?.asin ?? ''), price: Number(req.body?.price), productType: req.body?.productType ?? null, send: req.body?.send === true, belowCost: req.body?.belowCost === true, battery: req.body?.battery ?? null }, me(req))));
+router.get('/battery/:asin', h(async req => { const asin = String(req.params.asin); if (!/^[A-Z0-9]{10}$/.test(asin)) throw new Error('Choose an Amazon page first'); return amz.pageBattery(asin); }));
+router.post('/offer', h(req => svc.offer({ productId: String(req.body?.productId ?? ''), asin: String(req.body?.asin ?? ''), price: Number(req.body?.price), productType: req.body?.productType ?? null, send: req.body?.send === true, belowCost: req.body?.belowCost === true, battery: req.body?.battery ?? null, batteryInfo: req.body?.batteryInfo ?? null }, me(req))));
 
 router.get('/shipments', h(() => shipments.list()));
 router.post('/shipments', h(req => shipments.create(req.body ?? {}, me(req))));

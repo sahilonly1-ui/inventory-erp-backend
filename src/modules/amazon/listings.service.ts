@@ -258,7 +258,7 @@ export async function skuFor(model: string, asin: string): Promise<string> {
   throw new Error('Could not make a new SKU for this product');
 }
 
-export async function offer(b: { productId: string; asin: string; price: number; productType?: string | null; send: boolean; belowCost?: boolean; battery?: string | null }, userId: string | null) {
+export async function offer(b: { productId: string; asin: string; price: number; productType?: string | null; send: boolean; belowCost?: boolean; battery?: string | null; batteryInfo?: any }, userId: string | null) {
   const [p] = await q(`SELECT * FROM (${productsSql}) t WHERE t.id=$1`, b.productId);
   if (!p) throw new Error('ERP product not found');
   if (!/^[A-Z0-9]{10}$/.test(b.asin)) throw new Error('Choose an Amazon page first');
@@ -274,8 +274,15 @@ export async function offer(b: { productId: string; asin: string; price: number;
   if (perm.status !== 'ok') throw new Error(`Amazon does not let you sell here yet: ${perm.message ?? 'approval needed'}`);
   const battery = amz.BATTERY.find(v => v === b.battery);
   if (!battery) throw new Error('Say whether this product has a battery');
+  let info: amz.BatteryInfo | null = null;
+  if (battery !== 'none') {
+    const i = b.batteryInfo ?? {};
+    info = { wh: Number(i.wh), grams: Number(i.grams), count: Number(i.count), cells: Number(i.cells) };
+    if (!(info.wh > 0 && info.wh <= 1000 && info.grams > 0 && info.grams <= 20000)) throw new Error('Fill in the watt-hours and the weight of the battery');
+    if (![info.count, info.cells].every(n => Number.isInteger(n) && n >= 1 && n <= 100)) throw new Error('Fill in how many batteries and cells there are');
+  }
   const sku = await skuFor(p.model, b.asin);
-  const o = { sku, asin: b.asin, price, mrp: Number(p.mrp) > 0 ? Number(p.mrp) : null, battery, productType: /^[A-Z0-9_]{2,60}$/.test(b.productType ?? '') ? b.productType! : null, channelCode: 'AMAZON_IN' };
+  const o = { sku, asin: b.asin, price, mrp: Number(p.mrp) > 0 ? Number(p.mrp) : null, battery, info, productType: /^[A-Z0-9_]{2,60}$/.test(b.productType ?? '') ? b.productType! : null, channelCode: 'AMAZON_IN' };
   if (!o.mrp) throw new Error('Amazon India needs the MRP. Fill it in Product Master first');
   const check = await amz.putOffer(o, true);
   if (check.status !== 'VALID') return { sent: false, valid: false, sku, belowCost: low, problems: check.problems.length ? check.problems : [`Amazon answered ${check.status || 'nothing'}`] };
@@ -285,7 +292,7 @@ export async function offer(b: { productId: string; asin: string; price: number;
   await x(`INSERT INTO amazon_listings (sku, asin, ean, name, price, channel, status) VALUES ($1,$2,$3,$4,$5,'fba','New') ON CONFLICT (sku) DO NOTHING`, sku, b.asin, p.ean, p.model, price);
   index = null;
   await fixListing(b.productId, sku, userId);
-  await x(`INSERT INTO amazon_sync_log ("runId", "productId", sku, name, status, reason, dry, "createdBy") VALUES (gen_random_uuid()::text,$1,$2,$3,'listed',$4,false,$5)`, b.productId, sku, p.model, `New offer on ${b.asin} at ₹${price}, battery: ${battery}`, userId);
+  await x(`INSERT INTO amazon_sync_log ("runId", "productId", sku, name, status, reason, dry, "createdBy") VALUES (gen_random_uuid()::text,$1,$2,$3,'listed',$4,false,$5)`, b.productId, sku, p.model, `New offer on ${b.asin} at ₹${price}, battery: ${battery}${info ? ` ${info.wh} Wh, ${info.grams} g, ${info.count} battery, ${info.cells} cells` : ''}`, userId);
   logger.info({ sku, asin: b.asin }, 'Amazon: new offer sent');
   return { sent: true, valid: true, sku, belowCost: low, problems: [] };
 }

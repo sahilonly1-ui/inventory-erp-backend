@@ -237,12 +237,29 @@ async function logExpected(productType: string, names: string[]) {
 /** The seller's own statement about batteries. It is a safety declaration, so it always comes from the admin. */
 export const BATTERY = ['none', 'inside', 'separate', 'bank'] as const;
 export type Battery = typeof BATTERY[number];
+export interface BatteryInfo { wh: number; grams: number; count: number; cells: number }
+
+/** What Amazon's product page already says about the battery. Missing parts stay null, nothing is guessed. */
+export async function pageBattery(asin: string): Promise<{ battery: Battery | null; wh: number | null; grams: number | null; count: number | null; cells: number | null }> {
+  needProduction();
+  const r = await call({ op: 'catalogueItem', perSecond: 1.5, path: `/catalog/2022-04-01/items/${encodeURIComponent(asin)}`, query: { marketplaceIds: MARKETPLACE_ID, includedData: 'attributes' } });
+  const a = r.attributes ?? {};
+  const num = (v: any) => (v !== null && v !== undefined && v !== '' && Number(v) > 0 ? Number(v) : null);
+  const energy = a.lithium_battery?.[0]?.energy_content?.[0], w = a.battery?.[0]?.weight?.[0];
+  const G: Record<string, number> = { grams: 1, kilograms: 1000, milligrams: 0.001, ounces: 28.3495, pounds: 453.592 };
+  const wh = energy?.unit === 'watt_hours' ? num(energy.value) : energy?.unit === 'kilowatt_hours' ? num(Number(energy.value) * 1000) : null;
+  const grams = w && G[w.unit] ? num(Math.round(Number(w.value) * G[w.unit] * 100) / 100) : null;
+  const pack = a.lithium_battery?.[0]?.packaging?.[0]?.value;
+  const battery: Battery | null = pack === 'batteries_contained_in_equipment' ? 'inside' : pack === 'batteries_packed_with_equipment' ? 'separate' : pack === 'batteries_only' ? 'bank'
+    : a.batteries_required?.[0]?.value === false && a.batteries_included?.[0]?.value !== true ? 'none' : null;
+  return { battery, wh, grams, count: num(a.num_batteries?.[0]?.quantity), cells: num(a.number_of_lithium_ion_cells?.[0]?.value) };
+}
 
 /**
  * Adds our offer (FBA) to an existing product page. With preview = true Amazon only checks
  * it and saves nothing.
  */
-export async function putOffer(o: { sku: string; asin: string; price: number; mrp: number | null; battery: Battery; productType: string | null; channelCode: string }, preview: boolean): Promise<{ status: string; problems: string[] }> {
+export async function putOffer(o: { sku: string; asin: string; price: number; mrp: number | null; battery: Battery; info: BatteryInfo | null; productType: string | null; channelCode: string }, preview: boolean): Promise<{ status: string; problems: string[] }> {
   if (preview) needProduction(); else needLive();
   const m = { marketplace_id: MARKETPLACE_ID };
   const r = await call({
@@ -259,9 +276,12 @@ export async function putOffer(o: { sku: string; asin: string; price: number; mr
       supplier_declared_dg_hz_regulation: [{ value: o.battery === 'none' ? 'not_applicable' : 'transportation', ...m }],
       batteries_required: [{ value: o.battery !== 'none', ...m }],
       batteries_included: [{ value: o.battery !== 'none', ...m }],
-      ...(o.battery === 'none' ? {} : {
+      ...(o.battery === 'none' || !o.info ? {} : {
         includes_rechargable_battery: [{ value: true, ...m }],   // Amazon's own spelling
-        battery: [{ cell_composition: [{ value: 'lithium_ion' }], ...m }],
+        battery: [{ cell_composition: [{ value: 'lithium_ion' }], weight: [{ value: o.info.grams, unit: 'grams' }], ...m }],
+        num_batteries: [{ quantity: o.info.count, type: 'nonstandard_battery', ...m }],
+        number_of_lithium_ion_cells: [{ value: o.info.cells, ...m }],
+        lithium_battery: [{ energy_content: [{ value: o.info.wh, unit: 'watt_hours' }], packaging: [{ value: o.battery === 'inside' ? 'batteries_contained_in_equipment' : o.battery === 'separate' ? 'batteries_packed_with_equipment' : 'batteries_only' }], ...m }],
         // UN3481: lithium-ion in or with a device. UN3480: batteries on their own, which includes power banks.
         hazmat: [{ aspect: 'united_nations_regulatory_id', value: o.battery === 'bank' ? 'UN3480' : 'UN3481', ...m }],
       }),
