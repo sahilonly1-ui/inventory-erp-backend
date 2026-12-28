@@ -90,6 +90,10 @@ router.post('/listings/:id/retry', h(async (req, res) => ok(res, await listing.r
 router.post('/listings/:id/approve', h(async (req, res) => ok(res, await listing.approveJob(req.params.id, Array.isArray(req.body?.codes) ? req.body.codes.map(String) : [], req.user?.id ?? null))));
 router.delete('/listings/:id', h(async (req, res) => ok(res, await listing.cancelJob(req.params.id))));
 
+const priced = (v: any) => (Array.isArray(v) ? v : []).slice(0, 500).map((p: any) => ({ productId: String(p?.productId ?? ''), price: Number(p?.price) })).filter(p => p.productId);
+router.get('/below-cost', h(async (_req, res) => ok(res, await svc.belowCost())));
+router.post('/below-cost/keep', h(async (req, res) => ok(res, await svc.belowCostKeep(priced(req.body?.items), req.user?.id ?? null))));
+router.post('/below-cost/set', h(async (req, res) => ok(res, await svc.belowCostSet(priced(req.body?.items)))));
 router.get('/holds', h(async (_req, res) => ok(res, await svc.listHolds())));
 router.post('/holds/refresh', h(async (_req, res) => ok(res, await svc.refreshHolds())));
 router.post('/holds/bulk', h(async (req, res) => {

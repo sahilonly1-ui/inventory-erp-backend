@@ -7,8 +7,7 @@
  *    Written with compare-and-set + an idempotency key, so a sale on the website
  *    in the same second, or a retried request, can never produce a wrong figure.
  *  - Price: only brands with a rule, only clean (status ok) readings younger than
- *    maxAgeHours. Above MRP, below cost, or a jump over maxChangePct → held for the
- *    admin instead of applied.
+ *    maxAgeHours. A rise is applied; every drop is held for the admin (Price approvals).
  *  - Dry run plans and logs everything but changes nothing on Shopify.
  *  - One run at a time. Any failure is logged per product; one bad product never
  *    stops the others.
@@ -34,12 +33,11 @@ export interface Settings {
   mode: 'off' | 'live';         // off = nothing automatic; dry runs still work
   stock: boolean;
   price: boolean;
-  maxChangePct: number;
   maxAgeHours: number;
   /** Follow the store price even when the store shows the product out of stock. */
   followOutOfStock: boolean;
 }
-const DEFAULTS: Settings = { shop: null, locationId: null, mode: 'off', stock: true, price: true, maxChangePct: 15, maxAgeHours: 36, followOutOfStock: true };
+const DEFAULTS: Settings = { shop: null, locationId: null, mode: 'off', stock: true, price: true, maxAgeHours: 36, followOutOfStock: true };
 
 export async function getSettings(): Promise<Settings> {
   const [r] = await q(`SELECT value FROM shopify_settings WHERE key='settings'`);
@@ -63,11 +61,6 @@ export async function saveSettings(patch: Partial<Settings>): Promise<Settings> 
   if (typeof patch.stock === 'boolean') next.stock = patch.stock;
   if (typeof patch.price === 'boolean') next.price = patch.price;
   if (typeof patch.followOutOfStock === 'boolean') next.followOutOfStock = patch.followOutOfStock;
-  if (patch.maxChangePct !== undefined) {
-    const n = Number(patch.maxChangePct);
-    if (!(n >= 1 && n <= 50)) throw new Error('Price change limit must be 1–50%');
-    next.maxChangePct = n;
-  }
   if (patch.maxAgeHours !== undefined) {
     const n = Number(patch.maxAgeHours);
     if (!(n >= 1 && n <= 168)) throw new Error('Price age limit must be 1–168 hours');
@@ -209,6 +202,7 @@ export async function status() {
     optionalMissingScopes: optionalMissing,
     linked: counts?.linked ?? 0,
     pendingHolds: holds?.n ?? 0,
+    belowCost: await belowCostCount(),
     lastRun,
     lastLiveRun,
     running: !!running,
@@ -827,7 +821,7 @@ async function runOnce(opts: RunOptions) {
         current: v.price, market: snap?.price ?? null, marketStatus: snap?.status ?? null,
         marketAgeHours: snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : null,
         marketInStock: snap?.inStock ?? null, followOutOfStock: s.followOutOfStock,
-        mrp: l.mrp, cost: l.cost, maxChangePct: s.maxChangePct, maxAgeHours: s.maxAgeHours,
+        mrp: l.mrp, cost: l.cost, maxAgeHours: s.maxAgeHours,
       });
       if (d.action === 'none') { settled.push(l.productId); continue; }
       if (d.action === 'skip') {
@@ -916,7 +910,8 @@ async function runOnce(opts: RunOptions) {
     // A price waiting for approval whose store is now out of stock is no longer a real price: drop it.
     if (oosProducts.length) await x(`DELETE FROM shopify_price_holds WHERE status='pending' AND "productId" = ANY($1::text[])`, oosProducts);
     // The store came back to the website's price (e.g. a one-day drop ended): the waiting change is gone.
-    if (settled.length) await x(`DELETE FROM shopify_price_holds WHERE status='pending' AND "productId" = ANY($1::text[])`, settled);
+    // A rejected price is forgotten too: if the store drops to it again later, it is asked again.
+    if (settled.length) await x(`DELETE FROM shopify_price_holds WHERE "productId" = ANY($1::text[])`, settled);
     const cleared = [...pricePlan.values()].flat().map(v => v.link.productId);
     if (cleared.length) await x(`DELETE FROM shopify_price_holds WHERE "productId" = ANY($1::text[])`, cleared);
   } else {
@@ -1115,7 +1110,7 @@ export async function holdsBulk(productIds: string[], action: 'approve' | 'rejec
 
 export async function approveHold(productId: string) {
   const s = await requireShop();
-  const [h] = await q(`SELECT h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS proposed, h."storeMrp"::float AS "storeMrp", h.store, h."createdAt", p."sellingPrice"::float AS mrp, l."variantId", l."shopifyProductId", p.model
+  const [h] = await q(`SELECT h."currentPrice"::float AS "currentPrice", h."proposedPrice"::float AS proposed, h."storeMrp"::float AS "storeMrp", h.store, h."createdAt", p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, l."variantId", l."shopifyProductId", p.model
                        FROM shopify_price_holds h JOIN products p ON p.id=h."productId" JOIN shopify_links l ON l."productId"=h."productId"
                        WHERE h."productId"=$1 AND h.status='pending'`, productId);
   if (!h) throw new Error('Nothing waiting for this product');
@@ -1140,6 +1135,7 @@ export async function approveHold(productId: string) {
   const errs = d.productVariantsBulkUpdate.userErrors as any[];
   if (errs.length) throw new Error(errs.map(e => e.message).join('; '));
   await x(`DELETE FROM shopify_price_holds WHERE "productId"=$1`, productId);
+  if (h.cost && h.proposed < h.cost) await okBelowCost(productId, h.proposed, h.cost, null);   // approved below cost: not asked a second time
   await x(`INSERT INTO shopify_sync_log ("runId", kind, "productId", "variantId", name, "oldValue", "newValue", status, reason, dry)
            VALUES ($1,'price',$2,$3,$4,$5,$6,'applied',$7,false)`, crypto.randomUUID(), productId, h.variantId, h.model, String(h.currentPrice ?? ''), String(h.proposed),
     `approved by admin${wm.from === 'store' ? ` · website MRP set to ₹${wm.mrp} from ${h.store}` : ''} · follows ${h.store}`);
@@ -1149,6 +1145,95 @@ export async function approveHold(productId: string) {
 export async function rejectHold(productId: string) {
   await x(`UPDATE shopify_price_holds SET status='rejected' WHERE "productId"=$1`, productId);
   return { ok: true };
+}
+
+// ── On sale below cost ─────────────────────────────────────────────────────
+/**
+ * Products in stock on the website at less than their ERP cost — whoever set that price. They show on
+ * Price approvals until the admin says the price is fine (remembered for that price and cost) or sets
+ * another one. Nothing is changed or taken off sale by itself.
+ */
+export async function belowCost() {
+  const s = await requireShop();
+  const [variants, base] = await Promise.all([loadVariants(s.shop, s.locationId, { stale: true }), storefrontUrl(s.shop).catch(() => null)]);
+  const links = await q(`
+    SELECT l."productId", l."variantId", p.model, p.brand, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost, k.price::float AS "okPrice", k.cost::float AS "okCost",
+           r.store, ps.status, ps.pincode, ps.price::float AS "storePrice", ps."inStock" AS "storeInStock", ps."fetchedAt", ps.url AS "storeUrl"
+    FROM shopify_links l JOIN products p ON p.id=l."productId"
+    LEFT JOIN shopify_below_cost_ok k ON k."productId"=p.id
+    LEFT JOIN shopify_price_rules r ON r."brandKey"=lower(trim(p.brand))
+    LEFT JOIN LATERAL (SELECT status, pincode, price, "inStock", "fetchedAt", url FROM price_snapshots WHERE store=r.store AND "itemId" = COALESCE(
+      (SELECT "itemId" FROM price_watch_group_products WHERE "productId"=p.id LIMIT 1), (SELECT id FROM price_watch_items WHERE "productId"=p.id LIMIT 1))
+      ORDER BY "fetchedAt" DESC LIMIT 1) ps ON true
+    WHERE l.shop=$1 AND p."isDeleted"=false AND p."costPrice" > 0`, s.shop);
+  const out: any[] = [];
+  for (const l of links) {
+    const v = variants.get(l.variantId);
+    if (!v || v.status !== 'ACTIVE' || !(Number(v.available) > 0) || v.price == null || !(v.price < l.cost)) continue;
+    if (l.okPrice != null && v.price >= l.okPrice && l.cost <= l.okCost) continue;   // the admin said this is fine
+    const storePrice = l.storePrice && usableStatus(l.store, l.status, l.pincode) === 'ok' && l.storeInStock !== false ? Math.round(l.storePrice) : null;
+    const cost = Math.ceil(l.cost);
+    out.push({ productId: l.productId, model: l.model, brand: l.brand, price: v.price, cost: l.cost, mrp: l.mrp, qty: v.available, store: l.store ?? null, storePrice, storeUrl: l.storeUrl ?? null,
+      // Filled in for "Change price": the brand's store price when it covers the cost, else the cost.
+      suggest: Math.max(cost, storePrice ?? 0),
+      websiteUrl: v.handle && base ? `${base}/products/${v.handle}?variant=${v.variantId.split('/').pop()}` : null });
+  }
+  belowCostMemo = out.length;
+  return out.sort((a, b) => (b.cost - b.price) * b.qty - (a.cost - a.price) * a.qty);
+}
+let belowCostMemo = 0, belowCostAt = 0;
+/** For the tab's number: worked out beside the status answer, which never waits for it more than a moment. */
+async function belowCostCount(): Promise<number> {
+  if (Date.now() - belowCostAt > 60_000) {
+    belowCostAt = Date.now();
+    await Promise.race([belowCost().catch(() => undefined), new Promise(r => setTimeout(r, 1500))]);
+  }
+  return belowCostMemo;
+}
+async function okBelowCost(productId: string, price: number, cost: number, by: string | null) {
+  await x(`INSERT INTO shopify_below_cost_ok ("productId", price, cost, "okAt", "okBy") VALUES ($1,$2,$3,now(),$4)
+           ON CONFLICT ("productId") DO UPDATE SET price=EXCLUDED.price, cost=EXCLUDED.cost, "okAt"=now(), "okBy"=EXCLUDED."okBy"`, productId, price, cost, by);
+}
+/** Approve = this price below cost is fine. `price` is the one the admin saw: a changed price isn't approved unseen. */
+export async function belowCostKeep(items: { productId: string; price: number }[], by: string | null) {
+  const rows = await belowCost();
+  const out = { done: 0, failed: [] as { productId: string; reason: string }[] };
+  for (const i of items) {
+    const r = rows.find(x => x.productId === i.productId);
+    if (!r) { out.failed.push({ productId: i.productId, reason: 'no longer below cost' }); continue; }
+    if (Math.round(r.price) !== Math.round(i.price)) { out.failed.push({ productId: i.productId, reason: `the website price is ₹${r.price} now — look again` }); continue; }
+    await okBelowCost(i.productId, r.price, r.cost, by); out.done++;
+  }
+  belowCostAt = 0;
+  return out;
+}
+/** Reject = put this website price instead (at or above cost). */
+export async function belowCostSet(items: { productId: string; price: number }[]) {
+  const s = await requireShop();
+  const out = { done: 0, failed: [] as { productId: string; reason: string }[] };
+  for (const i of items) {
+    try {
+      const price = Math.round(Number(i.price));
+      const [l] = await q(`SELECT l."variantId", l."shopifyProductId", p.model, p."sellingPrice"::float AS mrp, p."costPrice"::float AS cost FROM shopify_links l JOIN products p ON p.id=l."productId" WHERE l.shop=$1 AND l."productId"=$2`, s.shop, i.productId);
+      if (!l) throw new Error('not linked to the website');
+      if (!(price >= 1)) throw new Error('price is not valid');
+      if (l.cost && price < l.cost) throw new Error(`₹${price} is still below cost ₹${Math.round(l.cost)}`);
+      const v = (await loadVariants(s.shop, s.locationId)).get(l.variantId);
+      const cmp = websiteMrp(price, l.mrp, null).mrp;
+      const d: any = await gql(s.shop, `mutation($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
+        productVariantsBulkUpdate(productId: $productId, variants: $variants, allowPartialUpdates: false) { userErrors { field message } } }`,
+        { productId: l.shopifyProductId, variants: [{ id: l.variantId, price: price.toFixed(2), compareAtPrice: cmp === null ? null : cmp.toFixed(2) }] });
+      const errs = d.productVariantsBulkUpdate.userErrors as any[];
+      if (errs.length) throw new Error(errs.map(e => e.message).join('; '));
+      await x(`INSERT INTO shopify_sync_log ("runId", kind, "productId", "variantId", name, "oldValue", "newValue", status, reason, dry)
+               VALUES ($1,'price',$2,$3,$4,$5,$6,'applied',$7,false)`, crypto.randomUUID(), i.productId, l.variantId, l.model, String(v?.price ?? ''), String(price), `was below cost ₹${Math.round(l.cost)} · price set by admin`);
+      await x(`DELETE FROM shopify_below_cost_ok WHERE "productId"=$1`, i.productId);
+      if (v) v.price = price;   // the screen shows it at once
+      out.done++;
+    } catch (e: any) { out.failed.push({ productId: i.productId, reason: e?.message || 'failed' }); }
+  }
+  belowCostAt = 0;
+  return out;
 }
 
 // ── Automatic runs ─────────────────────────────────────────────────────────
@@ -1254,7 +1339,7 @@ export async function chain(productId: string) {
       const d = decidePrice({
         current: v.price, market: snap?.price ?? null, marketStatus: snap ? usableStatus(rule.store, snap.status, snap.pincode) : null,
         marketAgeHours: snap ? (Date.now() - new Date(snap.fetchedAt).getTime()) / 3_600_000 : null, marketInStock: snap?.inStock ?? null, followOutOfStock: s.followOutOfStock,
-        mrp: p.mrp, cost: p.cost, maxChangePct: s.maxChangePct, maxAgeHours: s.maxAgeHours,
+        mrp: p.mrp, cost: p.cost, maxAgeHours: s.maxAgeHours,
       });
       next = d.action === 'none' ? { action: 'none', text: `Website already at the ${rule.store} price.` }
         : d.action === 'skip' ? { action: 'skip', text: `Left alone: ${d.reason}.` }

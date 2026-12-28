@@ -820,6 +820,15 @@ ALTER TABLE shopify_sync_log ADD COLUMN IF NOT EXISTS "trigger" TEXT;
 ALTER TABLE shopify_price_holds ADD COLUMN IF NOT EXISTS "storeMrp" NUMERIC(12,2);
 -- When this exact price was first proposed (createdAt = last time it was checked)
 ALTER TABLE shopify_price_holds ADD COLUMN IF NOT EXISTS "firstAt" TIMESTAMPTZ;
+-- Selling below cost, said OK to by the admin: at this website price and this cost. Asked again
+-- when the price goes lower or the cost goes up.
+CREATE TABLE IF NOT EXISTS shopify_below_cost_ok (
+  "productId" TEXT PRIMARY KEY REFERENCES products(id) ON DELETE CASCADE,
+  price NUMERIC(12,2) NOT NULL,
+  cost NUMERIC(12,2) NOT NULL,
+  "okAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+  "okBy" TEXT
+);
 -- Last price and stock seen on Shopify per variant: a difference the ERP didn't make is a change made on Shopify (by hand or an order)
 CREATE TABLE IF NOT EXISTS shopify_variant_state (
   "variantId" TEXT PRIMARY KEY,

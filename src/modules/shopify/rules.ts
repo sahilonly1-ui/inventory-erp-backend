@@ -30,7 +30,6 @@ export interface PriceInput {
   followOutOfStock?: boolean;
   mrp: number | null;              // ERP MRP (products.sellingPrice)
   cost: number | null;             // ERP cost price
-  maxChangePct: number;            // above this the change is held for approval
   maxAgeHours: number;             // older readings are not used
 }
 
@@ -78,15 +77,9 @@ function decideInner(i: PriceInput): PriceDecision {
   if (good(i.current) && price > Math.round(i.current)) {
     return { action: 'apply', price, reason: good(i.mrp) && price > Math.round(i.mrp) ? `price went up — above ERP MRP ₹${Math.round(i.mrp)}` : 'price went up' };
   }
-  // A drop (or a first price) is checked: below cost or a big cut waits for approval.
-  if (good(i.cost) && price < i.cost) return { action: 'hold', price, reason: `below cost price ₹${Math.round(i.cost)}` };
-  if (good(i.current)) {
-    const pct = (Math.abs(price - i.current) / i.current) * 100;
-    if (pct > i.maxChangePct) return { action: 'hold', price, reason: `${pct.toFixed(1)}% drop (limit ${i.maxChangePct}%)` };
-  } else {
-    return { action: 'hold', price, reason: 'website has no price yet' };
-  }
-  return { action: 'apply', price, reason: 'matched store price' };
+  // Every drop, however small, waits for approval (owner's rule); so does a first price.
+  const drop = good(i.current) ? `${(((i.current - price) / i.current) * 100).toFixed(1)}% drop` : 'website has no price yet';
+  return { action: 'hold', price, reason: good(i.cost) && price < i.cost ? `below cost price ₹${Math.round(i.cost)} · ${drop}` : drop };
 }
 
 /** "Compare at" (struck-through) price: MRP when it is above the selling price, otherwise none. */

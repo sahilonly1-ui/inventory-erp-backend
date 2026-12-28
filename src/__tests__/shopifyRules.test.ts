@@ -19,9 +19,11 @@ check('ERP 0 → 0', websiteQuantity(0, 0), 0);
 check('bad numbers count as 0', websiteQuantity(NaN, NaN), 0);
 check('fractions rounded down', websiteQuantity(2.9, 0), 2);
 
-const base: PriceInput = { current: 20000, market: 19500, marketStatus: 'ok', marketAgeHours: 2, mrp: 24999, cost: 17000, maxChangePct: 15, maxAgeHours: 36 };
+const base: PriceInput = { current: 20000, market: 19500, marketStatus: 'ok', marketAgeHours: 2, mrp: 24999, cost: 17000, maxAgeHours: 36 };
 console.log('\nPrice decisions:\n');
-check('clean small change applies', decidePrice(base).action, 'apply');
+check('a small drop is held (every drop needs approval)', decidePrice(base).action, 'hold');
+check('a ₹1 drop is held', decidePrice({ ...base, market: 19999 }).action, 'hold');
+check('a small rise applies', decidePrice({ ...base, market: 20001 }).action, 'apply');
 check('rounded to the rupee', (decidePrice({ ...base, market: 19499.6 }) as any).price, 19500);
 check('same price → nothing', decidePrice({ ...base, market: 20000 }).action, 'none');
 check('suspect reading is skipped', decidePrice({ ...base, marketStatus: 'suspect' }).action, 'skip');
@@ -38,8 +40,7 @@ check('big drop is held', decidePrice({ ...base, market: 16900, cost: 10000 }).a
 check('big rise applies (no approval for rises)', decidePrice({ ...base, market: 23500 }).action, 'apply');
 check('big drop is held', decidePrice({ ...base, current: 23500, market: 19000 }).action, 'hold');
 check('no website price yet is held', decidePrice({ ...base, current: null }).action, 'hold');
-check('no cost/MRP in ERP: only the % limit applies', decidePrice({ ...base, mrp: null, cost: null, market: 19000 }).action, 'apply');
-check('exactly at the limit applies', decidePrice({ ...base, market: 17000, cost: 0 }).action, 'apply');
+check('no cost/MRP in ERP: a drop is still held', decidePrice({ ...base, mrp: null, cost: null, market: 19000 }).action, 'hold');
 
 console.log('\nCompare-at price:\n');
 check('MRP above price shows MRP', compareAtFor(19500, 24999), 24999);
@@ -78,7 +79,7 @@ check('EAN with a different storage is not exact', suggest({ id: 'p', model: 'Ap
 
 console.log('\nFlipkart price needs the showroom pincode:\n');
 {
-  const base = { current: 12999, marketAgeHours: 1, marketInStock: true, followOutOfStock: true, mrp: 16999, cost: 5000, maxChangePct: 50, maxAgeHours: 36 };
+  const base = { current: 12999, marketAgeHours: 1, marketInStock: true, followOutOfStock: true, mrp: 16999, cost: 5000, maxAgeHours: 36 };
   check('a lower price without pincode is not used', decidePrice({ ...base, market: 8999, marketStatus: usableStatus('flipkart', 'ok', null) }).action, 'skip');
   check('a higher price without pincode is not used', decidePrice({ ...base, market: 15999, marketStatus: usableStatus('flipkart', 'ok', null) }).action, 'skip');
   check('another pincode is not used', usableStatus('flipkart', 'ok', '110001'), 'no_pincode');
