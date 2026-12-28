@@ -140,6 +140,19 @@ async function launch() {
       document.cookie = `localStoragePincode="${pin.code}"; path=/; domain=.croma.com`;
     } catch { /* storage blocked — Croma falls back to its default */ }
   }, { code: process.env.PINCODE || '160022', lat: 30.7333, lng: 76.7794, city: process.env.PIN_CITY || 'Chandigarh' });
+  // Reliance Digital assumes Mumbai (400001) for a visitor without a location: same prices, but its
+  // stock is Mumbai's (Marshall Motif 2: "Add to cart" there, "Currently unavailable" in Chandigarh).
+  const at = { pin: process.env.PINCODE || '160022', city: process.env.PIN_CITY || 'Chandigarh', state: process.env.PIN_STATE || 'Chandigarh' };
+  await context.addCookies([{ name: 'app_location_details', domain: 'www.reliancedigital.in', path: '/',
+    value: encodeURIComponent(JSON.stringify({ country: 'INDIA', country_iso_code: 'IN', pincode: at.pin, city: at.city, state: at.state })) }]);
+  await context.addInitScript(at => {
+    try {
+      if (!/(^|\.)reliancedigital\.in$/.test(location.hostname)) return;
+      const put = (k, value) => localStorage.setItem(k, JSON.stringify({ ls_timestamp: Date.now(), value }));
+      put('m_userPincode', at.pin); put('m_userCity', at.city); put('m_userState', at.state);
+      put('m_userPincodeCityPair', { pincode: at.pin, city: at.city, state: at.state });
+    } catch { /* storage blocked — Reliance falls back to Mumbai */ }
+  }, at);
   // Images, fonts and video are not needed to read a price — skipping them roughly halves load time.
   await context.route('**/*', route => (['image', 'media', 'font'].includes(route.request().resourceType()) ? route.abort() : route.continue()));
   return { browser, context };
