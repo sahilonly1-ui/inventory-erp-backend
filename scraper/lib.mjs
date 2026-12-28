@@ -1133,6 +1133,28 @@ export function variantFromPage(raw, price, store) {
   return { url: raw?.url || '', pid: raw?.pid || '', colour, ram, storage, price: price?.price ?? null, mrp: price?.mrp ?? null, inStock: price?.inStock ?? null, images };
 }
 
+/**
+ * Flipkart's page API answer for one product asked with a delivery pincode → what a customer there
+ * gets: { price, mrp, buyable }. Null when it isn't an answer for that pincode or has no single price
+ * (never guess: an unconfirmed price must not reach the website).
+ */
+export function parseFlipkartPin(text, pin) {
+  const t = String(text || '');
+  if (!pin || !t.includes(String(pin))) return null;
+  const blocks = t.match(/"ppd":\{[^{}]*\}/g) || [];
+  if (blocks.length !== 1) return null;   // the page's own product carries exactly one
+  const n = k => { const m = blocks[0].match(new RegExp(`"${k}":([\\d.]+)`)); return m ? Number(m[1]) : null; };
+  const price = n('fsp');
+  if (!price || price < 1) return null;
+  const buttons = [...new Set((t.match(/"primaryProductPrice":\d+/g) || []).map(x => Number(x.split(':')[1])))];
+  // The buy buttons must agree with the price block.
+  if (buttons.length && !buttons.includes(Math.round(price))) return null;
+  const nonBuyable = (t.match(/"nonBuyable":(true|false)/) || [])[1];
+  const stock = (t.match(/"availabilityStatus":"([A-Z_]+)"/) || [])[1];
+  if (nonBuyable === undefined && !stock) return null;
+  return { price, mrp: n('mrp'), buyable: nonBuyable !== 'true' && stock !== 'OUT_OF_STOCK' };
+}
+
 /** Flipkart's URL name for a model: "Ai+ Nova 2 5G" → "ai-nova-2-5g". */
 export function flipkartSlug(title) {
   return String(title || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');

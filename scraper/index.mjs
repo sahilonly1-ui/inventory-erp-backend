@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { realmeLive, debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, addsModelNumber, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, vtexListing, tidyListing, variantFromPage, familyTitle, flipkartSlug } from './lib.mjs';
+import { realmeLive, debugFilesToDelete, classifyMiss, makeBudget, makeBreaker, isProductUrl, urlKey, pickBest, titleScore, extractOffers, searchQueries, storeSearchUrl, STORE_DOMAIN, MARKETPLACES, unwrapSearchLink, addsModelNumber, parseFlipkartPin, engineUrls, sitemapLocs, slugText, productSitemaps, googleUrl, isGoogleBlock, parseAmazonPanel, parseAmazonCards, parseOffer, wantedMemory, memoryOptionMatches, offerRawLines, parseFlipkartOffers, relianceOffers, brandSiteRule, brandUrlOk, brandScore, pickBrandPage as pickBrandPageAll, shopifyPick, memOf, memMatch, vtexPick, vtexListing, tidyListing, variantFromPage, familyTitle, flipkartSlug } from './lib.mjs';
 
 const API = process.env.API_BASE || 'https://inventory-erp-backend-iplr.onrender.com/api/v1';
 const KEY = process.env.AGENT_KEY;
@@ -148,70 +148,66 @@ async function launch() {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 50);
 
-// Flipkart decides delivery by location. A visitor with no location set sees "Add to cart" even for
-// products it will not deliver to the showroom; asked for pincode 160022 it says "Not deliverable
-// in your location" — the customer cannot buy it there, so it is out of stock for us.
+// Flipkart's price, seller and stock depend on the delivery pincode. A visitor with no location is
+// shown the cheapest seller anywhere in India: Poco C71 read ₹8,999 from a seller who doesn't deliver
+// to Chandigarh, while with any pincode set the page says ₹12,999 from another seller. The website
+// copied ₹8,999 and an order came in. So every Flipkart price is asked for the showroom's pincode.
 // Setting the pincode on the scraping session itself made Flipkart answer every later page with its
 // "Wow, looks like all of India is here!" waiting page, so the question is asked in a separate,
 // throwaway browser session instead: one Flipkart page there, and for each product one call to
 // Flipkart's own page API (the call its location picker makes) with the pincode.
 const PIN = process.env.PINCODE || '160022';
-let fkSide = null, fkSideFails = 0, fkXua = null;
+let fkSide = null, fkSideFails = 0, fkRenewals = 0, fkXua = null;
 function watchFlipkartUa(context) {
   context.on('request', r => { if (/rome\.api\.flipkart\.com/.test(r.url())) { const h = r.headers()['x-user-agent']; if (h) fkXua = h; } });
 }
-async function flipkartSidePage(mainCtx) {
-  if (fkSide) return fkSide;
-  const browser = mainCtx.browser();
-  if (!browser) return null;
-  const ctx = await browser.newContext({ userAgent: UA, locale: 'en-IN', timezoneId: 'Asia/Kolkata', viewport: { width: 1366, height: 900 }, extraHTTPHeaders: { 'Accept-Language': 'en-IN,en;q=0.9' } });
-  await ctx.addInitScript(() => { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); });
-  watchFlipkartUa(ctx);
-  await ctx.route('**/*', route => (['image', 'media', 'font'].includes(route.request().resourceType()) ? route.abort() : route.continue()));
-  const page = await ctx.newPage();
-  await page.goto('https://www.flipkart.com/', { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
-  await sleep(5000);
-  fkSide = page;
-  return page;
+function flipkartSidePage(mainCtx) {
+  // The promise is kept, so products read at the same time share one session.
+  return fkSide ??= (async () => {
+    const browser = mainCtx.browser();
+    if (!browser) return null;
+    const ctx = await browser.newContext({ userAgent: UA, locale: 'en-IN', timezoneId: 'Asia/Kolkata', viewport: { width: 1366, height: 900 }, extraHTTPHeaders: { 'Accept-Language': 'en-IN,en;q=0.9' } });
+    await ctx.addInitScript(() => { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); });
+    watchFlipkartUa(ctx);
+    await ctx.route('**/*', route => (['image', 'media', 'font'].includes(route.request().resourceType()) ? route.abort() : route.continue()));
+    const page = await ctx.newPage();
+    await page.goto('https://www.flipkart.com/', { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+    await sleep(5000);
+    return page;
+  })();
 }
-/** true = Flipkart will not deliver this product to the showroom pincode; false = it will; null = unknown. */
-async function flipkartNotDeliverable(mainCtx, url) {
-  if (fkSideFails >= 3) return null;   // Flipkart keeps refusing this run: don't slow every page down
+/**
+ * The product as a customer at the showroom's pincode gets it: { price, mrp, buyable }, or null when
+ * Flipkart doesn't answer — the reading then goes out without a pincode and is not used for the website.
+ */
+async function flipkartAtPin(mainCtx, url) {
+  if (fkSideFails >= 4) {
+    // Refused several times in a row: a new session, a few times per run; then stop slowing pages down.
+    if (fkRenewals >= 4) return null;
+    fkRenewals++; fkSideFails = 0;
+    const old = fkSide; fkSide = null;
+    Promise.resolve(old).then(p => p?.context().close()).catch(() => {});
+  }
   try {
     const page = await flipkartSidePage(mainCtx);
     if (!page) return null;
     const u = new URL(url);
-    let out = null;
-    for (let k = 0; k < 3 && !out; k++) {
+    let t = null;
+    for (let k = 0; k < 3 && !t; k++) {
       if (k) await sleep(2500);
-      out = await page.evaluate(async ({ pin, xua, pageUri }) => {
+      t = await page.evaluate(async ({ pin, xua, pageUri }) => {
         const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', {
           method: 'POST', credentials: 'include',
           headers: { 'Content-Type': 'application/json', 'X-User-Agent': xua || (navigator.userAgent + ' FKUA/msite/0.0.4/msite/Mobile') },
           body: JSON.stringify({ pageUri, locationContext: { pincode: pin }, isReloadRequest: true }),
         });
-        if (res.status !== 200) return null;
-        const t = await res.text();
-        if (!t.includes(pin)) return null;   // the answer must be for our pincode
-        return { nd: /"text":"Not (deliverable|serviceable) (in|at) (your|this) (location|pincode)/i.test(t) };
+        return res.status === 200 ? await res.text() : null;
       }, { pin: PIN, xua: fkXua, pageUri: u.pathname + u.search }).catch(() => null);
     }
-    if (!out) { fkSideFails++; console.log(`  flipkart: delivery check for ${PIN} not answered`); return null; }
-    if (!out.nd) return false;
-    // The API answer can carry "Not deliverable" for another colour or a hidden panel: confirm on
-    // the product page itself, in the same separate session (which now has the pincode), by what
-    // a customer sees. A waiting page or anything unclear leaves the stock as read.
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
-    await page.waitForFunction(() => /delivery details|delivery by|not deliverable|all of india is here/i.test(document.body?.innerText || ''), null, { timeout: 12_000 }).catch(() => {});
-    const seen = await page.evaluate(pin => {
-      const b = document.body?.innerText || '';
-      const i = b.search(/delivery details|delivery & installation/i);
-      const part = i >= 0 ? b.slice(i, i + 400) : '';
-      return { queued: /all of india is here/i.test(b), pinShown: part.includes(pin), nd: /not deliverable (at|in) your location/i.test(part) };
-    }, PIN).catch(() => null);
-    await page.goto('https://www.flipkart.com/', { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
-    if (!seen || seen.queued || !seen.pinShown) return null;
-    return seen.nd;
+    const out = parseFlipkartPin(t, PIN);
+    if (!out) { fkSideFails++; console.log(`  flipkart: price for ${PIN} not answered`); return null; }
+    fkSideFails = 0;
+    return out;
   } catch { fkSideFails++; return null; }
 }
 
@@ -1585,11 +1581,20 @@ async function scrapeStore(context, job, s) {
       diag.push({ store: s.store, product: job.name, what: 'no price on product page', detail: `${page.url()} · ${await pageSnippet(page)}` });
       return { store: s.store, url: page.url(), status: 'not_found', note: 'Price not found on page' };
     }
-    // Flipkart: "Add to cart" is shown to visitors without a location even for products it won't
-    // deliver to the showroom. Ask for the showroom pincode (see flipkartNotDeliverable).
-    if (s.store === 'flipkart' && r.inStock !== false) {
-      const nd = await flipkartNotDeliverable(context, page.url());
-      if (nd === true) { r.inStock = false; r.stockWhy = `not deliverable to ${PIN}`; r.deliveryNote = `Not deliverable to ${PIN} (Chandigarh) on Flipkart`; }
+    // Flipkart: the page was read without a location; the price and stock that count are those for
+    // the showroom's pincode (see flipkartAtPin).
+    let pinned = null, sellerChanged = false;
+    if (s.store === 'flipkart') {
+      pinned = await flipkartAtPin(context, page.url());
+      if (pinned) {
+        if (Math.round(pinned.price) !== Math.round(r.price)) {
+          console.log(`  flipkart: ${job.name} — ₹${r.price} without a pincode, ₹${pinned.price} for ${PIN}`);
+          r.deliveryNote = `₹${Math.round(r.price).toLocaleString('en-IN')} is shown without a pincode, from a seller who doesn't deliver to ${PIN}`;
+          r.price = pinned.price; r.priceText = null; r.ldPrice = null; sellerChanged = true;
+        }
+        if (!r.mrp && pinned.mrp > r.price) r.mrp = pinned.mrp;
+        if (r.inStock !== false && !pinned.buyable) { r.inStock = false; r.stockWhy = `not sold to ${PIN}`; r.deliveryNote = `Can't be bought for ${PIN} (Chandigarh) on Flipkart`; }
+      }
     }
     // Amazon: exact per-product savings from its Payment offers panel; the
     // headline "Upto ₹X" cards are only used if the panel can't be read.
@@ -1612,6 +1617,7 @@ async function scrapeStore(context, job, s) {
     } else if (s.store === 'flipkart') {
       offers = parseFlipkartOffers(r.text, r.offerCards || []);
       if (!offers.length) offers = extractOffers(r.text).filter(o => o.offerType !== 'no_cost_emi');
+      if (sellerChanged) offers = [];   // those were the other seller's offers
     } else if (s.store === 'reliance') {
       offers = relianceOffers(relOffers.promo, relOffers.pg || cat?.pg);
       if (!offers.length) offers = extractOffers(r.text);
@@ -1619,6 +1625,7 @@ async function scrapeStore(context, job, s) {
     if (s.store === 'reliance' && relOffers.promo) r.offerCards = [...(r.offerCards || []), ...(relOffers.promo.bank_offers || []).map(b => `${b.offer_desc} | ${b.payment_method} | ${b.offer_percentage || ''}% cap ${b.offer_capping || ''} min ${b.min_car_amount || ''}`)];
     return {
       store: s.store, url: sd?.url || page.url(), status: r.titleDoubt ? 'suspect' : 'ok', price: r.price, mrp: r.mrp, inStock: r.inStock,
+      pincode: pinned ? PIN : null,
       title: r.title, priceText: r.priceText, offers, offerRaw: [offerRawLines(r.text), ...(r.offerCards || []).map(c => `[card] ${c}`)].join('\n').slice(0, 6000),
       note: r.titleDoubt ? [r.titleDoubt, r.deliveryNote].filter(Boolean).join(' · ') : r.deliveryNote ? r.deliveryNote
         : s.store === 'reliance' && !/store api/.test(r.stockWhy || '') ? `Stock read from the page (${r.stockWhy}) — Reliance's own stock data didn't load`
@@ -1952,7 +1959,7 @@ async function readOnePage(context, url, store, name, { specs = false, galleries
       }
       raw.specs = await page.evaluate(specsFromPage).catch(() => []);
     }
-    return { ok: true, raw, price: priced.price || priced.ldPrice || null, mrp: priced.mrp || null, inStock: priced.inStock ?? null };
+    return { ok: true, url, raw, price: priced.price || priced.ldPrice || null, mrp: priced.mrp || null, inStock: priced.inStock ?? null };
   } catch (e) {
     return { ok: false, error: String(e?.message || e).split('\n')[0].slice(0, 200) };
   } finally { await page.close().catch(() => {}); }
@@ -1996,6 +2003,12 @@ async function readListing(context, job) {
     }
     if (rejected.length) console.log(`    skipped ${rejected.length} page(s) of other models: ${[...new Set(rejected)].slice(0, 4).join(', ')}`);
   }
+  // Flipkart: the price and stock of each variant as the showroom's pincode gets them.
+  if (job.store === 'flipkart') for (const p of pages.values()) {
+    const at = await flipkartAtPin(context, p.url);
+    beat();
+    if (at) { p.price = at.price; p.pincode = PIN; if (p.inStock !== false && !at.buyable) p.inStock = false; }
+  }
   // MRP of each RAM/storage from the tiles (the variant page itself doesn't show its MRP).
   const tileMrp = new Map();
   for (const p of pages.values()) for (const sw of p.raw.swatches || []) if (sw.mrp && sw.storage) tileMrp.set(`${sw.storage}/${sw.ram}`, sw.mrp);
@@ -2003,7 +2016,7 @@ async function readListing(context, job) {
     // Flipkart: only the tile MRP (the page's own "MRP" reading picked up other numbers, e.g. ₹1,04,999 on a ₹13,999 phone).
     const v = variantFromPage(p.raw, { price: p.price, mrp: job.store === 'flipkart' ? null : p.mrp, inStock: p.inStock }, job.store);
     if (!v.mrp && v.storage) v.mrp = tileMrp.get(`${v.storage}/${v.ram}`) ?? null;
-    return { ...v, family: familyTitle(p.raw.docTitle || p.raw.title) };
+    return { ...v, pincode: p.pincode ?? null, family: familyTitle(p.raw.docTitle || p.raw.title) };
   });
   const base = tidyListing({ ...first.raw, images: first.raw.images }, job.store);
   const showcase = tidyListing({ images: [...pages.values()].flatMap(p => p.raw.showcase) }, job.store, 30).images;
@@ -2286,7 +2299,7 @@ function report(perStore) {
   }
 }
 
-export { open as openPage, launch, scrapeStore, amazonSoppOffers, readPage, pickMemoryVariant, findViaSitemap, crossCheck, runJobs, breaker, debugDump, pruneDebugFolder, readListing };
+export { open as openPage, launch, scrapeStore, amazonSoppOffers, readPage, pickMemoryVariant, findViaSitemap, crossCheck, runJobs, breaker, flipkartAtPin, debugDump, pruneDebugFolder, readListing };
 // Run when started directly (`node index.mjs`), not when imported by tests.
 // fileURLToPath handles Windows paths ("C:\\…") and spaces correctly.
 const isMain = (() => {

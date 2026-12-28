@@ -206,7 +206,7 @@ export async function botResult(id: string, r: PageResult) {
   const variants: PageVariant[] = rawVariants.slice(0, 60).map(v => ({
     url: String(v?.url ?? '').slice(0, 500), colour: String(v?.colour ?? '').replace(/\s+/g, ' ').trim().slice(0, 40),
     ram: numOrNull(v?.ram), storage: numOrNull(v?.storage), price: numOrNull(v?.price), mrp: numOrNull(v?.mrp),
-    inStock: typeof v?.inStock === 'boolean' ? v.inStock : null, images: cleanImages(Array.isArray(v?.images) ? v.images : [], 30),
+    inStock: typeof v?.inStock === 'boolean' ? v.inStock : null, pincode: v?.pincode ? String(v.pincode).slice(0, 10) : null, images: cleanImages(Array.isArray(v?.images) ? v.images : [], 30),
   }));
   // Only the model this listing is for: a page of another model (a "similar products"
   // link the scraper should never have followed) is dropped here as well.

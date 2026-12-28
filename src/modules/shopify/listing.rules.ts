@@ -230,7 +230,7 @@ export function colourScore(erp: string, page: string): number {
 export const memLabel = (ram: number | null, storage: number | null) =>
   ram && storage ? `${ram} GB RAM + ${storage} GB` : storage ? `${storage} GB` : ram ? `${ram} GB RAM` : 'Standard';
 
-export interface PageVariant { url?: string; colour: string; ram: number | null; storage: number | null; price: number | null; mrp: number | null; inStock: boolean | null; images: string[] }
+export interface PageVariant { url?: string; colour: string; ram: number | null; storage: number | null; price: number | null; mrp: number | null; inStock: boolean | null; images: string[]; pincode?: string | null }
 export interface ErpVariant { id: string; model: string; ean: string | null; mrp: number | null; cost: number | null; stock: number; marketPrice?: { price: number | null; status: string | null; ageHours: number | null } | null; existingVariantId?: string | null }
 export interface PlannedVariant { erpId: string | null; mem: string; colour: string; price: number; compareAt: number | null; qty: number; sku: string | null; barcode: string | null; image: string | null; existingVariantId: string | null }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { realmeLive, titleScore, pickBest, parseOffer, extractOffers, isProductUrl, urlKey, classifyMiss, makeBudget, makeBreaker, debugFilesToDelete } from './lib.mjs';
+import { parseFlipkartPin, realmeLive, titleScore, pickBest, parseOffer, extractOffers, isProductUrl, urlKey, classifyMiss, makeBudget, makeBreaker, debugFilesToDelete } from './lib.mjs';
 
 // matching
 assert.equal(titleScore('JBL Party Box 110 Portable Party Speaker (Black) 160W', 'JBL', 'JBL PartyBox 120 Portable Party Speaker'), 0);
@@ -589,3 +589,16 @@ console.log('same-model links ok');
   assert.deepEqual(realmeLive({ price: 20999 }, undefined), { livePrice: 20999, limited: false, inStock: null });
 }
 console.log('realme live price ok');
+
+// Flipkart: the price for the showroom's pincode, and only when the answer is clear
+{
+  const ans = (o = {}) => `{"loc":"${o.pin ?? '160022'}","ppd":{"fsp":${o.fsp ?? '12999.0'},"finalPrice":12999.0,"mrp":14999.0},"nb":{"nonBuyable":${o.nb ?? false}},"pls":{"availabilityStatus":"${o.st ?? 'IN_STOCK'}"},"BUY_NOW":{"primaryProductPrice":${o.btn ?? 12999}}}`;
+  assert.deepEqual(parseFlipkartPin(ans(), '160022'), { price: 12999, mrp: 14999, buyable: true });
+  assert.equal(parseFlipkartPin(ans({ nb: true }), '160022').buyable, false);
+  assert.equal(parseFlipkartPin(ans({ st: 'OUT_OF_STOCK' }), '160022').buyable, false);
+  assert.equal(parseFlipkartPin(ans({ pin: '110001' }), '160022'), null);
+  assert.equal(parseFlipkartPin(ans({ btn: 8999 }), '160022'), null);
+  assert.equal(parseFlipkartPin(ans() + ans(), '160022'), null);
+  assert.equal(parseFlipkartPin(null, '160022'), null);
+}
+console.log('flipkart pincode price ok');
