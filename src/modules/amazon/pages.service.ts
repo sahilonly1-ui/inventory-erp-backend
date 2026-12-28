@@ -74,7 +74,19 @@ async function run(due: any[], rows: Map<string, any>, age: (t: any) => number) 
   const last = { at: new Date().toISOString(), checked: due.length - failed, failed, opened: opened.slice(0, 50) };
   await setMeta('pagesInfo', last);
   logger.info(last, 'Amazon: product pages checked');
+  if (due.length > 20) await summary().catch(() => undefined);
   if (due.length > 20) import('./prices.service').then(m => m.readPrices()).catch(() => undefined);
+}
+
+/** What the check found, and the pages it was not sure of with the reason: this is what the matching is improved from. */
+async function summary() {
+  const [c] = await q(`SELECT COUNT(*) FILTER (WHERE "foundBy"='listing')::int AS listed, COUNT(*) FILTER (WHERE "foundBy"<>'listing' AND verdict='same' AND permission='ok')::int AS ready,
+    COUNT(*) FILTER (WHERE "foundBy"<>'listing' AND verdict='same' AND permission<>'ok')::int AS closed, COUNT(*) FILTER (WHERE verdict='maybe')::int AS unsure, COUNT(*) FILTER (WHERE asin IS NULL)::int AS none,
+    COUNT(*) FILTER (WHERE "foundBy"='ean')::int AS "byEan", COUNT(*) FILTER (WHERE "foundBy"='name')::int AS "byName" FROM amazon_pages`);
+  const [f] = await q(`SELECT COUNT(*)::int AS n, COUNT(fnsku)::int AS fnsku, COUNT(image)::int AS photo FROM amazon_listings`);
+  logger.info({ ...c, listings: f }, 'Amazon: summary of pages');
+  const list = await q(`SELECT p.model, g.name, g.note, g."foundBy" FROM amazon_pages g JOIN products p ON p.id=g."productId" WHERE g.verdict='maybe' OR g.asin IS NULL ORDER BY g.asin IS NULL, p.brand LIMIT 240`);
+  for (let i = 0; i < list.length; i += 30) logger.info({ part: i / 30, rows: list.slice(i, i + 30).map(r => `${r.model} => ${String(r.name ?? 'NONE').slice(0, 90)} [${r.note ?? ''}] ${r.foundBy ?? ''}`) }, 'Amazon: unsure pages');
 }
 
 /** The answer per brand, from the answers for its products in stock. A brand set by hand without any product answer stays. */
