@@ -215,7 +215,7 @@ export async function findPages(productId: string, o: { words?: string; by?: 'ea
   const ean = validBarcode(p.ean) ? String(p.ean).trim() : null;
   const byEan = ean && !typed && !o.token && o.by !== 'name' ? await amz.searchCatalogue({ ean }) : [];
   const eanAsins = new Set(byEan.map(c => c.asin));
-  const look = (c: amz.CatalogueItem) => judge(p, { name: c.name, ean: eanAsins.has(c.asin) ? p.ean : c.ean });
+  const look = (c: amz.CatalogueItem) => judge(p, { name: c.name, brand: c.brand, ean: eanAsins.has(c.asin) ? p.ean : c.ean });
   const fits = byEan.filter(c => look(c).verdict === 'same');
   // Several pages carry the barcode: Amazon's search order decides between them, so the name is searched as well.
   const wantName = o.by === 'name' || !!typed || !!o.token || (o.by !== 'ean' && fits.length !== 1);

@@ -112,3 +112,45 @@ describe('listings report', () => {
   });
   it('refuses another file', () => { expect(() => parseReport('a\tb\n1\t2')).toThrow(/not a listings report/); });
 });
+
+describe('the page has our EAN', () => {
+  const v = (model: string, brand: string, name: string, category?: string) => judge({ model, brand, ean: '8901234567890', category }, { name, ean: '8901234567890' });
+  it.each([
+    ['5 Elements VIBE II Bluetooth Neckband (Blue) R30', '5 Elements', '5E Vibe II Water-Resistant Wireless Bluetooth Neckband (Blue)'],
+    ['Apple AirPods Pro 2nd Generation (White) MQD83HN/A', 'Apple', 'Apple AirPods Pro (2nd Generation)'],
+    ['Boat Energyshroom PB400 20000mAh Powerbank (Steel Blue)', 'Boat', 'Energyshroom PB400(Steel Blue)'],
+    ['JBL Party Box 330 Speaker', 'JBL', 'JBL Partybox 330, Portable Bluetooth 280W Party Speaker, AI Sound Boost, Futuristic Light Show'],
+    ['JBL GO5 Bluetooth Speaker (Orange)', 'JBL', 'JBL Go 5 Portable Bluetooth Speaker with Pro Sound & Deep Bass, Ambient Edge Lighting, Upto 10 Hours (Orange)'],
+    ['JBL Quantum 100 M2 Wired Over-Ear Headsets (Black)', 'JBL', 'JBL Quantum 100M2 Wired Gaming Headphones, Supports Windows sonic spatial audio, 40mm Real'],
+    ['Marshall Emberton III Bluetooth Speaker (Sage)', 'Marshall', 'Marshall Smartchoice Emberton III Compact Portable Bluetooth Speaker with 32+ Hours of Playtime (Sage)'],
+    ['Marshall Motif 2 A.N.C Ture Wireless Headphones ( Black)', 'Marshall', 'Marshall Motif II ANC - True Wireless Active Noise Cancelling Bluetooth Headphones, Earbuds'],
+    ['Moto Turbo Power 68W Charger (Black)', 'Motorola', 'Motorola TurboPower 68W Type-C Wall Charger, Model MC-684N, Black'],
+    ['Noise Airwave Max 5 Headphone (Corbon Black)', 'Noise', 'Noise Airwave Max 5 Wireless Over-Ear Headphones with Adaptive Hybrid ANC (up to 50dB)'],
+    ['OnePlus TV 43 Y1', 'OnePlus', 'OnePlus 108 cm (43 inches) Y Series Full HD LED Smart Android TV 43Y1 (Black)'],
+    ['Pebble TRUBUDS True Wireless Earbods (Peach)', 'Pebble', 'Pebble Trubuds Ultra Low Latency, Environmental Noise Cancelling, Build in Mic, Deep Bass'],
+    ['Portronics Toad 30 Wireless Mouse (Black)', 'Portronics', 'Portronics Toad 30 Wireless Mouse with 2.4 GHz Connectivity, USB Receiver, 6 Buttons'],
+    ['Portronics Sound Drum 10W (Black) (POR 871)', 'Portronics', 'Portronics SoundDrum 10W Portable Bluetooth Stereo Speaker with Powerful Bass, Aux 3.5 mm'],
+    ['Redmi A7 3/64GB (Sky Blue)', 'Redmi', 'REDMI A7 4G (Sky Blue, 3 GB RAM, 64GB Storage) | Large 17.48cm (6.88) Smooth 120Hz Display | 15W charger'],
+    ['Samsung 25W Power Adapter (White) (EP-T2510NWNGIN)', 'Samsung', 'Samsung Original 25W USB Type-C Travel Adaptor Without Cable for Google Pixel, Xiaomi (White)'],
+    ['Samsung Z Fold7 Silicone Case Cover (Gray)', 'Samsung', 'Samsung Galaxy Fold7 Silicone Case, Gray'],
+    ['Samsung Z Flip6 Anti-reflecting Film Cover', 'Samsung', 'Samsung Galaxy Z Flip6 Anti-Reflection Film, Transparency Transparent'],
+    ['Sony Wireless Stereo Headset (Blue) WF-XB700', 'Sony', 'Sony WF-XB700 Bluetooth Truly Wireless in Ear Earbuds with Mic Extra Bass with 18 Hours Battery'],
+    ['Sony Wireless Noise Canceling Stereo Headset Headphone (Black) WH-1000XM6', 'Sony', 'Sony WH-1000XM6 Flagship Noise Cancelling Over-Ear Wireless Bluetooth Headphones, Signature'],
+    ['Skullcandy Crusher ANC 2 (True Black) S6CAW', 'Skullcandy', 'Skullcandy Crusher ANC 2 Wireless Bluetooth Over-Ear Headphones with Active Noise Cancellation'],
+    ['Ai+ Nova 2 Ultra 5G 8/128GB (Without Buds) (Blue)', 'Ai+', 'AI+ Nova 2 Ultra 5G (Blue, 128 GB) (8 GB RAM)'],
+    ['HMD Vibe 2 5G 6/128GB (Nordic Blue)', 'HMD', 'HMD Vibe 5G Smartphone (Nordic Blue, 6GB RAM, 128GB Storage)'],
+  ])('%s is the same product', (m, b, n) => expect([v(m, b, n).verdict, v(m, b, n).problem]).toEqual(['same', null]));
+  it.each([
+    ['Infinix Magpad Wireless Magnetic Charger (Gray)', 'Infinix', 'Infinix Note 40 5G (Titan Gold, 256 GB) (8 GB RAM)'],
+    ['Amazon Echo Show 5 2nd Gen Alexa (Blue)', 'Amazon', 'Staging Product Not for Retail Sale'],
+    ['Boat Rockerz 109 Wireless Earphones (Black)', 'Boat', 'boAt Rockerz 110 Wireless Neckband with Up to 40 hrs Playtime, Dual Device Pairing'],
+    ['Moto Edge 70 Pro Plus 12/256GB (Pantone Zinfandel Maroon)', 'Motorola', 'Motorola Edge 70 Pro 5G (Marble - Pantone Lily White, 12GB RAM, 256GB Storage) | MediaTek'],
+    ['Boat Wave Pro (Deep Blue)', 'Boat', 'boAt Wave Pro47 Made in India Smartwatch w/ 1.69" (4.2 cm) HD Display, Fast Charging'],
+    ['Realme 30W Dart Charge Power Bank (Black) (10000mAH)', 'Realme', 'realme Lithium Polymer 10000 mAh Power Bank Fast Charging, 30 W (Yellow)'],
+    ['Portronics Car Power One 150W Car Power Inverter (Black) (POR 003)', 'Portronics', 'Portronics 200W Car Power One with 30W Type-C PD,12V Car Plug Power Cord'],
+    ['Samsung Tab S10 FE Back Cover Keyboard', 'Samsung', 'Samsung Galaxy Tab S9 Book Cover Keyboard, Black'],
+    ['Portronics Crisp & Clear Sound in-Ear Earphone (Light Blue) (POR 1492)', 'Portronics', 'Portronics Conch 50 in-Ear Wired Earphone with Mic, 3.5mm Audio Jack(Light Blue)'],
+    ['Moto G67 Power 5G 8/256GB (Pantone Parachute)', 'Motorola', 'Motorola G67 Power 5G (Pantone Parachute, 8GB RAM, 128GB Storage)'],
+  ])('%s is shown to be checked', (m, b, n) => expect(v(m, b, n).verdict).toBe('maybe'));
+  it('a cover from another maker is not our product', () => expect(judge({ model: 'Fire Boltt Ninja Pro Max Smart Watch (Black)', brand: 'Fire Boltt' }, { name: 'Smart Watch Belt 22mm Compatible With Fire-Boltt Ninja Pro Max (Black)', brand: 'Colorcase' }).verdict).toBe('no'));
+});

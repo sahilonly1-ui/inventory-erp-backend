@@ -11,6 +11,8 @@ import * as svc from './listings.service';
 
 const DAY = 24 * 3600_000;
 const SEARCH_AGAIN = 7 * DAY;
+/** Raised when the matching rules change: products without a sure page are then looked at again the same day. */
+const RULES = 2;
 const connected = () => !amz.missingKeys().length && amz.environment() === 'production';
 
 let job: { done: number; total: number } | null = null;
@@ -26,15 +28,16 @@ export async function checkPages(o: { brands?: string[]; productIds?: string[]; 
     const rows = new Map((await q(`SELECT * FROM amazon_pages`)).map(r => [r.productId, r]));
     const age = (t: any) => (t ? Date.now() - new Date(t).getTime() : Infinity);
     const brandKeys = o.brands?.length ? new Set(o.brands.map(svc.key)) : null;
+    const newRules = (await getMeta('pagesRules')) !== RULES;
     const due = products.filter(p => (!brandKeys || brandKeys.has(svc.key(p.brand))) && (!o.productIds || o.productIds.includes(p.productId))
-      && (o.force || age(rows.get(p.productId)?.checkedAt) > 22 * 3600_000));
+      && (o.force || (newRules && rows.get(p.productId)?.verdict !== 'same') || age(rows.get(p.productId)?.checkedAt) > 22 * 3600_000));
     job.total = due.length;
-    void run(due, rows, age).catch(e => logger.warn({ err: e?.message }, 'Amazon: daily check stopped')).finally(() => { job = null; });
+    void run(due, rows, age, !o.brands?.length && !o.productIds).catch(e => logger.warn({ err: e?.message }, 'Amazon: daily check stopped')).finally(() => { job = null; });
     return { started: true };
   } catch (e) { job = null; throw e; }
 }
 
-async function run(due: any[], rows: Map<string, any>, age: (t: any) => number) {
+async function run(due: any[], rows: Map<string, any>, age: (t: any) => number, full: boolean) {
   const opened: string[] = [];
   let failed = 0;
   for (const p of due) {
@@ -73,6 +76,7 @@ async function run(due: any[], rows: Map<string, any>, age: (t: any) => number) 
   await brandAnswers([...new Set(due.map(p => p.brand))]);
   const last = { at: new Date().toISOString(), checked: due.length - failed, failed, opened: opened.slice(0, 50) };
   await setMeta('pagesInfo', last);
+  if (full) await setMeta('pagesRules', RULES);
   logger.info(last, 'Amazon: product pages checked');
   if (due.length > 20) await summary().catch(() => undefined);
   if (due.length > 20) import('./prices.service').then(m => m.readPrices()).catch(() => undefined);

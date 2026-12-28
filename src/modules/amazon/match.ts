@@ -8,7 +8,7 @@
 import { memOf } from '../shopify/listing.rules';
 import { baseColours } from '../shopify/listing.meta';
 
-export interface PageLite { sku?: string | null; asin?: string | null; name: string; ean?: string | null }
+export interface PageLite { sku?: string | null; asin?: string | null; name: string; ean?: string | null; brand?: string | null }
 export interface Verdict { verdict: 'same' | 'maybe' | 'no'; score: number; problem: string | null; byBarcode: boolean }
 
 const words = (s: string | null | undefined) => String(s ?? '').toLowerCase().replace(/&/g, ' and ').replace(/(\d)\.(\d)/g, '$1p$2')
@@ -19,7 +19,7 @@ const VARIANT = new Set(['pro', 'ultra', 'plus', 'max', 'lite', 'neo', 'fusion',
 const COMMON = new Set(['with', 'and', 'for', 'the', 'in', 'on', 'of', 'by', 'a', 'to', 'new', 'wireless', 'wired', 'bluetooth', 'portable', 'true', 'smart', 'watch', 'smartwatch', 'speaker', 'soundbar',
   'earbuds', 'earphones', 'earphone', 'headphone', 'headphones', 'headset', 'over', 'ear', 'noise', 'cancelling', 'cable', 'charger', 'adapter', 'adaptor', 'power', 'bank', 'powerbank', 'smartphone', 'mobile', 'phone',
   '5g', '4g', 'ram', 'rom', 'storage', 'gb', 'tb', 'inch', 'tv', 'led', 'music', 'player', 'android', 'waterproof', 'type', 'usb', 'pantone', 'without', 'buds', 'tws', 'wearable', 'calling', 'laptop', 'tablet', 'notebook']);
-const ALIAS: Record<string, string[]> = { motorola: ['moto'], nothing: ['cmf'], carvaan: ['saregama'], redmi: ['xiaomi', 'mi'], xiaomi: ['redmi', 'mi'], samsung: ['galaxy'], boat: ['boat'] };
+const ALIAS: Record<string, string[]> = { motorola: ['moto'], nothing: ['cmf'], carvaan: ['saregama'], elements: ['5e'], redmi: ['xiaomi', 'mi'], xiaomi: ['redmi', 'mi'], samsung: ['galaxy'], boat: ['boat'] };
 
 const isMem = (t: string) => /^\d+(gb|tb)$/.test(t);
 /** "(Blue)" parts and "8/128GB" out: what is left names the model. */
@@ -42,7 +42,7 @@ const KINDS: [string, RegExp][] = [
 const ACCESSORY = new Set(['mic', 'case', 'charger', 'cable', 'powerbank']);
 export function kindsOf(text: string, all = false): Set<string> {
   // "with mic" and "with charger" are features, not the thing itself.
-  const t = ` ${words(text.replace(/\b(with|without|no|and|\+|&)\s+(built[- ]?in\s+|dual\s+|in[- ]?line\s+)?(mics?|microphones?|charger|adapter|cable|strap|subwoofer)\b/gi, ' ')).join(' ')} `;
+  const t = ` ${words(text.replace(/\b(with|without|no|and|\+|&)\s+(?:[a-z-]+\s+){0,3}?(mics?|microphones?|charger|adapter|cable|strap|subwoofer)\b/gi, ' ')).join(' ')} `;
   const found = KINDS.filter(([, re]) => re.test(t)).map(([k]) => k);
   const accessory = found.filter(k => ACCESSORY.has(k));
   // Further down a long title an accessory is often just a feature: then every kind that is named counts.
@@ -53,7 +53,9 @@ export function kindsOf(text: string, all = false): Set<string> {
 
 /** Model numbers in a name, without sizes and ratings ("160 Watt", "80 cm", "44MM"). */
 const UNIT = '(?:w|watts?|mm|cm|m|mah|inch(?:es)?|ch|channels?|hz|khz|k|mp|db|h|hours?|hrs?|v|amp|a|gb|tb|kg|g|ml)';
-const codesOf = (s: string) => words(modelPart(s).replace(/(\d)\.(\d)/g, '$1p$2').replace(new RegExp(`\\b\\d+(?:p\\d+)?\\s*-?\\s*${UNIT}\\b`, 'gi'), ' ')).filter(codeIn);
+/** Screen size, Bluetooth version, playing time and the like: numbers that do not name a model. */
+const describing = (s: string) => s.replace(/\b\d+(?:\.\d+)?\s*(?:["”″]|'')/g, ' ').replace(/\b(?:bluetooth|bt)?\s*v?\d\.\d(?=\s*(?:bluetooth|ghz|gbps|channel|ch\b))/gi, ' ').replace(/\b(?:bluetooth|bt|usb)\s*v?\d(?:\.\d)?\b/gi, ' ').replace(/\b\d+(?:\.\d+)?\s*(?:ghz|gbps|mbps|dpi|nits)\b/gi, ' ').replace(/\b(?:up\s?to\s*)?\d+\+?\s*(?:hours?|hrs?|h|days?)\b/gi, ' ');
+const codesOf = (s: string) => words(modelPart(describing(s)).replace(/(\d)\.(\d)/g, '$1p$2').replace(new RegExp(`\\b\\d+(?:p\\d+)?\\s*-?\\s*${UNIT}\\b`, 'gi'), ' ')).filter(codeIn);
 
 /** Words of a colour name that single it out: "Pantone Capri Cyan" → capri, "Light Blue" → nothing. */
 const PLAIN = new Set(['pantone', 'light', 'dark', 'deep', 'awesome', 'bright', 'matte', 'metallic', 'classic', 'stylish', 'titanium', 'new', 'colour', 'color', 'black', 'white', 'blue', 'green', 'red', 'pink', 'purple', 'violet', 'gray', 'grey', 'silver', 'gold', 'golden', 'orange', 'yellow', 'brown', 'beige', 'navy', 'rose', 'cyan',
@@ -84,10 +86,58 @@ function erpFacts(e: Erp) {
   erps.set(e, f); return f;
 }
 
+const apart = (s: string) => s.replace(/([a-z])(\d)/gi, '$1 $2');
+/** Model words only Amazon has. "Pro Sound" and "Power Adapter" are not models, "Fold6" has the word "fold" in it. */
+const plainVariants = (s: string) => words(apart(s.replace(/\bpro\s+(sound|bass)\b/gi, ' ').replace(/\b(turbo\s?)?power\s*(adapt[eo]r|bank|output|cord|supply)\b/gi, ' ').replace(/\bmini\s+mic/gi, ' ').replace(/\bultra[- ]+(low|fast|compact|thin|light|slim|hd|portable|wide|soft)\b/gi, ' '))).filter(t => VARIANT.has(t));
+const extraVariants = (model: string, title: string) => { const own = new Set(words(apart(model))); return plainVariants(title).filter(t => !own.has(t)); };
+const watts = (s: string) => [...s.matchAll(/\b(\d+(?:\.\d+)?)\s*w(?:atts?)?\b/gi)].map(m => Number(m[1]));
+const mah = (s: string) => [...s.matchAll(/\b(\d{3,6})\s*mah\b/gi)].map(m => Number(m[1]));
+
+/**
+ * Amazon has this very barcode on the page. That is stronger than any wording, so a word or number
+ * that is merely left out does not matter. Only what really contradicts it does: Amazon pages carry
+ * a wrong barcode now and then.
+ */
+function sameBarcode(erp: Erp, p: PageLite, missing: string[]): Verdict {
+  const { page, glue, title, kinds: theirKind, mem: b } = pageFacts(p);
+  const { bw, kind, model } = erpFacts(erp);
+  const say = (problem: string | null): Verdict => ({ verdict: problem ? 'maybe' : 'same', score: 1, problem: problem && `Same EAN, but ${problem}`, byBarcode: true });
+  // Something of the name must be there, else it is a page with somebody else's barcode on it.
+  const inName = [...new Set([...model, ...words(inBrackets(erp.model)).filter(codeIn)])].filter(t => !COMMON.has(t) && !bw.has(t));
+  const joinedPage = [...page].join(' '), all = words(p.name).join('');
+  const seen = inName.filter(t => page.has(t) || glue.has(t) || (t.length >= 4 && (joinedPage.includes(t) || all.includes(t))) || (t.length === 3 && /\d/.test(t) && all.includes(t)));
+  const brandSeen = [...bw].some(w => page.has(w)) || (!!p.brand && words(p.brand).some(w => bw.has(w)));
+  const kindsMeet = [...kind].some(k => theirKind.has(k));
+  if (inName.length ? !seen.length : !(brandSeen && (kindsMeet || !kind.size || !theirKind.size))) return say('the name looks like another product');
+  if (kind.size && theirKind.size && !kindsMeet && seen.length / inName.length < 0.34 && !seen.some(t => /\d/.test(t) && t.length >= 3)) return say('it looks like another kind of product');
+  const a = memOf(erp.model);
+  if (a.storage && b.storage && a.storage !== b.storage) return say(`the storage differs (${a.storage} GB in ERP, ${b.storage} GB on Amazon)`);
+  if (a.ram && b.ram && a.ram !== b.ram) return say(`the RAM differs (${a.ram} GB in ERP, ${b.ram} GB on Amazon)`);
+  for (const [f, unit] of [[watts, 'W'], [mah, 'mAh']] as const) { const x = f(erp.model), y = f(p.name); if (x.length && y.length && !x.some(n => y.includes(n))) return say(`${x[0]} ${unit} in ERP is ${y[0]} ${unit} on Amazon`); }
+  const stuck = new Set(model.flatMap((t, i) => (i && page.has(model[i - 1] + t) ? [model[i - 1], t] : [])));
+  const lost = plainVariants(modelPart(erp.model)).filter(t => !stuck.has(t)).filter(t => !words(apart(p.name)).includes(t) || [...glue].some(g => g.startsWith(`${t}|`) && !words(erp.model).includes(g.replace('|', ''))));
+  if (lost.length) return say(`the page is not the "${lost.join(' ')}" model`);
+  const more = extraVariants(erp.model, title);
+  if (more.length) return say(`the page is the "${[...new Set(more)].join(' ')}" model`);
+  // Another number of the same make-up in its place: "Rockerz 109" and "Rockerz 110", "S10" and "S9".
+  const shape = (t: string) => t.replace(/\d+/g, '0');
+  const own = words(erp.model).join('');
+  const other = codesOf(title).filter(t => !own.includes(t) && !missing.some(m => t.includes(m)));
+  const swapped = missing.filter(m => !isUnit(m)).map(m => other.find(t => shape(t) === shape(m) && !isUnit(t))).find(Boolean);
+  if (swapped) return say(`"${missing.join(' ')}" in ERP is "${swapped}" on Amazon`);
+  const phrase = [...erp.model.matchAll(/\(([^()]*)\)/g)].map(m => m[1]).filter(x => !/\d\s*(gb|tb)/i.test(x)).join(' ');
+  const mineC = baseColours(shadeWords(phrase).length ? phrase.replace(/\btitanium\b/gi, ' ') : phrase), theirs = baseColours(`${title} , ${inBrackets(p.name)} , ${p.name.split(/[-,|]/).pop() ?? ''}`);
+  if (mineC.length && theirs.length && !mineC.some(c => theirs.includes(c)) && !shadeWords(phrase).some(t => page.has(t))) return say(`the colour differs (${phrase.trim()} in ERP)`);
+  return say(null);
+}
+const isUnit = (t: string) => new RegExp(`^\\d+(?:p\\d+)?${UNIT}$`).test(t) || /^\d+(st|nd|rd|th)$/.test(t);
+
 export function judge(erp: { model: string; brand: string; ean?: string | null; category?: string | null }, p: PageLite): Verdict {
   const byBarcode = bare(erp.ean).length >= 7 && bare(erp.ean) === bare(p.ean);
   const { both, page, glue, squashed, title, kinds: theirKind, mem: b, skuMem: c } = pageFacts(p);
   const { bw, kind, model } = erpFacts(erp);
+  // "Party Box" is also written "Partybox": two words of ours that stand as one on the page.
+  const joined = new Set(model.flatMap((t, i) => (i && page.has(model[i - 1] + t) ? [model[i - 1], t] : [])));
   const has = (t: string) => page.has(t) || (t.length >= 3 && /\d/.test(t) && squashed.includes(t));
   const no = (problem: string, score = 0): Verdict => ({ verdict: byBarcode ? 'maybe' : 'no', score, problem, byBarcode });
 
@@ -95,10 +145,12 @@ export function judge(erp: { model: string; brand: string; ean?: string | null; 
   // "Vibe 2" is also written "Vibe2": a short number may be stuck to the word before it.
   const glued = (t: string) => t.length < 3 && glue.has(`${model[model.indexOf(t) - 1]}|${t}`);
   const missing = codes.filter(t => !has(t) && !glued(t));
+  if (byBarcode) return sameBarcode(erp, p, missing);
   if (missing.length) return no(`"${missing.join(' ')}" is not in the Amazon name`);
+  if (p.brand && !words(p.brand).some(w => bw.has(w)) && ![...bw].some(w => w.length > 2 && words(p.brand).join('').includes(w))) return no(`made by another brand (${p.brand})`);
   if (kind.size && theirKind.size && ![...kind].some(k => theirKind.has(k))) return no(`different kind of product (${[...theirKind].join(', ')} on Amazon)`);
   const names = model.filter(t => !codeIn(t) && !COMMON.has(t));
-  const hit = names.filter(t => has(t) || glue.has(t)).length;
+  const hit = names.filter(t => has(t) || glue.has(t) || joined.has(t)).length;
   const score = names.length ? hit / names.length : codes.length ? 1 : 0;
   const brandSeen = [...bw].some(b => has(b));
   if (!brandSeen && !byBarcode) return no('another brand');
@@ -108,7 +160,7 @@ export function judge(erp: { model: string; brand: string; ean?: string | null; 
   const mine = new Set(model.filter(t => VARIANT.has(t)));
   const lostVariant = [...mine].filter(t => !has(t));
   if (lostVariant.length) return no(`Amazon page is not the "${lostVariant.join(' ')}" model`, score);
-  const inTitle = words(`${headOf(p.name)} ${p.sku ?? ''}`.replace(/([a-z])(\d)/gi, '$1 $2')).filter(t => VARIANT.has(t) && !mine.has(t) && !words(erp.model).includes(t));
+  const inTitle = extraVariants(erp.model, `${headOf(p.name)} ${p.sku ?? ''}`);
   if (inTitle.length) return no(`Amazon page is the "${inTitle.join(' ')}" model`, score);
 
   const a = memOf(erp.model);
