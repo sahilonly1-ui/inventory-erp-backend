@@ -157,7 +157,8 @@ const slug = s => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 5
 // throwaway browser session instead: one Flipkart page there, and for each product one call to
 // Flipkart's own page API (the call its location picker makes) with the pincode.
 const PIN = process.env.PINCODE || '160022';
-let fkSide = null, fkSideFails = 0, fkRenewals = 0, fkXua = null, fkQueue = Promise.resolve();
+const FK_RENEW_MAX = 15;
+let fkSide = null, fkRenewals = 0, fkXua = null, fkQueue = Promise.resolve();
 function watchFlipkartUa(context) {
   context.on('request', r => { if (/rome\.api\.flipkart\.com/.test(r.url())) { const h = r.headers()['x-user-agent']; if (h) fkXua = h; } });
 }
@@ -186,45 +187,50 @@ function flipkartAtPin(mainCtx, url) {
   return next;
 }
 async function flipkartAtPinNow(mainCtx, url) {
-  if (fkSideFails >= 4) {
-    // Refused several times in a row: a new session, a few times per run; then stop slowing pages down.
-    if (fkRenewals >= 4) return null;
-    fkRenewals++; fkSideFails = 0;
-    const old = fkSide; fkSide = null;
-    await old?.page.context().close().catch(() => {});
-  }
-  const miss = () => { fkSideFails++; console.log(`  flipkart: price for ${PIN} not answered`); return null; };
-  try {
+  if (fkSide?.page.isClosed()) fkSide = null;                       // its browser was restarted
+  if (fkRenewals >= FK_RENEW_MAX && !fkSide?.warm) return null;     // refused all along this run
+  const u = new URL(url);
+  const ask = async (side, tries) => {
+    for (let k = 0; k < tries; k++) {
+      if (k) await sleep(2000);
+      const t = await side.page.evaluate(async ({ pin, xua, pageUri }) => {
+        const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/json', 'X-User-Agent': xua || (navigator.userAgent + ' FKUA/msite/0.0.4/msite/Mobile') },
+          body: JSON.stringify({ pageUri, locationContext: { pincode: pin }, isReloadRequest: true }),
+        });
+        return res.status === 200 ? await res.text() : null;
+      }, { pin: PIN, xua: fkXua, pageUri: u.pathname + u.search }).catch(() => null);
+      if (t) return t;
+    }
+    return null;
+  };
+  // Flipkart refuses some sessions outright and answers others: a refused one is replaced at once
+  // (a few times per product, FK_RENEW_MAX per run, so a bad day doesn't slow every page down).
+  for (let attempt = 0; attempt < 3; attempt++) {
     const side = await flipkartSideSession(mainCtx);
     if (!side) return null;
-    const u = new URL(url);
-    const ask = async () => {
-      for (let k = 0; k < 3; k++) {
-        if (k) await sleep(2500);
-        const t = await side.page.evaluate(async ({ pin, xua, pageUri }) => {
-          const res = await fetch('https://2.rome.api.flipkart.com/api/4/page/fetch?cacheFirst=false', {
-            method: 'POST', credentials: 'include',
-            headers: { 'Content-Type': 'application/json', 'X-User-Agent': xua || (navigator.userAgent + ' FKUA/msite/0.0.4/msite/Mobile') },
-            body: JSON.stringify({ pageUri, locationContext: { pincode: pin }, isReloadRequest: true }),
-          });
-          return res.status === 200 ? await res.text() : null;
-        }, { pin: PIN, xua: fkXua, pageUri: u.pathname + u.search }).catch(() => null);
-        if (t) return t;
-      }
-      return null;
-    };
+    let refused = false;
     // The FIRST answer of a session only takes the pincode: its price is still the no-location one
     // (Poco C71: ₹8,999, then ₹12,999 from the second answer on). It is always thrown away.
     if (!side.warm) {
-      if (!(await ask())) return miss();
-      side.warm = true;
-      await sleep(1200);
+      if (await ask(side, 2)) { side.warm = true; await sleep(1200); } else refused = true;
     }
-    const out = parseFlipkartPin(await ask(), PIN);
-    if (!out) return miss();
-    fkSideFails = 0;
-    return out;
-  } catch { return miss(); }
+    if (!refused) {
+      const t = await ask(side, 2);
+      const out = parseFlipkartPin(t, PIN);
+      if (out) return out;
+      if (t) break;        // answered, but no clear price for this product: a new session won't help
+      refused = true;
+    }
+    if (fkRenewals >= FK_RENEW_MAX) break;
+    fkRenewals++;
+    fkSide = null;
+    await side.page.context().close().catch(() => {});
+    await sleep(1500);
+  }
+  console.log(`  flipkart: price for ${PIN} not answered`);
+  return null;
 }
 
 async function open(page, url, { waitPrice = true } = {}) {
@@ -1677,6 +1683,7 @@ function crossCheck(results) {
 
 // ── Main ───────────────────────────────────────────────────────────────────
 async function runJobs(context, jobs, mode, budget = null) {
+  fkRenewals = 0;   // the PC runs for days: each batch may renew the Flipkart side session again
   const stats = { ok: 0, blocked: 0, not_listed: 0, not_found: 0, error: 0, skipped: 0 };
   const perStore = {};
   let next = 0;
