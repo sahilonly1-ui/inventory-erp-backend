@@ -99,7 +99,7 @@ export async function tick() {
   const old = !info?.at || Date.now() - new Date(info.at).getTime() > 22 * 3600_000 || !(await q(`SELECT 1 AS y FROM amazon_listings WHERE image IS NOT NULL OR fnsku IS NOT NULL LIMIT 1`)).length;
   if (old) {
     const tried = await getMeta('listingsTriedAt');
-    if (!tried || Date.now() - new Date(tried).getTime() > 3 * 3600_000) { await setMeta('listingsTriedAt', new Date().toISOString()); await svc.refreshListings(); return; }
+    if (!tried || Date.now() - new Date(tried).getTime() > 3 * 3600_000) { await setMeta('listingsTriedAt', new Date().toISOString()); await svc.refreshListings(); while (svc.isRefreshing()) await new Promise(r => setTimeout(r, 3000)); }
   }
   if (svc.isRefreshing()) return;
   await checkPages();
