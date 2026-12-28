@@ -223,8 +223,19 @@ export async function permission(asin: string): Promise<Permission> {
 }
 
 // ── New offer on an existing Amazon page ───────────────────────────────────
+/** Puts Amazon's own description of the refused fields in the server log, to see what it expects. */
+async function logExpected(productType: string, names: string[]) {
+  try {
+    const d = await call({ op: 'definitions', perSecond: 1, path: `/definitions/2020-09-01/productTypes/${encodeURIComponent(productType)}`, query: { marketplaceIds: MARKETPLACE_ID, requirements: 'LISTING_OFFER_ONLY', locale: 'en_IN' } });
+    const link = new URL(String(d.schema?.link?.resource ?? ''));
+    if (link.protocol !== 'https:' || !/(^|\.)amazonaws\.com$/.test(link.hostname)) return;
+    const s: any = await (await fetch(link, { signal: AbortSignal.timeout(20_000) })).json();
+    for (const n of [...new Set(names)].slice(0, 6)) logger.info({ productType, name: n, expected: JSON.stringify(s.properties?.[n] ?? null).slice(0, 6000) }, 'Amazon: what this field expects');
+  } catch (e: any) { logger.warn({ err: e?.message }, 'Amazon: could not read the field description'); }
+}
+
 /** The seller's own statement about batteries. It is a safety declaration, so it always comes from the admin. */
-export const BATTERY = ['none', 'inside', 'separate'] as const;
+export const BATTERY = ['none', 'inside', 'separate', 'bank'] as const;
 export type Battery = typeof BATTERY[number];
 
 /**
@@ -248,9 +259,17 @@ export async function putOffer(o: { sku: string; asin: string; price: number; mr
       supplier_declared_dg_hz_regulation: [{ value: o.battery === 'none' ? 'not_applicable' : 'transportation', ...m }],
       batteries_required: [{ value: o.battery !== 'none', ...m }],
       batteries_included: [{ value: o.battery !== 'none', ...m }],
+      ...(o.battery === 'none' ? {} : {
+        includes_rechargable_battery: [{ value: true, ...m }],   // Amazon's own spelling
+        battery: [{ cell_composition: [{ value: 'lithium_ion' }], ...m }],
+        // UN3481: lithium-ion in or with a device. UN3480: batteries on their own, which includes power banks.
+        hazmat: [{ aspect: 'united_nations_regulatory_id', value: o.battery === 'bank' ? 'UN3480' : 'UN3481', ...m }],
+      }),
     } },
   });
   if (r.issues?.length) logger.info({ asin: o.asin, productType: o.productType, issues: r.issues.slice(0, 10).map((i: any) => ({ code: i.code, message: i.message, severity: i.severity, names: i.attributeNames })) }, 'Amazon: notes on the offer');
+  const wrong = (r.issues ?? []).filter((i: any) => i.severity === 'ERROR').flatMap((i: any) => i.attributeNames ?? []);
+  if (preview && wrong.length) void logExpected(o.productType || 'PRODUCT', wrong);
   return { status: String(r.status ?? ''), problems: (r.issues ?? []).filter((i: any) => i.severity === 'ERROR').map((i: any) => String(i.message ?? '')) };
 }
 
