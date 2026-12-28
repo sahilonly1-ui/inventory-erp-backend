@@ -20,7 +20,6 @@ export async function readPrices(ids?: string[]): Promise<void> {
   busy = true;
   try {
     const items = await q(`SELECT id, "productId" FROM price_watch_items WHERE active AND NOT dismissed ${ids ? 'AND id = ANY($1::text[])' : ''} ORDER BY priority DESC, name`, ...(ids ? [ids] : []));
-    if (!items.length) return;
     const all = items.map(i => i.id);
     const [rejected, links, pages] = await Promise.all([
       q(`SELECT "itemId", url FROM price_watch_rejected WHERE store='amazon' AND "itemId" = ANY($1::text[])`, all),
@@ -40,7 +39,9 @@ export async function readPrices(ids?: string[]): Promise<void> {
       const ok = list.filter(a => !bad.has(a));
       if (ok.length) want.set(i.id, ok.slice(0, 8));
     }
-    const asins = [...new Set([...want.values()].flat())];
+    // Pages we could list on are priced too: the price is shown when a new listing is reviewed.
+    const extra = ids ? [] : (await q(`SELECT DISTINCT asin FROM amazon_pages WHERE asin IS NOT NULL AND verdict='same' AND permission='ok' AND "foundBy"<>'listing'`)).map(r => r.asin as string);
+    const asins = [...new Set([...[...want.values()].flat(), ...extra])];
     const prices = new Map<string, amz.MarketPrice>();
     let saved = 0;
     const left = new Map([...want].map(([id, list]) => [id, new Set(list)]));

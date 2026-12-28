@@ -258,7 +258,7 @@ async function logExpected(productType: string, names: string[]) {
     const link = new URL(String(d.schema?.link?.resource ?? ''));
     if (link.protocol !== 'https:' || !/(^|\.)amazonaws\.com$/.test(link.hostname)) return;
     const s: any = await (await fetch(link, { signal: AbortSignal.timeout(20_000) })).json();
-    for (const n of [...new Set(names)].slice(0, 6)) logger.info({ productType, name: n, expected: JSON.stringify(s.properties?.[n] ?? null).slice(0, 6000) }, 'Amazon: what this field expects');
+    for (const n of [...new Set(names)].slice(0, 6)) logger.info({ productType, name: n, expected: JSON.stringify(s.properties?.[n] ?? null).slice(0, 700) }, 'Amazon: what this field expects');
   } catch (e: any) { logger.warn({ err: e?.message }, 'Amazon: could not read the field description'); }
 }
 

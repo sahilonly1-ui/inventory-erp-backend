@@ -74,6 +74,7 @@ async function run(due: any[], rows: Map<string, any>, age: (t: any) => number) 
   const last = { at: new Date().toISOString(), checked: due.length - failed, failed, opened: opened.slice(0, 50) };
   await setMeta('pagesInfo', last);
   logger.info(last, 'Amazon: product pages checked');
+  if (due.length > 20) import('./prices.service').then(m => m.readPrices()).catch(() => undefined);
 }
 
 /** The answer per brand, from the answers for its products in stock. A brand set by hand without any product answer stays. */
@@ -94,7 +95,8 @@ export async function brandAnswers(brands: string[]) {
 export async function tick() {
   if (!connected() || job) return;
   const info = await getMeta('listingsInfo');
-  const old = !info?.at || Date.now() - new Date(info.at).getTime() > 22 * 3600_000;
+  // Listings read before photos and FNSKU were kept are read once more straight away.
+  const old = !info?.at || Date.now() - new Date(info.at).getTime() > 22 * 3600_000 || !(await q(`SELECT 1 AS y FROM amazon_listings WHERE image IS NOT NULL OR fnsku IS NOT NULL LIMIT 1`)).length;
   if (old) {
     const tried = await getMeta('listingsTriedAt');
     if (!tried || Date.now() - new Date(tried).getTime() > 3 * 3600_000) { await setMeta('listingsTriedAt', new Date().toISOString()); await svc.refreshListings(); return; }
