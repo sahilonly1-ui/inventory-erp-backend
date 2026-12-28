@@ -13,7 +13,7 @@ router.use(authenticate);
 
 // Custom IMEI type report (Open Box, Demo, Second IMEI, Swiped/Unswiped)
 router.post('/imei_filtered', authorize(PERMISSIONS.REPORTS_EXPORT), asyncHandler(async (req, res) => {
-  const { imeiType, swiped, activated, status, search, brand } = req.body;
+  const { imeiType, swiped, activated, status, search, brand, categoryId } = req.body;
   // Built as a list of AND-ed conditions rather than assigning where.OR/where.AND
   // directly in several places — this endpoint can receive imeiType, status and
   // search together (the IMEI Tracker's own Download XLSX sends all three at
@@ -52,6 +52,7 @@ router.post('/imei_filtered', authorize(PERMISSIONS.REPORTS_EXPORT), asyncHandle
   if (activated === 'true') conditions.push({ activated: true });
   if (activated === 'false') conditions.push({ activated: false });
   if (brand) conditions.push({ product: { brand: { equals: brand, mode: 'insensitive' } } });
+  if (categoryId) conditions.push({ product: { categoryId: String(categoryId) } });
   if (search) {
     const words = search.trim().split(/\s+/).filter(Boolean);
     const wordCondition = (w: string) => ({ OR: [

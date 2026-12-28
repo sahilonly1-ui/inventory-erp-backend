@@ -718,6 +718,16 @@ export const productService = {
     });
   },
 
+  // Which brands have products in which categories — lets the Brand and Category filters
+  // offer only each other's related entries.
+  brandCategoryPairs() {
+    return prisma.product.findMany({
+      where: { isDeleted: false },
+      select: { brand: true, categoryId: true },
+      distinct: ['brand', 'categoryId'],
+    });
+  },
+
   // Deduplicate PRODUCTS by EAN — merges leftover duplicate rows (e.g. from
   // earlier bugs where the same EAN ended up as 2+ rows, including soft-deleted
   // "ghosts"). Keeps the most-recently-updated ACTIVE row per EAN; soft-deletes

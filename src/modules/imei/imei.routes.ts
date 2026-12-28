@@ -801,6 +801,17 @@ router.get('/brands', authorize(PERMISSIONS.IMEI_READ), asyncHandler(async (_req
   ok(res, brands);
 }));
 
+// Brand ↔ category pairs that have units in the tracker, so its Brand and Category
+// filters offer only each other's related entries. Before '/:imei' as above.
+router.get('/brand-categories', authorize(PERMISSIONS.IMEI_READ), asyncHandler(async (_req, res) => {
+  const rows = await prisma.product.findMany({
+    where: { imeiUnits: { some: { isDeleted: false } } },
+    select: { brand: true, categoryId: true },
+    distinct: ['brand', 'categoryId'],
+  });
+  ok(res, rows);
+}));
+
 router.get('/:imei', authorize(PERMISSIONS.IMEI_READ), validate(imeiParamSchema, 'params'), imeiController.lookup);
 
 export default router;

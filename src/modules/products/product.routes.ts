@@ -49,6 +49,9 @@ router.post('/categories/merge', authorize(PERMISSIONS.CATEGORIES_MANAGE), async
 router.post('/categories/dedup', authorize(PERMISSIONS.CATEGORIES_MANAGE), asyncHandler(async (_r, res) => ok(res, await productService.deduplicateCategories())));
 router.delete('/categories/:id',   authorize(PERMISSIONS.CATEGORIES_MANAGE), asyncHandler(async (req, res) => { await productService.deleteCategory(req.params.id, actor(req)); ok(res, { message: 'Deleted' }); }));
 
+// Brand ↔ category pairs in use, for the linked filters (must be before /:id)
+router.get('/brand-categories', authorize(PERMISSIONS.PRODUCTS_READ), asyncHandler(async (_r, res) => ok(res, await productService.brandCategoryPairs())));
+
 // ── SAVED VIEWS (must be before /:id) ────────────────────────────────────
 router.get(   '/views',      authorize(PERMISSIONS.PRODUCTS_READ),   asyncHandler(async (req, res) => ok(res, await productService.listSavedViews(req.user!.id))));
 router.post(  '/views',      authorize(PERMISSIONS.PRODUCTS_READ),   validate(savedViewSchema), asyncHandler(async (req, res) => ok(res, await productService.createSavedView(req.user!.id, req.body), 201)));
