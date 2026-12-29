@@ -22,7 +22,7 @@ const run = async () => { for (;;) { const u = urls[i++]; if (!u) return;
   const p = decode(t);
   const row = (t.match(/>Product code<\/span><span[^>]*>([^<]*)/i) || [])[1] || null;
   const desc = [...new Set([...strip(t.replace(/<script[\s\S]*?<\/script>/g, ' ')).matchAll(/(?:product|model)\s*(?:code|no|number)?\.?\s*:?\s*((?:POR[- ]?\d{3,5}[^:]{0,25}?)+)/gi)].map(m => m[1].slice(0, 200)))].slice(0, 4);
-  const o = ld?.offers; const vs = (p?.variants || []).map(v => { const c = { ...v }; for (const k of ['image', 'images', 'product', 'gallery', 'src', 'media']) delete c[k]; return c; });
+  const o = ld?.offers; const vs = (Array.isArray(p?.variants) ? p.variants : p?.variants?.nodes || []).map(v => { const c = { ...v }; for (const k of ['image', 'images', 'product', 'gallery', 'src', 'media']) delete c[k]; return c; });
   console.log('PROBE ' + JSON.stringify({ u, url, title: ld?.name || p?.title, type: p?.productType || null, eyebrow: p?.eyebrow || null, sub: p?.subtitle || null, row, desc, price: Array.isArray(o) ? o.map(x => x.price) : (o?.price ?? o?.lowPrice), avail: Array.isArray(o) ? null : o?.availability, vs }).slice(0, 7000));
   await sleep(300); } };
 await Promise.all([run(), run(), run()]); console.log('DONE');
