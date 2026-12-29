@@ -1,7 +1,7 @@
 import { prisma } from '../../config/prisma';
 import { logger } from '../../config/logger';
 import { BadRequestError, NotFoundError } from '../../common/errors';
-import { current as currentBankOffers, offersFor, type BankOffer } from './amazonOffers';
+import { current as currentBankOffers, waiting as waitingBankOffers, offersFor, type BankOffer } from './amazonOffers';
 import { STORES, STORE_KEYS, storePaused, amazonFromApi, StoreKey, storeDef, officialDomains, normaliseStoreUrl, normaliseAdminUrl, searchUrl, resolveLink, isShortLink, storeOfUrl, urlIdentity, soldVia } from './stores';
 import { sellableStockSql } from '../../common/sellableStock';
 import { notListedRetryHours, leadingNotListed } from './notListed';
@@ -731,15 +731,16 @@ export async function runStatus() {
  * schedule). Optional: needs GITHUB_DISPATCH_TOKEN on Render — a fine-grained
  * token with "Actions: read and write" on the backend repo. Never throws.
  */
-export async function dispatchScraper(queuedOnly: boolean): Promise<boolean> {
+export const dispatchScraper = (queuedOnly: boolean) => dispatchWorkflow('price-scraper.yml', { queued_only: queuedOnly ? '1' : '0' });
+export async function dispatchWorkflow(file: string, inputs: Record<string, string> = {}): Promise<boolean> {
   const token = process.env.GITHUB_DISPATCH_TOKEN;
   if (!token) return false;
   const repo = process.env.GITHUB_SCRAPER_REPO || 'sahilonly1-ui/inventory-erp-backend';
   try {
-    const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/price-scraper.yml/dispatches`, {
+    const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${file}/dispatches`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'itecharena-erp' },
-      body: JSON.stringify({ ref: 'main', inputs: { queued_only: queuedOnly ? '1' : '0' } }),
+      body: JSON.stringify({ ref: 'main', inputs }),
     });
     if (!r.ok) logger.warn({ status: r.status, body: (await r.text()).slice(0, 200) }, 'price-watch: scraper dispatch failed');
     runCache = null;
@@ -859,7 +860,7 @@ export function bestOfferOf<T extends { offerType?: string | null; mode?: string
 export function bankPart(price: number | null, all: BankOffer[], item: { id: string; brand?: string | null; category?: string | null }) {
   const offers = !price ? [] : offersFor(all, item).map(o => {
     const c: AgentOffer = { bank: o.bank, cardType: o.cardType, offerType: o.offerType, mode: o.mode, amount: o.amount, percent: o.percent, maxDiscount: o.maxDiscount, minTxn: o.minTxn, summary: o.summary };
-    const value = offerValue(c, price);
+    const value = offerValue(c, price) + Math.max(0, ...(o.tiers ?? []).filter(t => price >= t.min).map(t => t.off));
     return { ...c, endsOn: o.endsOn, value: value > price * 0.5 ? 0 : value };
   });
   const best = bestOfferOf(offers);
@@ -1080,8 +1081,8 @@ export async function status() {
       ${localWorkerOnline() ? 'true' : 'false'} AS "localOnline",
       ${localSeen ? `'${new Date(localSeen).toISOString()}'` : 'NULL'} AS "localSeen",
       (SELECT COUNT(*)::int FROM price_watch_items WHERE requested AND active AND NOT dismissed) AS requested`);
-  const [brands, cats] = await Promise.all([notWatchedCached(), notWatchedCatCached()]);
-  return { ...r, notWatchedBrands: brands, notWatchedCategories: cats };
+  const [brands, cats, offersToOk] = await Promise.all([notWatchedCached(), notWatchedCatCached(), waitingBankOffers().catch(() => 0)]);
+  return { ...r, offersToOk, notWatchedBrands: brands, notWatchedCategories: cats };
 }
 
 // ── Housekeeping (sync with stock, prune old snapshots) ─────────────────────

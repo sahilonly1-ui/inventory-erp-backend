@@ -167,6 +167,7 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
   for (let i = 0; i < 400 && !(await db(`SELECT 1 FROM price_snapshots WHERE "itemId"='W2'`)).rows.length; i++) await new Promise(r => setTimeout(r, 100));
   check('and Market Prices gets its Amazon price from the API', (await db(`SELECT price::float, method FROM price_snapshots WHERE "itemId"='W2' ORDER BY "fetchedAt" DESC LIMIT 1`)).rows, [{ price: 3499, method: 'amazon-api' }]);
   // Every run looks again for a page that is still missing.
+  await db(`DELETE FROM price_watch_rejected`); await db(`DELETE FROM amazon_bank_offers`); await db(`DELETE FROM price_watch_settings WHERE key LIKE 'bankOffer%'`);
   await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('JBLLATE','6925281999987','JBLLATE','JBL Clip 5 Portable Speaker (Red)','JBL',2500,4999)`);
   await db(`INSERT INTO price_watch_items (id, "productId", name, brand) VALUES ('W3','JBLLATE','JBL Clip 5','JBL')`);
   await pages.searchMissing({ ids: ['W3'] });
@@ -200,6 +201,36 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
   await bank.save({ ...read[0], startsOn: dayFrom(1), endsOn: dayFrom(3) }, 'u', sbi);
   check('not before its first day', (await amazonOf('W2'))[3], 1);
   check('ended ones stay in the list for renewal', (await bank.list()).length, 2);
+
+  // Offers read from bank websites: complete ones are used at once, others wait for one OK.
+  await db(`DELETE FROM amazon_bank_offers`);
+  const web = (o: any) => ({ bank: 'SBI Card', cardType: 'Credit Card', offerType: 'instant_discount', mode: 'EMI', percent: 10, amount: null, maxDiscount: 300, minTxn: 3000, tiers: [{ min: 3400, off: 50 }, { min: 9000, off: 500 }], startsOn: null, endsOn: dayFrom(1), url: 'https://www.sbicard.com/x', ask: null, summary: 's', ...o });
+  const kotak = web({ bank: 'Kotak', percent: 7.5, maxDiscount: null, tiers: [], ask: 'the page does not say the most it gives' });
+  const third = web({ bank: 'HDFC Bank', percent: null, maxDiscount: null, minTxn: null, tiers: [{ min: 1000, off: 100 }], ask: 'from SaveMoneyIndia' });
+  const feed = (o: any = {}) => [{ name: 'SaveMoneyIndia', ok: true, offers: [third, web({ percent: 9, ask: 'x' })] }, { name: 'SBI Card', ok: true, offers: [web(o)] }, { name: 'Kotak', ok: true, offers: [kotak] }, { name: 'RBL Bank', ok: false, error: 'the page answered 503', offers: [] }];
+  check('read from the web: SBI from the bank itself only', await bank.ingest(feed()), { added: 3, renewed: 0, skipped: 0 });
+  check('complete one used at once, with its extra amount', await amazonOf('W2'), [3499, 3149, '₹350 off · SBI Card · Credit Card · EMI', 1]);
+  const all = async () => Object.fromEntries((await bank.list()).map((o: any) => [o.bank, o]));
+  check('the others wait', [(await all())['Kotak'].status, (await all())['HDFC Bank'].status, (await pw.status()).offersToOk], ['wait', 'wait', 2]);
+  await bank.answer((await all())['HDFC Bank'].id, false); await bank.answer((await all())['Kotak'].id, true);
+  check('OK given: used', (await amazonOf('W2'))[3], 2);
+  await db(`UPDATE amazon_bank_offers SET "endsOn"=CURRENT_DATE - 2`);
+  check('month over: none', (await amazonOf('W2'))[3], 0);
+  check('same terms again next month: no question asked again', [await bank.ingest(feed()), (await all())['Kotak'].status, (await all())['HDFC Bank'] ?? null, (await amazonOf('W2'))[3]], [{ added: 0, renewed: 3, skipped: 0 }, 'on', null, 2]);
+  await bank.ingest(feed({ maxDiscount: 100 }));
+  check('terms changed on the bank page: the old one ends', await amazonOf('W2'), [3499, 3237, '₹262 off · Kotak · Credit Card · EMI', 2]);
+  await bank.ingest([{ name: 'SBI Card', ok: false, error: 'x', offers: [] }, { name: 'Kotak', ok: true, offers: [web({ percent: 90 })] }]);
+  check('a page not read or misread changes nothing', (await amazonOf('W2'))[3], 2);
+  await bank.remove((await all())['Kotak'].id); await bank.ingest(feed());
+  check('deleted: does not come back', (await all())['Kotak'] ?? null, null);
+  await db(`DELETE FROM amazon_bank_offers`);
+  const list3 = [{ name: 'SaveMoneyIndia', ok: true, offers: [{ ...third, third: true }, web({ bank: 'HSBC', ask: 'certain cards', third: false })] }];
+  await bank.ingest(list3);
+  check('deals site: asked first', [(await all())['HDFC Bank'].status, (await all())['HSBC'].status], ['wait', 'wait']);
+  await bank.trust(true);
+  check('trusted: used, but not the one for certain cards', [(await all())['HDFC Bank'].status, (await all())['HSBC'].status], ['on', 'wait']);
+  await bank.ingest([{ ...list3[0], offers: [{ ...third, third: true, tiers: [{ min: 1000, off: 120 }] }] }]);
+  check('and new ones at once', await amazonOf('W2'), [3499, 3379, '₹120 off · HDFC Bank · Credit Card · EMI', 1]);
   process.env.AMAZON_ALLOW_LIVE = 'listings';
   check('"listings" opens listings, not shipments', [(await svc.status()).listingAllowed, (await svc.status()).liveAllowed], [true, false]);
   process.env.AMAZON_ALLOW_LIVE = 'yes';

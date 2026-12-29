@@ -59,6 +59,9 @@ router.post('/bot/results/:itemId', botAuth, asyncHandler(async (req, res) => {
   import('../shopify/sync.service').then(m => m.recheckItem(req.params.itemId)).catch(() => {});
 }));
 
+// Bank offers on Amazon, read from the banks' own websites (scraper/banks.mjs).
+router.post('/bot/bank-offers', botAuth, asyncHandler(async (req, res) => { const r = await bank.ingest(req.body?.sources); svc.forgetList(); ok(res, r); }));
+
 // Price sheets for products that are not in the ERP: Amazon's own search and prices, read-only,
 // through Amazon's API (its website is never read). Nothing is saved and nothing changes on Amazon.
 router.post('/bot/amazon/search', botAuth, asyncHandler(async (req, res) => {
@@ -117,8 +120,11 @@ router.put('/settings', asyncHandler(async (req, res) => {
   ok(res, saved);
 }));
 
-// Bank offers on Amazon: pasted by the admin, worked out on every Amazon price until their last day.
-router.get('/amazon-offers', asyncHandler(async (_req, res) => ok(res, { today: bank.today(), offers: await bank.list() })));
+// Bank offers on Amazon: read from bank websites or pasted by the admin, worked out on every Amazon price until their last day.
+router.get('/amazon-offers', asyncHandler(async (_req, res) => ok(res, { today: bank.today(), offers: await bank.list(), run: await bank.lastRun(), trust: await bank.trusts() })));
+router.post('/amazon-offers/check', asyncHandler(async (_req, res) => ok(res, { started: await svc.dispatchWorkflow('bank-offers.yml') })));
+router.post('/amazon-offers/trust', asyncHandler(async (req, res) => ok(res, await bank.trust(!!req.body?.on))));
+router.post('/amazon-offers/:id/answer', asyncHandler(async (req, res) => ok(res, await bank.answer(req.params.id, !!req.body?.use))));
 router.post('/amazon-offers/read', asyncHandler(async (req, res) => ok(res, await bank.read(req.body?.text))));
 router.post('/amazon-offers', asyncHandler(async (req: any, res) => ok(res, await bank.save(req.body, req.user?.id ?? null), 201)));
 router.put('/amazon-offers/:id', asyncHandler(async (req: any, res) => ok(res, await bank.save(req.body, req.user?.id ?? null, req.params.id))));

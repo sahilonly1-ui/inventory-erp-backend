@@ -979,6 +979,16 @@ CREATE TABLE IF NOT EXISTS amazon_bank_offers (
   "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
   "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Offers read from bank websites: source, terms key (same terms = same offer, also next month), on / wait (for the admin) / no
+ALTER TABLE amazon_bank_offers ADD COLUMN IF NOT EXISTS tiers JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE amazon_bank_offers ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'on';
+ALTER TABLE amazon_bank_offers ADD COLUMN IF NOT EXISTS ask TEXT;
+ALTER TABLE amazon_bank_offers ADD COLUMN IF NOT EXISTS source TEXT;
+ALTER TABLE amazon_bank_offers ADD COLUMN IF NOT EXISTS "sourceUrl" TEXT;
+ALTER TABLE amazon_bank_offers ADD COLUMN IF NOT EXISTS "termsKey" TEXT;
+ALTER TABLE amazon_bank_offers ADD COLUMN IF NOT EXISTS "seenAt" TIMESTAMPTZ;
+ALTER TABLE amazon_bank_offers ADD COLUMN IF NOT EXISTS third BOOLEAN NOT NULL DEFAULT false;
+CREATE UNIQUE INDEX IF NOT EXISTS amazon_bank_offers_terms ON amazon_bank_offers ("termsKey");
 -- What an Amazon page sells for now, from Amazon's pricing API
 CREATE TABLE IF NOT EXISTS amazon_prices (
   asin TEXT PRIMARY KEY,

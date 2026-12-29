@@ -1,0 +1,35 @@
+name: Bank offers
+
+# Bank and card offers on Amazon, read from the banks' own offer pages (not from Amazon) and
+# posted to the ERP (Market Prices → Amazon offers). IST 6:20, 10:20, 14:20, 20:20, or from the ERP.
+on:
+  schedule:
+    - cron: '50 0,4,8,14 * * *'
+  workflow_dispatch: {}
+
+concurrency:
+  group: bank-offers
+  cancel-in-progress: false
+
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: scraper
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scraper
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-audit --no-fund --prefer-offline
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      - run: node bankOffers.test.mjs
+      - run: node banks.mjs
+        env:
+          AGENT_KEY: ${{ secrets.PRICE_AGENT_KEY }}
+          CHANNEL: chrome
