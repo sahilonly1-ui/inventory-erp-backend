@@ -197,14 +197,14 @@ export async function fbaStock(): Promise<Map<string, { available: number; inbou
   return out;
 }
 
-export interface CatalogueItem { asin: string; name: string; brand: string | null; ean: string | null; eans: string[]; image: string | null; productType: string | null }
+export interface CatalogueItem { asin: string; name: string; brand: string | null; ean: string | null; eans: string[]; image: string | null; productType: string | null; modelNo: string | null }
 /** Amazon's own search, in the order Amazon returns it. */
 export async function searchCatalogue(q: { ean?: string; keywords?: string }): Promise<CatalogueItem[]> { return (await cataloguePage(q)).items; }
 /** One page of results; `next` gives the following page. */
-export async function cataloguePage(q: { ean?: string; keywords?: string; token?: string }): Promise<{ items: CatalogueItem[]; next: string | null }> {
+export async function cataloguePage(q: { ean?: string; keywords?: string; token?: string; brand?: string }): Promise<{ items: CatalogueItem[]; next: string | null }> {
   needProduction();
   const r = await call({ op: 'catalogue', perSecond: 1.5, path: '/catalog/2022-04-01/items', query: {
-    ...(q.ean ? { identifiersType: 'EAN', identifiers: q.ean } : { keywords: String(q.keywords ?? '').replace(/,/g, ' ').trim() }),
+    ...(q.ean ? { identifiersType: 'EAN', identifiers: q.ean } : { keywords: String(q.keywords ?? '').replace(/,/g, ' ').trim(), brandNames: q.brand ? q.brand.replace(/,/g, ' ').trim() : undefined }),
     marketplaceIds: MARKETPLACE_ID, includedData: ['summaries', 'identifiers', 'images', 'productTypes'], pageSize: '20', pageToken: q.token } });
   const here = (a: any[] | undefined) => (a ?? []).find((v: any) => v.marketplaceId === MARKETPLACE_ID);
   const items = (r.items ?? []).filter((it: any) => here(it.summaries)?.itemClassification !== 'VARIATION_PARENT').map((it: any) => {
@@ -212,7 +212,7 @@ export async function cataloguePage(q: { ean?: string; keywords?: string; token?
     const eans = (here(it.identifiers)?.identifiers ?? []).filter((v: any) => ['EAN', 'UPC', 'GTIN'].includes(v.identifierType)).map((v: any) => String(v.identifier));
     const im = here(it.images)?.images ?? [];
     const main = im.filter((x: any) => x.variant === 'MAIN').sort((a: any, b: any) => Math.abs((a.height ?? 0) - 160) - Math.abs((b.height ?? 0) - 160))[0];
-    return { asin: it.asin, name: s?.itemName ?? it.asin, brand: s?.brand ?? null, ean: eans[0] ?? null, eans, image: main?.link ?? null, productType: here(it.productTypes)?.productType ?? null };
+    return { asin: it.asin, name: s?.itemName ?? it.asin, brand: s?.brand ?? null, ean: eans[0] ?? null, eans, image: main?.link ?? null, productType: here(it.productTypes)?.productType ?? null, modelNo: s?.modelNumber ?? s?.partNumber ?? null };
   });
   return { items, next: r.pagination?.nextToken ?? null };
 }

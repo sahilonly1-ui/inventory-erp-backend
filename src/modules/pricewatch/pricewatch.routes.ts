@@ -16,7 +16,7 @@ router.use((req, res, next) => { if (!['GET', 'HEAD', 'OPTIONS'].includes(req.me
 // ── Scraper bot (GitHub Actions / showroom PC) ─────────────────────────────
 // Authenticated by a shared secret instead of a user login: the PRICE_AGENT_KEY
 // env var on Render, sent as the x-agent-key header. It can only read the job
-// list and post price results — nothing else in the ERP.
+// list, post price results and look up Amazon prices — nothing else in the ERP.
 const botAuth = (req: Request, _res: Response, next: NextFunction) => {
   const key = process.env.PRICE_AGENT_KEY || '';
   const got = String(req.headers['x-agent-key'] ?? '');
@@ -56,6 +56,22 @@ router.post('/bot/results/:itemId', botAuth, asyncHandler(async (req, res) => {
   ok(res, await svc.agentSubmit(req.params.itemId, req.body?.results, req.query.worker === 'local' ? 'showroom-pc' : 'scraper'));
   // a fresh price for something waiting on Price approvals: check it again (in the background)
   import('../shopify/sync.service').then(m => m.recheckItem(req.params.itemId)).catch(() => {});
+}));
+
+// Price sheets for products that are not in the ERP: Amazon's own search and prices, read-only,
+// through Amazon's API (its website is never read). Nothing is saved and nothing changes on Amazon.
+router.post('/bot/amazon/search', botAuth, asyncHandler(async (req, res) => {
+  const keywords = String(req.body?.keywords ?? '').trim().slice(0, 200);
+  if (!keywords) throw new BadRequestError('keywords missing');
+  const amz = await import('../amazon/client');
+  const r = await amz.cataloguePage({ keywords, brand: req.body?.brand ? String(req.body.brand).slice(0, 80) : undefined, token: req.body?.token ? String(req.body.token) : undefined });
+  ok(res, { items: r.items.map(({ asin, name, brand, eans, modelNo }) => ({ asin, name, brand, eans, modelNo })), next: r.next });
+}));
+router.post('/bot/amazon/prices', botAuth, asyncHandler(async (req, res) => {
+  const asins = [...new Set((Array.isArray(req.body?.asins) ? req.body.asins : []).map(String))].filter((a): a is string => /^[A-Z0-9]{10}$/.test(a as string)).slice(0, 20);
+  if (!asins.length) throw new BadRequestError('asins missing');
+  const amz = await import('../amazon/client');
+  ok(res, Object.fromEntries(await amz.marketPrices(asins)));
 }));
 
 // Signed-in administrators only (the wildcard permission). Market pricing is
