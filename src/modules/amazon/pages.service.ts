@@ -108,6 +108,52 @@ export async function brandAnswers(brands: string[]) {
   }
 }
 
+// ── Market Prices products not in stock ────────────────────────────────────
+/**
+ * Market Prices follows products that are not in stock too, but the daily check above looks only at
+ * stock. These get their Amazon page the same way (Amazon's API: EAN first, then name, same
+ * matching rules), so Amazon's price for them also comes from the API — no Amazon.in pages are opened.
+ * A page found is kept; one not found is searched again after a week. Up to `max` per run.
+ */
+let watchBusy = false;
+export async function checkWatched(max = 40): Promise<{ checked: number; found: number }> {
+  if (!connected() || job || watchBusy) return { checked: 0, found: 0 };
+  watchBusy = true;
+  let checked = 0, found = 0, failed = 0;
+  try {
+    const due = await q(`
+      SELECT DISTINCT p.id AS "productId", p.model FROM products p
+      JOIN (SELECT g."productId" FROM price_watch_group_products g JOIN price_watch_items i ON i.id=g."itemId" WHERE i.active AND NOT i.dismissed
+            UNION SELECT i."productId" FROM price_watch_items i WHERE i."productId" IS NOT NULL AND i.active AND NOT i.dismissed) w ON w."productId"=p.id
+      LEFT JOIN amazon_pages a ON a."productId"=p.id
+      WHERE p."isDeleted"=false
+        AND (a."productId" IS NULL OR (a.asin IS NULL AND (a."searchedAt" IS NULL OR a."searchedAt" < now() - interval '7 days')))
+      ORDER BY p.model LIMIT $1`, max);
+    for (const p of due) {
+      try {
+        const f = await svc.findPages(p.productId, { noPermission: true });
+        const r = f.results.find(r => r.verdict === 'same') ?? f.results.find(r => r.verdict === 'maybe');
+        await x(`INSERT INTO amazon_pages ("productId", asin, name, image, "productType", "foundBy", "position", verdict, note, "searchedAt", "checkedAt")
+                 VALUES ($1,$2,$3,$4,$5,$6,$7::int,$8,$9, now(), now())
+                 ON CONFLICT ("productId") DO UPDATE SET asin=EXCLUDED.asin, name=EXCLUDED.name, image=EXCLUDED.image, "productType"=EXCLUDED."productType", "foundBy"=EXCLUDED."foundBy",
+                   "position"=EXCLUDED."position", verdict=EXCLUDED.verdict, note=EXCLUDED.note, "searchedAt"=now(), "checkedAt"=now()
+                 WHERE amazon_pages.asin IS NULL`,
+          p.productId, r?.asin ?? null, r?.name ?? null, r?.image ?? null, r?.productType ?? null, r ? (r.barcode ? 'ean' : 'name') : null, r?.position ?? null, r?.verdict ?? null, r?.note ?? null);
+        checked++; if (r?.verdict === 'same') found++;
+      } catch (e: any) {
+        failed++;
+        logger.warn({ err: e?.message, product: p.model }, 'Amazon: Market Prices page search failed');
+        if (failed >= 5 && failed > checked) break;   // Amazon not answering: next run goes on
+      }
+    }
+    if (checked) {
+      logger.info({ checked, found, failed }, 'Amazon: pages found for Market Prices products not in stock');
+      if (found) import('./prices.service').then(m => m.readPrices()).catch(() => undefined);
+    }
+    return { checked, found };
+  } finally { watchBusy = false; }
+}
+
 let told = false;
 /** Every 15 minutes: read the listings once a day, then check what has not been checked today. A restart just carries on. */
 export async function tick() {
@@ -122,4 +168,7 @@ export async function tick() {
   if (svc.isRefreshing()) return;
   if (!told) { told = true; import('./prices.service').then(m => m.priceHealth()).catch(() => undefined); }
   await checkPages();
+  // After the stock check: Market Prices products not in stock, a few at a time.
+  while (job) await new Promise(r => setTimeout(r, 5000));
+  await checkWatched();
 }

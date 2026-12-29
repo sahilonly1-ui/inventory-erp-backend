@@ -150,6 +150,22 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
   const snap = (await db(`SELECT price::float, status, "inStock", method FROM price_snapshots WHERE "itemId"='W1'`)).rows;
   check('Market Prices gets the price from the API', snap, [{ price: 799, status: 'ok', inStock: true, method: 'amazon-api' }]);
   check('and the product shows it', (await st('SONY')).page.price, 799);
+  // A Market Prices product that is NOT in stock gets its Amazon page from the API too.
+  await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('JBLOUT','6925281999994','JBLOUT','JBL Go 4 Portable Speaker (Blue)','JBL',2500,3999)`);
+  await db(`INSERT INTO price_watch_items (id, "productId", name, brand) VALUES ('W2','JBLOUT','JBL Go 4','JBL')`);
+  F.catalogue.push({ asin: 'B0JBLGO4BL', name: 'JBL Go 4 Portable Bluetooth Speaker (Blue)', ean: '6925281999994' });
+  F.prices.B0JBLGO4BL = 3499;
+  calls.length = 0;
+  const cw = await pages.checkWatched();
+  const jblPage = (await db(`SELECT asin, verdict, "foundBy", permission FROM amazon_pages WHERE "productId"='JBLOUT'`)).rows[0];
+  check('not-in-stock Market Prices product: page found by EAN through the API, no selling permission asked', [cw.found >= 1, jblPage, calls.some(c => c.path.endsWith('/restrictions'))],
+    [true, { asin: 'B0JBLGO4BL', verdict: 'same', foundBy: 'ean', permission: null }, false]);
+  calls.length = 0;
+  check('searched once: not searched again while the page is known', [(await pages.checkWatched()).checked, calls.filter(c => c.path.startsWith('/catalog')).length], [0, 0]);
+  await pr.readPrices(['W2']);
+  // (a read started by the page search may still be running: this one waits for it — Amazon's rate limit makes that a few seconds)
+  for (let i = 0; i < 400 && !(await db(`SELECT 1 FROM price_snapshots WHERE "itemId"='W2'`)).rows.length; i++) await new Promise(r => setTimeout(r, 100));
+  check('and Market Prices gets its Amazon price from the API', (await db(`SELECT price::float, method FROM price_snapshots WHERE "itemId"='W2' ORDER BY "fetchedAt" DESC LIMIT 1`)).rows, [{ price: 3499, method: 'amazon-api' }]);
   process.env.AMAZON_ALLOW_LIVE = 'listings';
   check('"listings" opens listings, not shipments', [(await svc.status()).listingAllowed, (await svc.status()).liveAllowed], [true, false]);
   process.env.AMAZON_ALLOW_LIVE = 'yes';

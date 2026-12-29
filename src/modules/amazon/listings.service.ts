@@ -207,7 +207,7 @@ const shortText = (model: string, brand: string) => searchText(model.replace(/\(
  * Amazon's pages for a product. by = "ean": the barcode only, "name": the words only. Without it the
  * barcode is tried first, and the name only when the barcode finds no page that fits.
  */
-export async function findPages(productId: string, o: { words?: string; by?: 'ean' | 'name'; token?: string } = {}) {
+export async function findPages(productId: string, o: { words?: string; by?: 'ean' | 'name'; token?: string; noPermission?: boolean } = {}) {
   const [p] = await q(`SELECT * FROM (${productsSql}) t WHERE t.id=$1`, productId);
   if (!p) throw new Error('ERP product not found');
   const typed = String(o.words ?? '').trim();
@@ -235,7 +235,8 @@ export async function findPages(productId: string, o: { words?: string; by?: 'ea
     return { asin: c.asin, name: c.name, brand: c.brand, image: c.image, productType: c.productType, position: byName.includes(c) && !o.token ? i + 1 : null, barcode: eanAsins.has(c.asin), memory: memLabel(c.name), colour: baseColours(c.name)[0] ?? null,
       verdict: v.verdict, note: v.problem, permission: null as amz.Permission | null };
   });
-  for (const r of rows.filter(r => r.verdict !== 'no').slice(0, 6)) r.permission = await amz.permission(r.asin).catch(() => null);
+  // Whether we may sell there matters only for listing; Market Prices only needs the page (noPermission).
+  if (!o.noPermission) for (const r of rows.filter(r => r.verdict !== 'no').slice(0, 6)) r.permission = await amz.permission(r.asin).catch(() => null);
   const good = rows.filter(r => r.verdict === 'same' && r.permission?.status === 'ok');
   const best = good.find(r => r.barcode) ?? good[0] ?? null;
   // Same product first, then the ones to check, the rest last. Within a group the barcode, then Amazon's order.
