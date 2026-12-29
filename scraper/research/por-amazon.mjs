@@ -14,6 +14,6 @@ if (a[0] === 'search') {
     try { const r = await post('search', { keywords: q, brand: 'Portronics' }); const items = r.items; console.log('PROBE ' + JSON.stringify({ q, ids: items.map(i => i.asin), items: items.filter(i => !seen.has(i.asin)).map(i => (seen.add(i.asin), { ...i, name: i.name.slice(0, 260) })) })); bad = 0; }
     catch (e) { console.log('PROBE ' + JSON.stringify({ q, err: e.message })); if (++bad > 4) break; }
   }
-} else for (let i = 0; i < a.length; i += 20) {
+} else { if (a[0] === 'prices') a.splice(0, 9, ...JSON.parse(fs.readFileSync(new URL('./por-asins.json', import.meta.url)))); for (let i = 0; i < a.length; i += 20) {
   try { console.log('PRICE ' + JSON.stringify(await post('prices', { asins: a.slice(i, i + 20) }))); } catch (e) { console.log('PRICEERR ' + JSON.stringify({ from: i, err: e.message })); }
-}
+}}
