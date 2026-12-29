@@ -1,7 +1,7 @@
 // Read-only: every product page in Portronics' own sitemap (allowed by its robots.txt).
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const get = async u => { for (let k = 0; k < 3; k++) { try { const r = await fetch(u, { headers: { 'user-agent': UA, 'accept-language': 'en-IN' } }); if (r.ok) return { t: await r.text(), url: r.url }; if (r.status === 404) return { s: 404 }; } catch {} await sleep(3000 * (k + 1)); } return { s: 'fail' }; };
+const get = async u => { for (let k = 0; k < 3; k++) { try { const r = await fetch(u, { headers: { 'user-agent': UA, 'accept-language': 'en-IN' } }); if (r.ok) return { t: await r.text(), url: r.url }; await r.text(); if (r.status === 404) return { s: 404 }; } catch {} await sleep(3000 * (k + 1)); } return { s: 'fail' }; };
 const sm = await get('https://www.portronics.com/sitemap/products/1.xml');
 let urls = [...sm.t.matchAll(/<loc>([^<]+)/g)].map(m => m[1]).filter(u => /\/products\//.test(u));
 const extra = JSON.parse(process.env.SITES || '[]'); if (extra[0] === 'guess') urls = JSON.parse((await import('node:fs')).readFileSync(new URL('./por-guess.json', import.meta.url))); else if (extra.length) urls = extra;
@@ -25,4 +25,4 @@ const run = async () => { for (;;) { const u = urls[i++]; if (!u) return;
   const o = ld?.offers; const vs = (p?.variants || []).map(v => { const c = { ...v }; for (const k of ['image', 'images', 'product', 'gallery', 'src', 'media']) delete c[k]; return c; });
   console.log('PROBE ' + JSON.stringify({ u, url, title: ld?.name || p?.title, type: p?.productType || null, eyebrow: p?.eyebrow || null, sub: p?.subtitle || null, row, desc, price: Array.isArray(o) ? o.map(x => x.price) : (o?.price ?? o?.lowPrice), avail: Array.isArray(o) ? null : o?.availability, vs }).slice(0, 7000));
   await sleep(300); } };
-await Promise.all([run(), run(), run(), run()]);
+await Promise.all([run(), run(), run()]); console.log('DONE');
