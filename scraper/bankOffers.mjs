@@ -26,7 +26,7 @@ function lastDay(t) {
   const m = t.match(/(?:valid\s*(?:till|until|upto|up to)|offer ends|expires on|expiry date|valid through)\s*:?\s*([^\n]{0,40}(?:\n[^\n]{0,30})?)/i);
   return m ? dates(m[1])[0] ?? null : null;
 }
-const words = o => [o.percent ? `${o.percent}%` : o.amount ? inr(o.amount) : '', 'instant discount', o.maxDiscount ? `up to ${inr(o.maxDiscount)}` : '', `on ${o.bank} ${o.cardType ?? ''}${o.mode ? ' ' + o.mode : ''}`.trim(),
+const words = o => [o.percent ? `${o.percent}%` : o.amount ? inr(o.amount) : '', 'instant discount', o.maxDiscount ? `up to ${inr(o.maxDiscount)}` : '', `on ${o.bank.replace(/ Card$/, '')} ${o.cardType ?? ''}${o.mode ? ' ' + o.mode : ''}`.trim(),
   o.minTxn ? `min order ${inr(o.minTxn)}` : '', o.tiers?.length ? 'extra ' + o.tiers.map(x => `${inr(x.off)} from ${inr(x.min)}`).join(', ') : ''].filter(Boolean).join(' · ');
 const done = (o, bank, url, ask = []) => {
   const x = { bank, cardType: 'Credit Card', offerType: 'instant_discount', mode: null, amount: null, percent: null, maxDiscount: null, minTxn: null, tiers: [], startsOn: null, endsOn: null, ...o, url };
@@ -115,8 +115,23 @@ export function deals(text, url, { title, till }) {
   }
   return [...by.values()].map(o => {
     const known = parseOffer(`10% off on ${/bank|card/i.test(o.name) ? o.name : o.name + ' Bank'} Credit Card`).bank;
-    const bank = known ?? (/bank/i.test(o.name) ? o.name : `${o.name} Bank`);
-    return done({ cardType: `${/credit/i.test(o.kind) ? 'Credit' : 'Debit'} Card`, mode: o.emi ? 'EMI' : null, percent: o.percent, maxDiscount: o.maxDiscount, minTxn: o.minTxn, tiers: o.tiers, endsOn: till }, bank, url,
-      [`from SaveMoneyIndia ("${title}"), not from the bank${o.months ? `; for EMIs of ${o.months} months or more` : ''}`]);
+    const bank = known ?? (/bank|mastercard|rupay|visa/i.test(o.name) ? o.name : `${o.name} Bank`);
+    const some = bank === 'HSBC' ? '; HSBC often gives this only on certain cards' : '';
+    const x = done({ cardType: `${/credit/i.test(o.kind) ? 'Credit' : 'Debit'} Card`, mode: o.emi ? 'EMI' : null, percent: o.percent, maxDiscount: o.maxDiscount, minTxn: o.minTxn, tiers: o.tiers, endsOn: till }, bank, url,
+      [`from SaveMoneyIndia ("${title}"), not from the bank${o.months ? `; for EMIs of ${o.months} months or more` : ''}${some}`]);
+    // `third`: nothing is missing, only the bank itself has not said it (the admin can choose to trust these).
+    return x && { ...x, third: !some && !(o.percent && !o.maxDiscount) };
   }).filter(Boolean);
+}
+
+/** A bank's page that leaves something out, and the same offer in the deals list with it: two sources that
+ *  agree on bank, card, payment and percentage make one complete offer, with the bank's own last day. */
+export function complete(offers, listed) {
+  return offers.map(o => {
+    if (!o.ask || o.bank === 'HSBC' || !o.percent || o.maxDiscount) return o;
+    const m = listed.find(l => l.bank === o.bank && l.cardType === o.cardType && l.mode === o.mode && l.percent === o.percent && l.maxDiscount && (!o.minTxn || l.minTxn === o.minTxn));
+    if (!m) return o;
+    const x = { ...o, maxDiscount: m.maxDiscount, minTxn: o.minTxn ?? m.minTxn, tiers: m.tiers, ask: null };
+    return { ...x, summary: words(x) };
+  });
 }

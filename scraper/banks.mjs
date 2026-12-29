@@ -2,7 +2,7 @@
 // A site whose robots.txt forbids the page, or that refuses the visit, is left alone.
 // Env: AGENT_KEY · API_BASE · CHANNEL=chrome · DRY=1 (print only)
 import { chromium } from 'playwright';
-import { axis, sbi, headline, hsbc, deals } from './bankOffers.mjs';
+import { axis, sbi, headline, hsbc, deals, complete } from './bankOffers.mjs';
 
 const API = process.env.API_BASE || 'https://inventory-erp-backend-iplr.onrender.com/api/v1';
 const browser = await chromium.launch({ channel: process.env.CHANNEL || undefined });
@@ -35,14 +35,17 @@ async function open(url) {
   try {
     const r = await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     if (!r || r.status() >= 400) throw new Error(`the page answered ${r?.status()}`);
-    await sleep(4000);
-    for (let i = 0; i < 5; i++) { await p.mouse.wheel(0, 1500); await sleep(400); }
+    await sleep(5000);
+    for (let i = 0; i < 10; i++) { await p.mouse.wheel(0, 1500); await sleep(500); }
+    await sleep(1500);
     const text = await p.locator('body').innerText();
-    const links = await p.evaluate(() => [...document.querySelectorAll('a[href]')].map(a => a.href));
+    // Some lists (Kotak) load more while scrolling and keep links in the page's code only.
+    const base = p.url(), html = await p.content();
+    const links = [...html.matchAll(/(?:href|data-[a-z-]*(?:url|link|href)[a-z-]*)="([^"]+)"/gi)].map(m => { try { return new URL(m[1].replace(/&amp;/g, '&'), base).href; } catch { return ''; } });
     return { text, links, url: p.url() };
   } finally { await p.close(); }
 }
-const pick = (links, re) => [...new Set(links.map(l => l.split('#')[0]).filter(l => re.test(l)))].slice(0, 6);
+const pick = (links, re, n = 6) => [...new Set(links.map(l => l.split('#')[0]).filter(l => re.test(l)))].slice(0, n);
 /** Every Amazon offer page linked from a list page, each read with `parse`. */
 const follow = (list, re, parse) => async () => {
   const found = pick((await open(list)).links, re), out = [];
@@ -61,13 +64,17 @@ const SOURCES = [
   ['HSBC', async () => { const p = await open('https://www.hsbc.bank.in/credit-cards/offers/'); return hsbc(p.text, p.url); }],
   // What banks that refuse automatic reading (HDFC, AU, Federal…) offer on Amazon: posts of the last 10 days, always for the admin's OK.
   ['SaveMoneyIndia', async () => {
-    const posts = pick((await open('https://savemoneyindia.com/')).links, /savemoneyindia\.com\/[a-z0-9-]*amazon[a-z0-9-]*\/?$/i), out = new Map();
+    const posts = pick((await open('https://savemoneyindia.com/')).links, /savemoneyindia\.com\/[a-z0-9-]*amazon[a-z0-9-]*\/?$/i, 10), read = [], out = new Map();
     for (const u of posts) {
       let p; try { p = await open(u); } catch { continue; }
       const L = p.text.split('\n').map(l => l.trim()).filter(Boolean);
       const at = L.findIndex(l => /^[A-Z][a-z]+ \d{1,2}, \d{4}\s*\|/.test(l)), day = at < 0 ? NaN : Date.parse(L[at].split('|')[0]);
       if (!(Date.now() - day < 10 * 86_400_000)) continue;
-      for (const o of deals(p.text, p.url, { title: (L[at - 1] ?? 'Amazon').replace(/\s*[–-]\s*Amazon$/i, ''), till: till(3) })) {
+      read.push({ p, title: (L[at - 1] ?? 'Amazon').replace(/\s*[–-]\s*Amazon$/i, ''), ours: /filed in:[^\n]*(mobile|electronic|computer)/i.test(p.text) });
+    }
+    // Our kind of products first: a car or clothes sale can have other limits.
+    for (const { p, title } of read.sort((a, b) => Number(b.ours) - Number(a.ours))) {
+      for (const o of deals(p.text, p.url, { title, till: till(3) })) {
         const k = [o.bank, o.cardType, o.mode].join('|'); if (!out.has(k)) out.set(k, o);
       }
     }
@@ -77,8 +84,14 @@ const SOURCES = [
 
 const sources = [];
 for (const [name, run] of SOURCES) {
-  try { const offers = await run(); sources.push({ name, ok: true, offers }); console.log(`${name}: ${offers.length}`); for (const o of offers) console.log(`   ${o.summary} · till ${o.endsOn}${o.ask ? `  [ask: ${o.ask}]` : ''}`); }
-  catch (e) { const error = String(e.message).split('\n')[0].slice(0, 160); sources.push({ name, ok: false, error, offers: [] }); console.log(`${name}: ${error}`); }
+  try { const offers = await run(); sources.push({ name, ok: true, offers }); }
+  catch (e) { const error = String(e.message).split('\n')[0].slice(0, 160); sources.push({ name, ok: false, error, offers: [] }); }
+}
+const listed = sources.find(s => s.name === 'SaveMoneyIndia')?.offers ?? [];
+for (const s of sources) {
+  if (s.name !== 'SaveMoneyIndia') s.offers = complete(s.offers, listed);
+  console.log(`${s.name}: ${s.ok ? s.offers.length : s.error}`);
+  for (const o of s.offers) console.log(`   ${o.summary} · till ${o.endsOn}${o.ask ? `  [ask: ${o.ask}]` : ''}`);
 }
 await browser.close();
 if (!process.env.DRY) {
