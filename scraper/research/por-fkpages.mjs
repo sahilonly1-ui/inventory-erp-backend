@@ -7,7 +7,8 @@ const list = JSON.parse(fs.readFileSync(new URL('./por-fk.json', import.meta.url
 const { browser, context } = await launch();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let i = 0;
-const run = async () => { for (;;) { const e = list[i++]; if (!e) return; const [id, h] = e; const u = 'https://www.flipkart.com' + h; let out = null;
+const run = async () => { for (;;) { const e = list[i++]; if (!e) return; const [id, h] = e; await Promise.race([one(id, h), sleep(75000).then(() => console.log('SLOW ' + id))]); } };
+const one = async (id, h) => { const u = 'https://www.flipkart.com' + h; let out = null;
   for (let k = 0; k < 2 && !out; k++) { const page = await context.newPage(); try {
     if (k) await sleep(6000);
     await openPage(page, u); await page.waitForFunction(() => /Model (Number|Name)|POR[- ]?\d{3}/.test(document.body.innerText), null, { timeout: 6000 }).catch(() => {});
@@ -17,5 +18,5 @@ const run = async () => { for (;;) { const e = list[i++]; if (!e) return; const 
     if (r.price || r.inStock === false || k) out = { id, ...x, title: r.title, price: r.price, inStock: r.inStock };
   } catch (er) { if (k) out = { id, err: er.message.slice(0, 100) }; } finally { await page.close().catch(() => {}); } }
   if (!out.err) out.pin = await flipkartAtPin(context, u).catch(() => null);
-  console.log('PROBE ' + JSON.stringify(out)); } };
-await Promise.all([run(), run(), run()]); console.log('DONE'); await browser.close();
+  console.log('PROBE ' + JSON.stringify(out)); };
+await Promise.all([run(), run(), run()]); console.log('DONE'); process.exit(0);
