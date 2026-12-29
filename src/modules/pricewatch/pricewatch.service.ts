@@ -1,6 +1,7 @@
 import { prisma } from '../../config/prisma';
 import { logger } from '../../config/logger';
 import { BadRequestError, NotFoundError } from '../../common/errors';
+import { current as currentBankOffers, offersFor, type BankOffer } from './amazonOffers';
 import { STORES, STORE_KEYS, storePaused, amazonFromApi, StoreKey, storeDef, officialDomains, normaliseStoreUrl, normaliseAdminUrl, searchUrl, resolveLink, isShortLink, storeOfUrl, urlIdentity, soldVia } from './stores';
 import { sellableStockSql } from '../../common/sellableStock';
 import { notListedRetryHours, leadingNotListed } from './notListed';
@@ -365,6 +366,7 @@ async function buildItemsNow() {
     timed('latest', lastOf()).then(async l => [l, await timed('good', lastGoodOf(l))] as [any[], any[]]),
     timed('links', q(`SELECT * FROM price_watch_links WHERE "itemId" = ANY($1::text[])`, ids)),
   ]);
+  const bankOffers = amazonFromApi() ? await currentBankOffers().catch(() => []) : [];
   const byKey = (rows: any[]) => new Map<string, any>(rows.map(r => [`${r.itemId}|${r.store}`, r]));
   const latestOf = byKey(latest), goodOf = byKey(good), linkOf = byKey(links);
   const num = (v: any) => (v === null || v === undefined ? null : Number(v));
@@ -391,8 +393,10 @@ async function buildItemsNow() {
       const l = linkOf.get(`${i.id}|${k}`);
       // From before Amazon's API took over: an old scraped price is not shown as if it were new.
       const ours = (r: any) => (api && r?.method !== 'amazon-api' ? undefined : r);
-      const last = ours(latestOf.get(`${i.id}|${k}`));
-      const g = ours(goodOf.get(`${i.id}|${k}`));
+      // Amazon's bank offers come from the admin's list as it is today, not from when the price was read.
+      const withBank = (r: any) => (api && r ? { ...r, ...bankPart(r.price == null ? null : Number(r.price), bankOffers, i) } : r);
+      const last = withBank(ours(latestOf.get(`${i.id}|${k}`)));
+      const g = withBank(ours(goodOf.get(`${i.id}|${k}`)));
       // The last good reading is only shown when the latest one isn't usable: not sent twice otherwise (keeps the list small).
       const latestUsable = last && ['ok', 'suspect'].includes(last.status);
       stores[k] = { link: l ?? null, latest: clean(last) ?? null, lastGood: latestUsable ? null : clean(g) ?? null };
@@ -671,7 +675,7 @@ export async function requestRefresh(id: string, rediscover = false) {
   amazonToo([id]);
 }
 /** Amazon is asked through its API at the same time as the scraper reads the other stores. */
-const amazonToo = (ids: string[]) => { if (amazonFromApi()) import('../amazon/prices.service').then(m => m.readPrices(ids)).catch(() => undefined); };
+const amazonToo = (ids: string[]) => { if (amazonFromApi()) import('../amazon/prices.service').then(m => m.refresh(ids)).catch(() => undefined); };
 
 /**
  * Queue exactly these products for the agent (the ones the admin has filtered
@@ -851,6 +855,17 @@ export function bestOfferOf<T extends { offerType?: string | null; mode?: string
     .sort((a, b) => offerTier(a) - offerTier(b) || b.value - a.value)[0];
 }
 
+/** The admin's Amazon bank offers worked out on one price: the same parts a scraped price carries. */
+export function bankPart(price: number | null, all: BankOffer[], item: { id: string; brand?: string | null; category?: string | null }) {
+  const offers = !price ? [] : offersFor(all, item).map(o => {
+    const c: AgentOffer = { bank: o.bank, cardType: o.cardType, offerType: o.offerType, mode: o.mode, amount: o.amount, percent: o.percent, maxDiscount: o.maxDiscount, minTxn: o.minTxn, summary: o.summary };
+    const value = offerValue(c, price);
+    return { ...c, endsOn: o.endsOn, value: value > price * 0.5 ? 0 : value };
+  });
+  const best = bestOfferOf(offers);
+  return { offers, bestOffer: best ? offerLabel(best) : null, effectivePrice: best && price ? price - best.value : null };
+}
+
 /** Checks one store result. Exported for tests. */
 export function verify(r: AgentResult, expected: number | null, brand: string | null, erpMrp: number | null = null, adminUrl = false) {
   const store = r.store as StoreKey;
@@ -984,7 +999,7 @@ export async function agentSubmit(itemId: string, results: AgentResult[], method
 
 /** One reading of one store from somewhere else than the scraper: the scraper's own queue and times stay as they are. */
 export async function saveReading(itemId: string, r: AgentResult, method: string) {
-  const [item] = await q(`SELECT i.brand, p."sellingPrice"::float AS "ourPrice" FROM price_watch_items i LEFT JOIN products p ON p.id=i."productId" WHERE i.id=$1`, itemId);
+  const [item] = await q<any>(`SELECT i.id, i.brand, p."sellingPrice"::float AS "ourPrice", c.name AS category FROM price_watch_items i LEFT JOIN products p ON p.id=i."productId" LEFT JOIN product_categories c ON c.id=p."categoryId" WHERE i.id=$1`, itemId);
   if (!item) return;
   const [link] = await q(`SELECT * FROM price_watch_links WHERE "itemId"=$1 AND store=$2`, itemId, r.store);
   const [prev] = await q(`SELECT price::float FROM price_snapshots WHERE "itemId"=$1 AND store=$2 AND status='ok' ORDER BY "fetchedAt" DESC LIMIT 1`, itemId, r.store);
@@ -993,8 +1008,11 @@ export async function saveReading(itemId: string, r: AgentResult, method: string
   if (!link?.lockedByUser && v.url) await x(
     `INSERT INTO price_watch_links("itemId",store,url,"notListed","discoveredAt","updatedAt") VALUES($1,$2,$3,false,now(),now())
      ON CONFLICT("itemId",store) DO UPDATE SET url=EXCLUDED.url,"notListed"=false,"updatedAt"=now() WHERE price_watch_links."lockedByUser"=false`, itemId, r.store, v.url);
-  await x(`INSERT INTO price_snapshots("itemId",store,url,status,price,mrp,"inStock",title,offers,notes,method) VALUES($1,$2,$3,$4,$5,$6,$7,$8,'[]'::jsonb,$9,$10)`,
-    itemId, r.store, v.url ?? link?.url ?? null, v.status, v.price ?? null, v.mrp ?? null, v.inStock ?? r.inStock ?? null, v.title ?? r.title ?? null, (v.notes ?? []).join(' · ') || null, method);
+  // Kept with the reading as well: price history and price drops show the offers of that day.
+  const b = r.store === 'amazon' ? bankPart(v.price ?? null, await currentBankOffers().catch(() => []), item) : { offers: [], bestOffer: null, effectivePrice: null };
+  await x(`INSERT INTO price_snapshots("itemId",store,url,status,price,mrp,"inStock",title,offers,notes,method,"effectivePrice","bestOffer") VALUES($1,$2,$3,$4,$5,$6,$7,$8,$11::jsonb,$9,$10,$12,$13)`,
+    itemId, r.store, v.url ?? link?.url ?? null, v.status, v.price ?? null, v.mrp ?? null, v.inStock ?? r.inStock ?? null, v.title ?? r.title ?? null, (v.notes ?? []).join(' · ') || null, method,
+    JSON.stringify(b.offers), b.effectivePrice, b.bestOffer);
 }
 
 /**

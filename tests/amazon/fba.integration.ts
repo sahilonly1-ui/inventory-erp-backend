@@ -156,16 +156,50 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
   F.catalogue.push({ asin: 'B0JBLGO4BL', name: 'JBL Go 4 Portable Bluetooth Speaker (Blue)', ean: '6925281999994' });
   F.prices.B0JBLGO4BL = 3499;
   calls.length = 0;
-  const cw = await pages.checkWatched();
+  const cw = await pages.searchMissing({ onlyNew: true });
   const jblPage = (await db(`SELECT asin, verdict, "foundBy", permission FROM amazon_pages WHERE "productId"='JBLOUT'`)).rows[0];
   check('not-in-stock Market Prices product: page found by EAN through the API, no selling permission asked', [cw.found >= 1, jblPage, calls.some(c => c.path.endsWith('/restrictions'))],
     [true, { asin: 'B0JBLGO4BL', verdict: 'same', foundBy: 'ean', permission: null }, false]);
   calls.length = 0;
-  check('searched once: not searched again while the page is known', [(await pages.checkWatched()).checked, calls.filter(c => c.path.startsWith('/catalog')).length], [0, 0]);
+  check('searched once: not searched again while the page is known', [(await pages.searchMissing({ onlyNew: true })).checked, calls.filter(c => c.path.startsWith('/catalog')).length], [0, 0]);
   await pr.readPrices(['W2']);
   // (a read started by the page search may still be running: this one waits for it — Amazon's rate limit makes that a few seconds)
   for (let i = 0; i < 400 && !(await db(`SELECT 1 FROM price_snapshots WHERE "itemId"='W2'`)).rows.length; i++) await new Promise(r => setTimeout(r, 100));
   check('and Market Prices gets its Amazon price from the API', (await db(`SELECT price::float, method FROM price_snapshots WHERE "itemId"='W2' ORDER BY "fetchedAt" DESC LIMIT 1`)).rows, [{ price: 3499, method: 'amazon-api' }]);
+  // Every run looks again for a page that is still missing.
+  await db(`INSERT INTO products (id, ean, sku, model, brand, "costPrice", "sellingPrice") VALUES ('JBLLATE','6925281999987','JBLLATE','JBL Clip 5 Portable Speaker (Red)','JBL',2500,4999)`);
+  await db(`INSERT INTO price_watch_items (id, "productId", name, brand) VALUES ('W3','JBLLATE','JBL Clip 5','JBL')`);
+  await pages.searchMissing({ ids: ['W3'] });
+  const late = async () => (await db(`SELECT asin FROM amazon_pages WHERE "productId"='JBLLATE'`)).rows[0]?.asin ?? null;
+  check('not on Amazon yet', await late(), null);
+  F.catalogue.push({ asin: 'B0JBLCLIP5', name: 'JBL Clip 5 Portable Bluetooth Speaker (Red)', ean: '6925281999987' });
+  check('asked a moment ago: not again', (await pages.searchMissing({ ids: ['W3'] })).checked, 0);
+  await db(`UPDATE amazon_pages SET "searchedAt"=now()-interval '3 hours'`);
+  await pages.searchMissing();
+  check('the next run finds it', await late(), 'B0JBLCLIP5');
+  await db(`UPDATE amazon_pages SET "searchedAt"=now()-interval '3 hours'`);
+  await db(`INSERT INTO price_watch_rejected ("itemId",store,url) VALUES ('W3','amazon','https://www.amazon.in/dp/B0JBLCLIP5')`);
+  F.catalogue.push({ asin: 'B0JBLCLIPR', name: 'JBL Clip 5 Portable Bluetooth Speaker (Red)', ean: '6925281999987' });
+  await pages.searchMissing();
+  check('a page removed as wrong is replaced by another one', await late(), 'B0JBLCLIPR');
+
+  // Bank offers: pasted once, worked out on every Amazon price until the last day.
+  const bank = require(B + '/src/modules/pricewatch/amazonOffers.ts'), pw = require(B + '/src/modules/pricewatch/pricewatch.service.ts');
+  const read = await bank.read('10% instant discount up to ₹1,250 on SBI Credit Card. Minimum purchase value ₹3,000\nFlat ₹200 Instant Discount on HDFC Bank Credit Card. Min purchase value ₹1,000');
+  check('pasted text understood', read.map((o: any) => [o.bank, o.percent, o.amount, o.maxDiscount, o.minTxn]), [['SBI Card', 10, null, 1250, 3000], ['HDFC Bank', null, 200, null, 1000]]);
+  const dayFrom = (n: number) => new Date(Date.now() + n * 86400000).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  check('no last day: refused', /last day/.test(await fails(() => bank.save(read[0], 'u'))), true);
+  const { id: sbi } = await bank.save({ ...read[0], brands: ['jbl'], endsOn: dayFrom(0) }, 'u');
+  const amazonOf = async (id: string) => { pw.forgetList(); const l = (await pw.listItems()).find((i: any) => i.id === id).stores.amazon.latest; return [l.price, l.effectivePrice, l.bestOffer, l.offers.length]; };
+  check('shown on a price already read, on its last day', await amazonOf('W2'), [3499, 3149, '₹350 off · SBI Card · Credit Card', 1]);
+  check('not on another brand', await amazonOf('W1'), [799, null, null, 0]);
+  await bank.save({ ...read[1], itemId: 'W2', endsOn: dayFrom(5) }, 'u');
+  check('the better one leads', await amazonOf('W2'), [3499, 3149, '₹350 off · SBI Card · Credit Card', 2]);
+  await bank.save({ ...read[0], brands: ['JBL'], endsOn: dayFrom(-1) }, 'u', sbi);
+  check('ended: gone by itself', await amazonOf('W2'), [3499, 3299, '₹200 off · HDFC Bank · Credit Card', 1]);
+  await bank.save({ ...read[0], startsOn: dayFrom(1), endsOn: dayFrom(3) }, 'u', sbi);
+  check('not before its first day', (await amazonOf('W2'))[3], 1);
+  check('ended ones stay in the list for renewal', (await bank.list()).length, 2);
   process.env.AMAZON_ALLOW_LIVE = 'listings';
   check('"listings" opens listings, not shipments', [(await svc.status()).listingAllowed, (await svc.status()).liveAllowed], [true, false]);
   process.env.AMAZON_ALLOW_LIVE = 'yes';

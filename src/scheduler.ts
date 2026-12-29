@@ -4,7 +4,7 @@ import { sendDailyStockInBackup } from './modules/reports/dailyBackup.service';
 import { tick as priceWatchTick } from './modules/pricewatch/pricewatch.service';
 import { tick as shopifyTick, stockChanged as shopifyStockChanged } from './modules/shopify/sync.service';
 import { tick as amazonTick } from './modules/amazon/pages.service';
-import { readPrices as amazonPrices } from './modules/amazon/prices.service';
+import { fullRun as amazonPrices } from './modules/amazon/prices.service';
 import { domainEvents, StockChangedEvent } from './common/events';
 
 // Day-end in the showroom's timezone, not the server's — Render runs UTC, so
@@ -56,7 +56,8 @@ function startPriceWatch(): void {
 }
 
 // Amazon (reading only): once a day the listings and "may we sell it?" for every product in stock,
-// checked every 15 minutes so a restart just carries on. Prices for Market Prices every 3 hours.
+// checked every 15 minutes so a restart just carries on. Market Prices six times a day, every 3 hours:
+// missing pages are searched again, then all prices read.
 function startAmazon(): void {
   const safe = (name: string, f: () => Promise<void>) => async () => { try { await f(); } catch (err: any) { logger.error({ err: err?.message }, `${name} failed`); } };
   cron.schedule('4,19,34,49 * * * *', safe('Amazon daily check', amazonTick), { timezone: TZ });

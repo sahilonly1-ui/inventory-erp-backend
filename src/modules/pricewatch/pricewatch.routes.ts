@@ -7,6 +7,7 @@ import { authenticate } from '../../middlewares/authenticate';
 import { WILDCARD } from '../../constants/permissions';
 import { STORE_KEYS, StoreKey } from './stores';
 import * as svc from './pricewatch.service';
+import * as bank from './amazonOffers';
 
 const router = Router();
 // An admin's change here shows on the next Market Prices load at once; scraper results (which arrive
@@ -115,6 +116,13 @@ router.put('/settings', asyncHandler(async (req, res) => {
   await svc.syncFromInventory();
   ok(res, saved);
 }));
+
+// Bank offers on Amazon: pasted by the admin, worked out on every Amazon price until their last day.
+router.get('/amazon-offers', asyncHandler(async (_req, res) => ok(res, { today: bank.today(), offers: await bank.list() })));
+router.post('/amazon-offers/read', asyncHandler(async (req, res) => ok(res, await bank.read(req.body?.text))));
+router.post('/amazon-offers', asyncHandler(async (req: any, res) => ok(res, await bank.save(req.body, req.user?.id ?? null), 201)));
+router.put('/amazon-offers/:id', asyncHandler(async (req: any, res) => ok(res, await bank.save(req.body, req.user?.id ?? null, req.params.id))));
+router.delete('/amazon-offers/:id', asyncHandler(async (req, res) => ok(res, await bank.remove(req.params.id))));
 
 // Browser-agent endpoints (used by the /market-prices/agent page).
 router.post('/agent/request', asyncHandler(async (req, res) => ok(res, await svc.requestMany(req.body?.ids, req.body?.replace !== false))));

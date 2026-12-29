@@ -958,6 +958,27 @@ CREATE TABLE IF NOT EXISTS amazon_pages (
   "searchedAt" TIMESTAMPTZ,
   "checkedAt" TIMESTAMPTZ
 );
+-- Bank and card offers on Amazon, put in by the admin with their last day (no Amazon API gives them)
+CREATE TABLE IF NOT EXISTS amazon_bank_offers (
+  id TEXT PRIMARY KEY,
+  bank TEXT,
+  "cardType" TEXT,
+  "offerType" TEXT NOT NULL,
+  mode TEXT,
+  amount NUMERIC(12,2),
+  percent NUMERIC(6,2),
+  "maxDiscount" NUMERIC(12,2),
+  "minTxn" NUMERIC(12,2),
+  summary TEXT NOT NULL DEFAULT '',
+  "itemId" TEXT REFERENCES price_watch_items(id) ON DELETE CASCADE,
+  brands TEXT[] NOT NULL DEFAULT '{}',
+  categories TEXT[] NOT NULL DEFAULT '{}',
+  "startsOn" DATE,
+  "endsOn" DATE NOT NULL,
+  "createdBy" TEXT,
+  "createdAt" TIMESTAMPTZ NOT NULL DEFAULT now(),
+  "updatedAt" TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 -- What an Amazon page sells for now, from Amazon's pricing API
 CREATE TABLE IF NOT EXISTS amazon_prices (
   asin TEXT PRIMARY KEY,

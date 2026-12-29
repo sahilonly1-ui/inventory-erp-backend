@@ -108,50 +108,66 @@ export async function brandAnswers(brands: string[]) {
   }
 }
 
-// ── Market Prices products not in stock ────────────────────────────────────
+// ── Amazon pages for Market Prices ─────────────────────────────────────────
 /**
- * Market Prices follows products that are not in stock too, but the daily check above looks only at
- * stock. These get their Amazon page the same way (Amazon's API: EAN first, then name, same
- * matching rules), so Amazon's price for them also comes from the API — no Amazon.in pages are opened.
- * A page found is kept; one not found is searched again after a week. Up to `max` per run.
+ * Market Prices follows products that are not in stock too, and looks for a missing page on every
+ * run, as it did when the scraper searched. Searched here: every followed product without a sure
+ * Amazon page (or whose page the admin removed as wrong), through Amazon's catalogue (EAN first,
+ * then name, same matching rules). No Amazon.in page is opened. Runs are queued one after another.
+ *   ids     = only these Market Prices entries (a refresh pressed on screen)
+ *   onlyNew = only products never searched (the 15-minute check)
  */
-let watchBusy = false;
-export async function checkWatched(max = 40): Promise<{ checked: number; found: number }> {
-  if (!connected() || job || watchBusy) return { checked: 0, found: 0 };
-  watchBusy = true;
+let queue: Promise<unknown> = Promise.resolve();
+export function searchMissing(o: { ids?: string[]; onlyNew?: boolean } = {}): Promise<{ checked: number; found: number }> {
+  const mine = queue.then(() => searchNow(o));
+  queue = mine.catch(() => undefined);
+  return mine;
+}
+async function searchNow(o: { ids?: string[]; onlyNew?: boolean }) {
   let checked = 0, found = 0, failed = 0;
-  try {
-    const due = await q(`
-      SELECT DISTINCT p.id AS "productId", p.model FROM products p
-      JOIN (SELECT g."productId" FROM price_watch_group_products g JOIN price_watch_items i ON i.id=g."itemId" WHERE i.active AND NOT i.dismissed
-            UNION SELECT i."productId" FROM price_watch_items i WHERE i."productId" IS NOT NULL AND i.active AND NOT i.dismissed) w ON w."productId"=p.id
-      LEFT JOIN amazon_pages a ON a."productId"=p.id
-      WHERE p."isDeleted"=false
-        AND (a."productId" IS NULL OR (a.asin IS NULL AND (a."searchedAt" IS NULL OR a."searchedAt" < now() - interval '7 days')))
-      ORDER BY p.model LIMIT $1`, max);
-    for (const p of due) {
-      try {
-        const f = await svc.findPages(p.productId, { noPermission: true });
-        const r = f.results.find(r => r.verdict === 'same') ?? f.results.find(r => r.verdict === 'maybe');
-        await x(`INSERT INTO amazon_pages ("productId", asin, name, image, "productType", "foundBy", "position", verdict, note, "searchedAt", "checkedAt")
-                 VALUES ($1,$2,$3,$4,$5,$6,$7::int,$8,$9, now(), now())
-                 ON CONFLICT ("productId") DO UPDATE SET asin=EXCLUDED.asin, name=EXCLUDED.name, image=EXCLUDED.image, "productType"=EXCLUDED."productType", "foundBy"=EXCLUDED."foundBy",
-                   "position"=EXCLUDED."position", verdict=EXCLUDED.verdict, note=EXCLUDED.note, "searchedAt"=now(), "checkedAt"=now()
-                 WHERE amazon_pages.asin IS NULL`,
-          p.productId, r?.asin ?? null, r?.name ?? null, r?.image ?? null, r?.productType ?? null, r ? (r.barcode ? 'ean' : 'name') : null, r?.position ?? null, r?.verdict ?? null, r?.note ?? null);
-        checked++; if (r?.verdict === 'same') found++;
-      } catch (e: any) {
-        failed++;
-        logger.warn({ err: e?.message, product: p.model }, 'Amazon: Market Prices page search failed');
-        if (failed >= 5 && failed > checked) break;   // Amazon not answering: next run goes on
-      }
+  if (!connected()) return { checked, found };
+  const due = await q(`
+    SELECT DISTINCT p.id AS "productId", p.model, a."searchedAt",
+           ARRAY(SELECT substring(r.url from '/(?:dp|gp/product)/([A-Z0-9]{10})') FROM price_watch_rejected r WHERE r.store='amazon' AND r."itemId"=w."itemId") AS wrong
+    FROM (SELECT "itemId", "productId" FROM price_watch_group_products UNION SELECT id, "productId" FROM price_watch_items WHERE "productId" IS NOT NULL) w
+    JOIN price_watch_items i ON i.id=w."itemId" AND i.active AND NOT i.dismissed
+    JOIN products p ON p.id=w."productId" AND p."isDeleted"=false
+    LEFT JOIN amazon_pages a ON a."productId"=p.id
+    LEFT JOIN price_watch_links l ON l."itemId"=i.id AND l.store='amazon'
+    WHERE NOT COALESCE(l."lockedByUser", false)
+      AND ($1::text[] IS NULL OR i.id = ANY($1::text[]))
+      AND CASE WHEN $2::boolean THEN a."productId" IS NULL ELSE
+            (a."searchedAt" IS NULL OR a."searchedAt" < now() - interval '10 minutes')
+            AND COALESCE(a."foundBy", '') <> 'listing'
+            AND (a.asin IS NULL OR a.verdict IS DISTINCT FROM 'same'
+                 OR EXISTS (SELECT 1 FROM price_watch_rejected r WHERE r.store='amazon' AND r."itemId"=i.id AND r.url LIKE '%/' || a.asin || '%')) END
+    ORDER BY a."searchedAt" NULLS FIRST, p.model`, o.ids ?? null, !!o.onlyNew);
+  const seen = new Set<string>();
+  for (const p of due) {
+    if (seen.has(p.productId)) continue;
+    seen.add(p.productId);
+    try {
+      const f = await svc.findPages(p.productId, { noPermission: true });
+      const usable = f.results.filter(r => !(p.wrong ?? []).includes(r.asin));
+      const r = usable.find(r => r.verdict === 'same') ?? usable.find(r => r.verdict === 'maybe');
+      // A sure page replaces what was there, and whether we may sell on it is then asked by the daily
+      // check. An unsure one is only kept where there was nothing.
+      await x(`INSERT INTO amazon_pages ("productId", asin, name, image, "productType", "foundBy", "position", verdict, note, "searchedAt")
+               VALUES ($1,$2,$3,$4,$5,$6,$7::int,$8,$9, now())
+               ON CONFLICT ("productId") DO UPDATE SET asin=EXCLUDED.asin, name=EXCLUDED.name, image=EXCLUDED.image, "productType"=EXCLUDED."productType", "foundBy"=EXCLUDED."foundBy",
+                 "position"=EXCLUDED."position", verdict=EXCLUDED.verdict, note=EXCLUDED.note, permission=NULL, message=NULL, link=NULL, "openedAt"=NULL, "checkedAt"=NULL, "searchedAt"=now()
+               WHERE EXCLUDED.asin IS NOT NULL AND (EXCLUDED.verdict='same' OR amazon_pages.asin IS NULL)`,
+        p.productId, r?.asin ?? null, r?.name ?? null, r?.image ?? null, r?.productType ?? null, r ? (r.barcode ? 'ean' : 'name') : null, r?.position ?? null, r?.verdict ?? null, r?.note ?? null);
+      await x(`UPDATE amazon_pages SET "searchedAt"=now() WHERE "productId"=$1`, p.productId);
+      checked++; if (r?.verdict === 'same') found++;
+    } catch (e: any) {
+      failed++;
+      logger.warn({ err: e?.message, product: p.model }, 'Amazon: Market Prices page search failed');
+      if (failed >= 5 && failed > checked) break;   // Amazon not answering: the next run goes on
     }
-    if (checked) {
-      logger.info({ checked, found, failed }, 'Amazon: pages found for Market Prices products not in stock');
-      if (found) import('./prices.service').then(m => m.readPrices()).catch(() => undefined);
-    }
-    return { checked, found };
-  } finally { watchBusy = false; }
+  }
+  if (checked || failed) logger.info({ checked, found, failed, all: !o.ids && !o.onlyNew }, 'Amazon: missing pages searched for Market Prices');
+  return { checked, found };
 }
 
 let told = false;
@@ -168,7 +184,6 @@ export async function tick() {
   if (svc.isRefreshing()) return;
   if (!told) { told = true; import('./prices.service').then(m => m.priceHealth()).catch(() => undefined); }
   await checkPages();
-  // After the stock check: Market Prices products not in stock, a few at a time.
-  while (job) await new Promise(r => setTimeout(r, 5000));
-  await checkWatched();
+  // A product new on Market Prices gets its page and price now; the others are searched with every price run.
+  if ((await searchMissing({ onlyNew: true })).found) await import('./prices.service').then(m => m.readPrices());
 }

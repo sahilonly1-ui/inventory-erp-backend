@@ -10,6 +10,21 @@ import { saveReading, forgetList, getSettings } from '../pricewatch/pricewatch.s
 const connected = () => !amz.missingKeys().length && amz.environment() === 'production';
 const asinOf = (url: string | null) => url?.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i)?.[1]?.toUpperCase() ?? null;
 
+/** A whole run, as the scraper did it: look again for every page still missing, then read all prices. */
+export async function fullRun(): Promise<void> {
+  if (!connected() || !(await getSettings()).stores.includes('amazon')) return;
+  const { searchMissing } = await import('./pages.service');
+  await searchMissing().catch(e => logger.warn({ err: e?.message }, 'Amazon: missing pages not searched'));
+  await readPrices();
+}
+/** "Refresh prices" on screen: prices at once, then a search for those without a page. */
+export async function refresh(ids: string[]): Promise<void> {
+  if (!connected() || !(await getSettings()).stores.includes('amazon')) return;
+  void readPrices(ids);
+  const { searchMissing } = await import('./pages.service');
+  if ((await searchMissing({ ids })).found) await readPrices(ids);
+}
+
 let busy = false;
 let again: Set<string> | null = null;   // asked for while a run was going on
 
