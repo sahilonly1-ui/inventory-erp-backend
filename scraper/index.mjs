@@ -2234,7 +2234,8 @@ async function watch() {
       if (!jobs.length) {
         // Close Chrome 2 idle minutes after the last refresh — nothing runs in between.
         if (b && Date.now() - idleSince > 2 * 60_000) { await b.browser.close().catch(() => {}); b = null; }
-        await sleep(4000);
+        // Nothing asked for lately: look less often (each look uses the server's data allowance).
+        await sleep(Date.now() - idleSince > 5 * 60_000 ? 15_000 : 4000);
         continue;
       }
       if (!b || !b.browser.isConnected()) b = await launch();

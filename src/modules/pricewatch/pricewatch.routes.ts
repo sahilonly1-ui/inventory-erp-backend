@@ -72,7 +72,7 @@ const storeParam = (s: string): StoreKey => {
   return s as StoreKey;
 };
 
-router.get('/items', asyncHandler(async (_req, res) => { const [items, status] = await Promise.all([svc.listItems(), svc.status()]); ok(res, { items, status, builtAt: new Date(svc.listBuiltAt()).toISOString() }); }));
+router.get('/items', asyncHandler(async (req, res) => { const [list, status] = await Promise.all([svc.listFor(req.query.since ? String(req.query.since) : null), svc.status()]); ok(res, { ...list, status, builtAt: new Date(svc.listBuiltAt()).toISOString() }); }));
 router.post('/items', asyncHandler(async (req, res) => ok(res, await svc.addItem(req.body ?? {}), 201)));
 router.patch('/items/:id', asyncHandler(async (req, res) => { await svc.updateItem(req.params.id, req.body ?? {}); ok(res, { ok: true }); }));
 router.delete('/items/:id', asyncHandler(async (req, res) => { await svc.removeItem(req.params.id); ok(res, { ok: true }); }));

@@ -515,8 +515,10 @@ async function detectOnce(shop: string, variants: Map<string, ShopVariant>): Pro
     }
     if (logged) logger.info({ logged }, 'Shopify: changes made outside the ERP recorded');
   }
-  // Remember what is there now (one statement for all variants).
-  const all = [...variants.values()];
+  // Remember what is there now. Only new and changed variants are sent (sending all of them every
+  // 3 minutes was over 1 GB of the server's data a month); the rest get today's look time.
+  const all = [...variants.values()].filter(v => { const p = prev.get(v.variantId); return !p || p.price !== v.price || p.available !== v.available; });
+  await x(`UPDATE shopify_variant_state SET "seenAt"=now() WHERE shop=$1`, shop);
   for (let i = 0; i < all.length; i += 500) {
     const part = all.slice(i, i + 500);
     await x(`INSERT INTO shopify_variant_state ("variantId", shop, price, available, "seenAt")

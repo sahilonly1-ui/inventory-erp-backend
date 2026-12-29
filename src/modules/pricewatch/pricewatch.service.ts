@@ -6,6 +6,10 @@ import { sellableStockSql } from '../../common/sellableStock';
 import { notListedRetryHours, leadingNotListed } from './notListed';
 import { variantName, variantKey } from './variant';
 import { SHOWROOM_PIN } from '../shopify/rules';
+import { makeListVersions } from './listVersions';
+import { gzip, gunzipSync } from 'zlib';
+import { promisify } from 'util';
+const gzipAsync = promisify(gzip);
 
 const q = <T = any>(sql: string, ...p: unknown[]) => prisma.$queryRawUnsafe<T[]>(sql, ...p);
 const x = (sql: string, ...p: unknown[]) => prisma.$executeRawUnsafe(sql, ...p);
@@ -243,7 +247,7 @@ function rebuildList() {
   if (!listInflight) {
     listDirty = false;
     const mine = buildItems().then(d => {
-      if (listInflight === mine) listCache = { at: Date.now(), data: d };
+      if (listInflight === mine) { listCache = { at: Date.now(), data: d }; noteVersions(d); }
       saveListCopy(d).catch(() => undefined);
       return d;
     }).finally(() => { if (listInflight === mine) listInflight = null; });
@@ -260,19 +264,32 @@ export async function listItems(): Promise<any[]> {
   if (age >= LIST_FRESH_MS) rebuildList().catch(() => undefined);
   return listCache.data;
 }
-/** Saved at most every 2 minutes: one row, the list as text. */
+const versions = makeListVersions();
+let numbered: any[] | null = null;   // the list the version numbers are about
+function noteVersions(d: any[]) { versions.note(d); numbered = d; }
+/** The list for a screen: whole, or only what changed since the version it has (listVersions.ts). */
+export async function listFor(since: string | null) {
+  const items = await listItems();
+  // Not the build that was numbered (a newer one has just replaced it): sent whole, without a number.
+  return items === numbered ? versions.since(items, since) : { items, version: null };
+}
+
+/** Saved at most every 30 minutes, compressed: it only has to be there after a restart. */
 async function saveListCopy(d: any[]) {
-  if (Date.now() - lastSaved < 120_000) return;
+  if (Date.now() - lastSaved < 30 * 60_000) return;
   lastSaved = Date.now();
   await x(`CREATE TABLE IF NOT EXISTS price_watch_list_copy (id int PRIMARY KEY, at timestamptz NOT NULL, data text NOT NULL)`);
-  await x(`INSERT INTO price_watch_list_copy (id, at, data) VALUES (1, now(), $1) ON CONFLICT (id) DO UPDATE SET at=now(), data=EXCLUDED.data`, JSON.stringify(d));
+  await x(`INSERT INTO price_watch_list_copy (id, at, data) VALUES (1, now(), $1) ON CONFLICT (id) DO UPDATE SET at=now(), data=EXCLUDED.data`, 'gz:' + (await gzipAsync(JSON.stringify(d))).toString('base64'));
 }
 let copyTried = false;
 async function loadListCopy() {
   if (copyTried) return;
   copyTried = true;
   const r = await q(`SELECT at, data FROM price_watch_list_copy WHERE id=1`).catch(() => []);
-  if (r[0] && !listCache) listCache = { at: new Date(r[0].at).getTime(), data: JSON.parse(r[0].data) };
+  if (!r[0] || listCache) return;
+  const text = r[0].data.startsWith('gz:') ? gunzipSync(Buffer.from(r[0].data.slice(3), 'base64')).toString('utf8') : r[0].data;
+  listCache = { at: new Date(r[0].at).getTime(), data: JSON.parse(text) };
+  noteVersions(listCache.data);
 }
 /** Start-up: read the saved copy, then make a new one; afterwards keep it warm while in use. */
 export async function warmList() {
