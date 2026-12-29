@@ -11,7 +11,7 @@ on:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: scraper
@@ -29,3 +29,4 @@ jobs:
         env:
           SITES: ${{ github.event.inputs.sites }}
           CHANNEL: chrome
+          AGENT_KEY: ${{ secrets.PRICE_AGENT_KEY }}
