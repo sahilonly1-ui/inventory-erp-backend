@@ -4,7 +4,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const get = async u => { for (let k = 0; k < 3; k++) { try { const r = await fetch(u, { headers: { 'user-agent': UA, 'accept-language': 'en-IN' } }); if (r.ok) return { t: await r.text(), url: r.url }; if (r.status === 404) return { s: 404 }; } catch {} await sleep(3000 * (k + 1)); } return { s: 'fail' }; };
 const sm = await get('https://www.portronics.com/sitemap/products/1.xml');
 let urls = [...sm.t.matchAll(/<loc>([^<]+)/g)].map(m => m[1]).filter(u => /\/products\//.test(u));
-const extra = JSON.parse(process.env.SITES || '[]'); if (extra.length) urls = extra;
+const extra = JSON.parse(process.env.SITES || '[]'); if (extra[0] === 'guess') urls = JSON.parse((await import('node:fs')).readFileSync(new URL('./por-guess.json', import.meta.url))); else if (extra.length) urls = extra;
 console.log('URLS ' + urls.length);
 function decode(html) {
   let s = ''; for (const m of html.matchAll(/streamController\.enqueue\(("(?:[^"\\]|\\.)*")\)/g)) s += JSON.parse(m[1]);
