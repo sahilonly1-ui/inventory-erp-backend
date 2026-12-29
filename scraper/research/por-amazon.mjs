@@ -7,7 +7,8 @@ const all = JSON.parse(fs.readFileSync(new URL('./por-products.json', import.met
 const a = JSON.parse(process.env.SITES || '[]');
 if (a[0] === 'search') {
   const KIND = { Cables: 'cable', 'Power Adapters': 'charger', 'Power Banks': 'power bank', Mouse: 'mouse', 'USB Hubs': 'usb hub', 'Car Chargers': 'car charger', 'Wireless Chargers': 'wireless charger' };
-  const qs = [...new Set(all.map(p => `portronics ${p.model} ${KIND[p.cat] || ''}`.replace(/[^\w.+ -]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase()))].slice(a[1] || 0, a[2] || 9999);
+  const qs = [...new Set(all.map(p => `portronics ${p.model} ${KIND[p.cat] || ''}`.replace(/[^\w.+ -]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase()))];
+  if (a[1] === 'again') qs.splice(0, 9999, ...JSON.parse(fs.readFileSync(new URL('./por-az2.json', import.meta.url))));
   console.log('N ' + qs.length);
   const seen = new Set(); let bad = 0;
   for (const q of qs) {
