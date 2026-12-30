@@ -117,7 +117,10 @@ export const productRepository = {
             { description: { contains: params.search, mode: 'insensitive' } },
             { vendor:   { name: { contains: params.search, mode: 'insensitive' } } },
             { category: { name: { contains: params.search, mode: 'insensitive' } } },
-            { imeiUnits: { some: { imei1: { contains: params.search } } } },
+            { imeiUnits: { some: { OR: [
+              { imei1: { contains: words[0] ?? '', mode: 'insensitive' } },
+              { serialNo: { contains: words[0] ?? '', mode: 'insensitive' } },
+            ] } } },
             ...squashOr(params.search),
           ]};
         }

@@ -56,7 +56,7 @@ router.post('/imei_filtered', authorize(PERMISSIONS.REPORTS_EXPORT), asyncHandle
   if (search) {
     const words = search.trim().split(/\s+/).filter(Boolean);
     const wordCondition = (w: string) => ({ OR: [
-      { imei1: { contains: w } },
+      { imei1: { contains: w, mode: 'insensitive' } },
       { serialNo: { contains: w, mode: 'insensitive' } },
       { product: { ean: { contains: w } } },
       { product: { model: { contains: w, mode: 'insensitive' } } },

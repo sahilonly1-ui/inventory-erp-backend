@@ -39,7 +39,7 @@ router.post('/bulk-update', authorize(PERMISSIONS.IMEI_MANAGE), asyncHandler(asy
     if (!imei1) { results.push({ imei: imei1, status: 'error', msg: 'Empty IMEI' }); continue; }
 
     try {
-      const rec = await prisma.imeiInventory.findFirst({ where: { imei1, isDeleted: false } });
+      const rec = await prisma.imeiInventory.findFirst({ where: { imei1: { equals: imei1, mode: 'insensitive' }, isDeleted: false } });
       if (!rec) { results.push({ imei: imei1, status: 'not_found' }); continue; }
 
       const patch: Record<string, any> = { updatedBy: actor.id };

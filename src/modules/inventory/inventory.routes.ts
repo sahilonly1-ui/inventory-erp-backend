@@ -781,10 +781,23 @@ router.get('/product-history', authorize(PERMISSIONS.INVENTORY_READ), asyncHandl
   // rows. Picking just one is why the IMEI Tracker and this page disagreed:
   // the units sat on a different row than the one chosen here. Search by EAN
   // covers every row carrying it.
-  const products = await prisma.product.findMany({
-    where: productId ? { id: productId } : { ean },
-    select: { id: true, ean: true, model: true, brand: true, imeiRequired: true, isDeleted: true },
-  });
+  const select = { id: true, ean: true, model: true, brand: true, imeiRequired: true, isDeleted: true };
+  let products = await prisma.product.findMany({ where: productId ? { id: productId } : { ean }, select });
+  // Not a barcode: it can be the IMEI / serial of one unit (small or capital letters). Its product's
+  // history is shown, and where that unit is now.
+  let unit: { code: string; status: string; imeiType: string; since: Date } | null = null;
+  if (!products.length && ean) {
+    const u = await prisma.imeiInventory.findFirst({
+      where: { isDeleted: false, OR: [
+        { imei1: { equals: ean, mode: 'insensitive' } }, { imei2: { equals: ean, mode: 'insensitive' } }, { serialNo: { equals: ean, mode: 'insensitive' } },
+      ] },
+      select: { imei1: true, status: true, imeiType: true, updatedAt: true, productId: true },
+    });
+    if (u) {
+      products = await prisma.product.findMany({ where: { id: u.productId }, select });
+      unit = { code: u.imei1, status: String(u.status), imeiType: String(u.imeiType), since: u.updatedAt };
+    }
+  }
   if (!products.length) throw new NotFoundError('Product not found');
 
   // Retired rows still hold history worth reading, so they stay in the totals —
@@ -905,6 +918,7 @@ router.get('/product-history', authorize(PERMISSIONS.INVENTORY_READ), asyncHandl
 
   ok(res, {
     product,
+    unit,
     // Surfaced deliberately: duplicate rows for one barcode split a product's
     // stock and history, and the operator needs to know they exist.
     duplicateProducts: liveProducts.length > 1

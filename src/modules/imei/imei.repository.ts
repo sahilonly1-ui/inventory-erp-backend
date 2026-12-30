@@ -137,19 +137,22 @@ export const imeiRepository = {
       ...(params.search ? (() => {
         const words = params.search.trim().split(/\s+/).filter(Boolean);
         if (words.length <= 1) {
+          // Small and capital letters are the same: a serial saved as "…b51868e…" is found
+          // by "…B51868E…" (accessory serials are stored in imei1 as they were scanned).
+          const w = words[0] ?? '';
           return { OR: [
-            { imei1: { contains: params.search } },
-            { imei2: { contains: params.search } },
-            { serialNo: { contains: params.search, mode: 'insensitive' } },
-            { product: { ean: { contains: params.search } } },
-            { product: { model: { contains: params.search, mode: 'insensitive' } } },
-            { product: { brand: { contains: params.search, mode: 'insensitive' } } },
+            { imei1: { contains: w, mode: 'insensitive' } },
+            { imei2: { contains: w, mode: 'insensitive' } },
+            { serialNo: { contains: w, mode: 'insensitive' } },
+            { product: { ean: { contains: w } } },
+            { product: { model: { contains: w, mode: 'insensitive' } } },
+            { product: { brand: { contains: w, mode: 'insensitive' } } },
           ]};
         }
         // Multi-word: product model must contain ALL words
         return { AND: words.map((w: string) => ({ OR: [
-          { imei1: { contains: w } },
-          { imei2: { contains: w } },
+          { imei1: { contains: w, mode: 'insensitive' } },
+          { imei2: { contains: w, mode: 'insensitive' } },
           { serialNo: { contains: w, mode: 'insensitive' } },
           { product: { model: { contains: w, mode: 'insensitive' } } },
           { product: { brand: { contains: w, mode: 'insensitive' } } },
