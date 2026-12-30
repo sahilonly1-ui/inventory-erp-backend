@@ -466,9 +466,9 @@ async function marketBest(productIds: string[]) {
   for (const r of rows) {
     const offers = Array.isArray(r.offers) ? r.offers.filter((o: any) => typeof o?.value === 'number') : [];
     const b = offers.length ? bestOfferOf(offers) : null;
-    const effective = b ? r.price - b.value : (r.eff ?? r.price);
+    const effective = b ? r.price - b.value : offers.length ? r.price : (r.eff ?? r.price);
     const cur = out.get(r.productId);
-    if (!cur || effective < cur.effective) out.set(r.productId, { price: r.price, effective, store: label(r.store), offer: b ? offerLabel(b) : (r.bestOffer ?? null), at: r.fetchedAt, url: r.url ?? null });
+    if (!cur || effective < cur.effective) out.set(r.productId, { price: r.price, effective, store: label(r.store), offer: b ? offerLabel(b) : offers.length ? null : (r.bestOffer ?? null), at: r.fetchedAt, url: r.url ?? null });
   }
   return out;
 }

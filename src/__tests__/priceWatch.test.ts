@@ -4,7 +4,7 @@ vi.mock('../config/logger', () => ({ logger: { info() {}, warn() {}, error() {} 
 import { verify } from '../modules/pricewatch/pricewatch.service';
 import { normaliseStoreUrl, searchUrl } from '../modules/pricewatch/stores';
 
-const offer = { bank: 'HDFC Bank', cardType: 'Credit Card', offerType: 'instant_discount', mode: 'EMI', percent: 10, maxDiscount: 1500, summary: '10% off up to ₹1,500 on HDFC credit card EMI' };
+const offer = { bank: 'HDFC Bank', cardType: 'Credit Card', offerType: 'instant_discount', mode: 'EMI & Full swipe', percent: 10, maxDiscount: 1500, summary: '10% off up to ₹1,500 on HDFC credit card' };
 
 describe('agent result verification', () => {
   it('accepts a normal result and computes the effective price', () => {
@@ -40,7 +40,7 @@ describe('agent result verification', () => {
   it('treats a placeholder price as not on sale', () => {
     expect((verify({ store: 'official', url: 'https://in.nothing.tech/products/phone-4b', price: 9999999 }, null, 'Nothing') as any).status).toBe('not_found');
   });
-  it('prefers a full-swipe offer, falls back to an EMI one, respects caps and minimums', () => {
+  it('counts full-payment offers only, never an EMI one, respects caps and minimums', () => {
     const url = 'https://www.reliancedigital.in/product/samsung-galaxy-a37-5g-x';
     const sbi = { bank: 'SBI Card', cardType: 'Credit Card', offerType: 'instant_discount', mode: 'Full swipe', percent: 10, maxDiscount: 10000, minTxn: 5000, summary: '10% SBI' };
     const emi = { bank: 'ICICI Bank', cardType: 'Credit Card', offerType: 'instant_discount', mode: 'EMI', amount: 8000, summary: 'ICICI EMI' };
@@ -48,7 +48,10 @@ describe('agent result verification', () => {
     expect(v.effectivePrice).toBe(56499 - 5650);
     expect(v.bestOffer).toBe('₹5,650 off · SBI Card · Credit Card · Full swipe');
     const e: any = verify({ store: 'reliance', url, price: 56499, offers: [emi] }, null, 'Samsung');
-    expect(e.bestOffer).toBe('₹8,000 off · ICICI Bank · Credit Card · EMI');
+    expect(e.bestOffer).toBeNull();
+    expect(e.effectivePrice).toBeNull();
+    const both: any = verify({ store: 'reliance', url, price: 56499, offers: [{ ...emi, mode: 'EMI & Full swipe' }] }, null, 'Samsung');
+    expect(both.effectivePrice).toBe(48499);
     const low: any = verify({ store: 'reliance', url, price: 3999, offers: [sbi] }, null, 'Samsung');
     expect(low.bestOffer).toBeNull();
   });

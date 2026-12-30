@@ -121,7 +121,8 @@ router.put('/settings', asyncHandler(async (req, res) => {
 }));
 
 // Bank offers on Amazon: read from bank websites or pasted by the admin, worked out on every Amazon price until their last day.
-router.get('/amazon-offers', asyncHandler(async (_req, res) => ok(res, { today: bank.today(), offers: await bank.list(), run: await bank.lastRun(), trust: await bank.trusts() })));
+router.get('/amazon-offers', asyncHandler(async (_req, res) => ok(res, { today: bank.today(), offers: await bank.list(), run: await bank.lastRun(), trust: await bank.trusts(), sites: await bank.sites(), api: await (await import('../amazon/store')).getMeta('pricesInfo').catch(() => null) })));
+router.post('/amazon-offers/sites', asyncHandler(async (req, res) => ok(res, await bank.setSites(!!req.body?.on))));
 router.post('/amazon-offers/check', asyncHandler(async (_req, res) => ok(res, { started: await svc.dispatchWorkflow('bank-offers.yml') })));
 router.post('/amazon-offers/trust', asyncHandler(async (req, res) => ok(res, await bank.trust(!!req.body?.on))));
 router.post('/amazon-offers/:id/answer', asyncHandler(async (req, res) => ok(res, await bank.answer(req.params.id, !!req.body?.use))));

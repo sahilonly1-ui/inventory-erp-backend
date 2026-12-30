@@ -217,7 +217,40 @@ export async function cataloguePage(q: { ean?: string; keywords?: string; token?
   return { items, next: r.pagination?.nextToken ?? null };
 }
 
-export interface MarketPrice { price: number | null; offers: number; featured: boolean }
+export interface MarketPrice {
+  /** What anyone pays now, a running deal included. */
+  price: number | null; offers: number; featured: boolean;
+  /** Before the deal, when one is running. */
+  before: number | null;
+  /** A coupon to tick on the page, on top of that price. */
+  coupon: { off: number; percent: number | null } | null;
+}
+/** Every field name Amazon sent with an offer since the last look: shows in the log if Amazon adds something new. */
+export const offerFields = new Set<string>();
+function noteFields(o: any, at = '', depth = 0) {
+  if (!o || typeof o !== 'object' || depth > 6 || offerFields.size > 200) return;
+  if (Array.isArray(o)) { for (const v of o) noteFields(v, at, depth + 1); return; }
+  for (const [k, v] of Object.entries(o)) { const p = at ? `${at}.${k}` : k; if (v && typeof v === 'object') noteFields(v, p, depth + 1); else offerFields.add(k === 'promotionType' ? `${p}=${v}` : p); }
+}
+/** One offer: Amazon's listing price "doesn't include promotions", so a running deal and a coupon are worked in here. Exported for tests. */
+export function netOffer(o: any): Pick<MarketPrice, 'price' | 'before' | 'coupon'> | null {
+  const n = (v: any) => { const x = Number(v); return Number.isFinite(x) && x > 0 ? x : null; };
+  const list = n(o?.listingPrice?.amount);
+  if (!list) return null;
+  const promos: any[] = Array.isArray(o.promotions) ? o.promotions : [];
+  // What one promotion takes off this price. More than half is not believed.
+  const off = (p: any, from: number) => {
+    const s = p?.promotionSavings ?? {}, d = s.discount ?? {}, end = n(s.discountedPrice?.amount);
+    const v = n(d.amountOff?.amount) ?? (n(d.percentOff) ? (from * n(d.percentOff)!) / 100 : end && end < list ? list - end : 0);
+    return v > 0 && v <= from * 0.5 ? v : 0;
+  };
+  // A deal applies by itself. Its final price is what counts: the listing price may already include it.
+  const deals = promos.filter(p => p?.promotionType === 'DEAL').map(p => n(p.promotionSavings?.discountedPrice?.amount)).filter((v): v is number => !!v && v < list && v >= list * 0.5);
+  const price = deals.length ? Math.min(...deals) : list;
+  // BASKET_BUILDING needs more than one item, so it is not a price for one phone.
+  const c = promos.filter(p => p?.promotionType === 'COUPON').map(p => ({ off: Math.round(off(p, price)), percent: n(p.promotionSavings?.discount?.percentOff) })).filter(v => v.off > 0).sort((a, b) => b.off - a.off)[0];
+  return { price, before: price < list ? list : null, coupon: c ?? null };
+}
 /**
  * Amazon's own answer to "what does this page sell for now": the featured offer, otherwise the
  * lowest new offer. Up to 20 pages per call, one call every 30 seconds (Amazon's limit).
@@ -231,10 +264,12 @@ export async function marketPrices(asins: string[]): Promise<Map<string, MarketP
   for (const x of r.responses ?? []) {
     if (!x?.body?.asin || Number(x.status?.statusCode ?? 200) >= 400) continue;
     const share = (o: any) => Math.max(0, ...(o.featuredOfferSegments ?? []).map((s: any) => Number(s.segmentDetails?.glanceViewWeightPercentage ?? 0)));
-    const amount = (o: any) => { const n = Number(o?.listingPrice?.amount); return n > 0 ? n : null; };
+    const amount = (o: any) => netOffer(o)?.price ?? null;
     const featured = (x.body.featuredBuyingOptions ?? []).filter((f: any) => f.buyingOptionType === 'New').flatMap((f: any) => f.segmentedFeaturedOffers ?? []).filter((o: any) => amount(o)).sort((a: any, b: any) => share(b) - share(a));
     const low = (x.body.lowestPricedOffers ?? []).flatMap((l: any) => l.offers ?? []).filter((o: any) => amount(o) && (!o.subCondition || o.subCondition === 'New')).sort((a: any, b: any) => amount(a)! - amount(b)!);
-    out.set(x.body.asin, { price: amount(featured[0]) ?? amount(low[0]), offers: Math.max(low.length, featured.length), featured: !!featured.length });
+    noteFields([x.body.featuredBuyingOptions, x.body.lowestPricedOffers]);
+    const best = netOffer(featured[0]) ?? netOffer(low[0]);
+    out.set(x.body.asin, { price: best?.price ?? null, before: best?.before ?? null, coupon: best?.coupon ?? null, offers: Math.max(low.length, featured.length), featured: !!featured.length });
   }
   return out;
 }

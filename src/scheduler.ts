@@ -60,7 +60,16 @@ function startPriceWatch(): void {
 // missing pages are searched again, then all prices read.
 function startAmazon(): void {
   const safe = (name: string, f: () => Promise<void>) => async () => { try { await f(); } catch (err: any) { logger.error({ err: err?.message }, `${name} failed`); } };
+  // Prices last read before coupons and deals were part of it: read once now instead of at the next round.
+  setTimeout(safe('Amazon first coupon reading', async () => {
+    const m = await (await import('./modules/amazon/store')).getMeta('pricesInfo');
+    if (m && m.coupons === undefined) await (await import('./modules/amazon/prices.service')).readPrices();
+  }), 90_000);
   cron.schedule('4,19,34,49 * * * *', safe('Amazon daily check', amazonTick), { timezone: TZ });
+  // Bank websites are read only if the admin switched that on (Market Prices → Amazon offers).
+  cron.schedule('20 6,10,14,20 * * *', safe('Bank websites', async () => {
+    if (await (await import('./modules/pricewatch/amazonOffers')).sites()) await (await import('./modules/pricewatch/pricewatch.service')).dispatchWorkflow('bank-offers.yml');
+  }), { timezone: TZ });
   cron.schedule('40 7,10,13,16,19,22 * * *', safe('Amazon prices', () => amazonPrices()), { timezone: TZ });
 }
 

@@ -32,7 +32,7 @@ let lastPlanItems: any[] = [];
     if (F.opFail) { const f = F.opFail; F.opFail = null; return reply(200, { operationId: id, operationStatus: 'FAILED', operationProblems: [{ severity: 'ERROR', code: 'X', message: f }] }); }
     return reply(200, { operationId: id, operationStatus: 'SUCCESS', operationProblems: [] });
   }
-  if (path.startsWith('/batches/')) return reply(200, { responses: body.requests.map((r: any) => ({ status: { statusCode: 200 }, body: { asin: r.asin, ...(F.prices[r.asin] ? { featuredBuyingOptions: [{ buyingOptionType: 'New', segmentedFeaturedOffers: [{ listingPrice: { amount: F.prices[r.asin] }, featuredOfferSegments: [{ segmentDetails: { glanceViewWeightPercentage: 100 } }] }] }] } : {}) } })) });
+  if (path.startsWith('/batches/')) return reply(200, { responses: body.requests.map((r: any) => F.failPrices > 0 && F.failPrices-- ? { status: { statusCode: 500 }, body: { asin: r.asin, errors: [] } } : ({ status: { statusCode: 200 }, body: { asin: r.asin, ...(F.prices[r.asin] ? { featuredBuyingOptions: [{ buyingOptionType: 'New', segmentedFeaturedOffers: [{ listingPrice: { amount: F.prices[r.asin] }, promotions: F.promos?.[r.asin], featuredOfferSegments: [{ segmentDetails: { glanceViewWeightPercentage: 100 } }] }] }] } : {}) } })) });
   if (path.endsWith('/restrictions')) { const p = F.perm[url.searchParams.get('asin')!]; return reply(200, { restrictions: p ? [{ marketplaceId: IN, conditionType: 'new_new', reasons: [{ reasonCode: p, message: 'You need approval to list in this brand.', links: [{ resource: 'https://x', verb: 'GET' }] }] }] : [] }); }
   if (path.startsWith('/catalog')) { const ean = url.searchParams.get('identifiers'); return reply(200, { items: F.catalogue.filter((c: any) => !ean || c.ean === ean).map((c: any) => ({ asin: c.asin, summaries: [{ marketplaceId: IN, itemName: c.name, brand: c.brand ?? null }], identifiers: [{ marketplaceId: IN, identifiers: [{ identifierType: 'EAN', identifier: c.ean ?? '1' }] }], images: [], productTypes: [{ marketplaceId: IN, productType: 'CELLULAR_PHONE' }] })) }); }
   if (path.startsWith('/listings/') && method === 'PUT') return reply(200, { status: url.searchParams.get('mode') ? 'VALID' : F.putStatus, issues: [] });
@@ -204,12 +204,14 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
 
   // Offers read from bank websites: complete ones are used at once, others wait for one OK.
   await db(`DELETE FROM amazon_bank_offers`);
-  const web = (o: any) => ({ bank: 'SBI Card', cardType: 'Credit Card', offerType: 'instant_discount', mode: 'EMI', percent: 10, amount: null, maxDiscount: 300, minTxn: 3000, tiers: [{ min: 3400, off: 50 }, { min: 9000, off: 500 }], startsOn: null, endsOn: dayFrom(1), url: 'https://www.sbicard.com/x', ask: null, summary: 's', ...o });
+  check('websites are off unless switched on', [await bank.ingest([{ name: 'SBI Card', ok: true, offers: [{ bank: 'SBI Card' }] }]), await bank.sites()], [{ added: 0, renewed: 0, skipped: 0, off: true }, false]);
+  await bank.setSites(true);
+  const web = (o: any) => ({ bank: 'SBI Card', cardType: 'Credit Card', offerType: 'instant_discount', mode: 'Full swipe', percent: 10, amount: null, maxDiscount: 300, minTxn: 3000, tiers: [{ min: 3400, off: 50 }, { min: 9000, off: 500 }], startsOn: null, endsOn: dayFrom(1), url: 'https://www.sbicard.com/x', ask: null, summary: 's', ...o });
   const kotak = web({ bank: 'Kotak', percent: 7.5, maxDiscount: null, tiers: [], ask: 'the page does not say the most it gives' });
   const third = web({ bank: 'HDFC Bank', percent: null, maxDiscount: null, minTxn: null, tiers: [{ min: 1000, off: 100 }], ask: 'from SaveMoneyIndia' });
   const feed = (o: any = {}) => [{ name: 'SaveMoneyIndia', ok: true, offers: [third, web({ percent: 9, ask: 'x' })] }, { name: 'SBI Card', ok: true, offers: [web(o)] }, { name: 'Kotak', ok: true, offers: [kotak] }, { name: 'RBL Bank', ok: false, error: 'the page answered 503', offers: [] }];
   check('read from the web: SBI from the bank itself only', await bank.ingest(feed()), { added: 3, renewed: 0, skipped: 0 });
-  check('complete one used at once, with its extra amount', await amazonOf('W2'), [3499, 3149, '₹350 off · SBI Card · Credit Card · EMI', 1]);
+  check('complete one used at once, with its extra amount', await amazonOf('W2'), [3499, 3149, '₹350 off · SBI Card · Credit Card · Full swipe', 1]);
   const all = async () => Object.fromEntries((await bank.list()).map((o: any) => [o.bank, o]));
   check('the others wait', [(await all())['Kotak'].status, (await all())['HDFC Bank'].status, (await pw.status()).offersToOk], ['wait', 'wait', 2]);
   await bank.answer((await all())['HDFC Bank'].id, false); await bank.answer((await all())['Kotak'].id, true);
@@ -218,7 +220,7 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
   check('month over: none', (await amazonOf('W2'))[3], 0);
   check('same terms again next month: no question asked again', [await bank.ingest(feed()), (await all())['Kotak'].status, (await all())['HDFC Bank'] ?? null, (await amazonOf('W2'))[3]], [{ added: 0, renewed: 3, skipped: 0 }, 'on', null, 2]);
   await bank.ingest(feed({ maxDiscount: 100 }));
-  check('terms changed on the bank page: the old one ends', await amazonOf('W2'), [3499, 3237, '₹262 off · Kotak · Credit Card · EMI', 2]);
+  check('terms changed on the bank page: the old one ends', await amazonOf('W2'), [3499, 3237, '₹262 off · Kotak · Credit Card · Full swipe', 2]);
   await bank.ingest([{ name: 'SBI Card', ok: false, error: 'x', offers: [] }, { name: 'Kotak', ok: true, offers: [web({ percent: 90 })] }]);
   check('a page not read or misread changes nothing', (await amazonOf('W2'))[3], 2);
   await bank.remove((await all())['Kotak'].id); await bank.ingest(feed());
@@ -230,7 +232,30 @@ const writes = () => calls.filter(c => c.method !== 'GET' && c.q.get('mode') !==
   await bank.trust(true);
   check('trusted: used, but not the one for certain cards', [(await all())['HDFC Bank'].status, (await all())['HSBC'].status], ['on', 'wait']);
   await bank.ingest([{ ...list3[0], offers: [{ ...third, third: true, tiers: [{ min: 1000, off: 120 }] }] }]);
-  check('and new ones at once', await amazonOf('W2'), [3499, 3379, '₹120 off · HDFC Bank · Credit Card · EMI', 1]);
+  check('and new ones at once', await amazonOf('W2'), [3499, 3379, '₹120 off · HDFC Bank · Credit Card · Full swipe', 1]);
+  await bank.setSites(false);
+  check('switched off: nothing from websites is used', [(await amazonOf('W2'))[3], (await bank.list()).length, (await pw.status()).offersToOk], [0, 0, 0]);
+  check('EMI offer refused', /full-payment/.test(await fails(() => bank.save({ bank: 'SBI Card', mode: 'EMI', percent: 10, endsOn: dayFrom(2) }, 'u'))), true);
+  check('EMI left out of pasted text', (await bank.read('10% instant discount up to ₹1,250 on SBI Credit Card EMI Trxn. Minimum purchase value ₹3,000\nFlat ₹200 Instant Discount on HDFC Bank Credit Card. Min purchase value ₹1,000')).map((o: any) => o.bank), ['HDFC Bank']);
+
+  // Coupons and deals inside Amazon's own price answer.
+  const { netOffer } = require(B + '/src/modules/amazon/client.ts');
+  const promo = (promotionType: string, savings: any) => ({ promotionType, promotionSavings: savings });
+  const at = (amount: number, ...promotions: any[]) => netOffer({ listingPrice: { amount }, promotions });
+  check('plain price', at(1000), { price: 1000, before: null, coupon: null });
+  check('coupon in rupees', at(1000, promo('COUPON', { discount: { type: 'AMOUNT_OFF', amountOff: { amount: 100 } }, discountedPrice: { amount: 900 } })), { price: 1000, before: null, coupon: { off: 100, percent: null } });
+  check('coupon in percent', at(1999, promo('COUPON', { discount: { type: 'PERCENTAGE_OFF', percentOff: 5 } })), { price: 1999, before: null, coupon: { off: 100, percent: 5 } });
+  check('deal lowers the price itself', at(1000, promo('DEAL', { discountedPrice: { amount: 850 } })), { price: 850, before: 1000, coupon: null });
+  check('deal already in the price: not taken off twice', at(850, promo('DEAL', { discount: { type: 'PERCENTAGE_OFF', percentOff: 15 }, discountedPrice: { amount: 850 } })), { price: 850, before: null, coupon: null });
+  check('buy-2 offers and unbelievable ones do not count', at(1000, promo('BASKET_BUILDING', { discount: { percentOff: 10 } }), promo('COUPON', { discount: { amountOff: { amount: 900 } } }), promo('DEAL', { discountedPrice: { amount: 10 } })), { price: 1000, before: null, coupon: null });
+  F.promos = { B0JBLGO4BL: [promo('COUPON', { discount: { type: 'AMOUNT_OFF', amountOff: { amount: 200 } }, discountedPrice: { amount: 3299 } })] };
+  F.failPrices = 1;   // the first call fails for these pages: they are asked again
+  await pr.readPrices(['W2']);
+  check('coupon shown on Market Prices, after a page that failed once', [await amazonOf('W2'), F.failPrices], [[3499, 3299, '₹200 off · Coupon', 1], 0]);
+  await bank.save({ bank: 'HDFC Bank', cardType: 'Credit Card', mode: 'Full swipe', amount: 300, endsOn: dayFrom(2), itemId: 'W2' }, 'u');
+  check('a bigger bank offer leads, both listed', await amazonOf('W2'), [3499, 3199, '₹300 off · HDFC Bank · Credit Card · Full swipe', 2]);
+  delete F.promos;
+
   process.env.AMAZON_ALLOW_LIVE = 'listings';
   check('"listings" opens listings, not shipments', [(await svc.status()).listingAllowed, (await svc.status()).liveAllowed], [true, false]);
   process.env.AMAZON_ALLOW_LIVE = 'yes';

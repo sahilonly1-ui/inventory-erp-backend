@@ -1,11 +1,11 @@
 /**
  * Bank and card offers for Amazon prices.
  *
- * No Amazon API gives bank offers, and Amazon.in pages are not read by a program. The banks publish
- * the same offers on their own websites, with the last day: scraper/banks.mjs reads those pages 4 times
- * a day and posts them here (ingest). An offer whose page states every condition is used at once, any
- * other waits for one OK from the admin, which then also holds when the same offer comes back next
- * month. The admin can also paste an offer. All are worked out on every Amazon price until the last day.
+ * Coupons and deals come with the price from Amazon's API (amazon/prices.service.ts). Bank offers are
+ * in none of Amazon's APIs, so the admin can add one here with its last day. Reading them from the
+ * banks' own websites (scraper/banks.mjs → ingest) is built but OFF: the owner does not want to depend
+ * on other websites. One switch (`sites`) turns it on; off, nothing that came from a website is used.
+ * Only full-payment offers count: EMI-only ones are refused everywhere.
  */
 import { randomUUID } from 'crypto';
 import { pathToFileURL } from 'url';
@@ -37,11 +37,21 @@ const COLS = `o.id, o.bank, o."cardType", o."offerType", o.mode, o.amount::float
   o."itemId", o.brands, o.categories, to_char(o."startsOn",'YYYY-MM-DD') AS "startsOn", to_char(o."endsOn",'YYYY-MM-DD') AS "endsOn",
   o.tiers, o.status, o.ask, o.source, o."sourceUrl"`;
 
+const SITES = 'bankOfferSites';
+/** Are offers from other websites used? Off unless the admin turns it on. */
+export const sites = async () => (await q<{ value: any }>(`SELECT value FROM price_watch_settings WHERE key=$1`, SITES))[0]?.value === true;
+export async function setSites(on: boolean) {
+  await x(`INSERT INTO price_watch_settings(key,value,"updatedAt") VALUES($1,$2::jsonb,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,"updatedAt"=now()`, SITES, JSON.stringify(on));
+  return { on };
+}
+/** Offers in play: the admin's own, websites' only when switched on, never EMI-only. */
+const USED = `(o.source IS NULL OR EXISTS (SELECT 1 FROM price_watch_settings s WHERE s.key='${SITES}' AND s.value='true'::jsonb)) AND upper(COALESCE(o.mode,''))<>'EMI' AND o."offerType"<>'no_cost_emi'`;
+
 /** All that have not ended (and the admin's own that ended in the last 30 days, to be renewed). */
 export const list = () => q<BankOffer>(`SELECT ${COLS}, i.name AS "itemName" FROM amazon_bank_offers o LEFT JOIN price_watch_items i ON i.id=o."itemId"
-  WHERE o.status<>'no' AND (o."endsOn" >= $1::date OR (o.source IS NULL AND o."endsOn" >= $1::date - 30)) ORDER BY o."endsOn" DESC, o.bank`, today());
+  WHERE ${USED} AND o.status<>'no' AND (o."endsOn" >= $1::date OR (o.source IS NULL AND o."endsOn" >= $1::date - 30)) ORDER BY o."endsOn" DESC, o.bank`, today());
 /** Only those that hold today. */
-export const current = () => q<BankOffer>(`SELECT ${COLS} FROM amazon_bank_offers o WHERE o.status='on' AND o."endsOn" >= $1::date AND (o."startsOn" IS NULL OR o."startsOn" <= $1::date)`, today());
+export const current = () => q<BankOffer>(`SELECT ${COLS} FROM amazon_bank_offers o WHERE ${USED} AND o.status='on' AND o."endsOn" >= $1::date AND (o."startsOn" IS NULL OR o."startsOn" <= $1::date)`, today());
 
 /** The offers that hold for one entry. */
 export function offersFor(all: BankOffer[], item: { id: string; brand?: string | null; category?: string | null }): BankOffer[] {
@@ -49,13 +59,14 @@ export function offersFor(all: BankOffer[], item: { id: string; brand?: string |
   return all.filter(o => (o.itemId ? o.itemId === item.id : has(o.brands, item.brand) && has(o.categories, item.category)));
 }
 
+const isEmi = (o: any) => o?.offerType === 'no_cost_emi' || /^emi$/i.test(String(o?.mode ?? '').trim());
 // The scraper's own offer reader (an ES module), so pasted text is understood as page text was.
 const load = new Function('u', 'return import(u)') as (u: string) => Promise<any>;
 export async function read(text: string) {
   const t = String(text ?? '').slice(0, 20_000);
   if (!t.trim()) throw new BadRequestError('Paste the offer text first');
   const lib = await load(pathToFileURL(join(process.cwd(), 'scraper', 'lib.mjs')).href);
-  return lib.extractOffers(t) as Partial<BankOffer>[];
+  return (lib.extractOffers(t) as Partial<BankOffer>[]).filter(o => !isEmi(o));
 }
 
 const tiersOf = (v: unknown) => (Array.isArray(v) ? v : []).map((t: any) => ({ min: num(t?.min) ?? 0, off: num(t?.off) ?? 0 })).filter(t => t.min && t.off).sort((a, b) => a.min - b.min).slice(0, 12);
@@ -70,6 +81,7 @@ function tidy(b: any) {
     categories: (Array.isArray(b?.categories) ? b.categories : []).map((v: any) => String(v).trim()).filter(Boolean).slice(0, 60),
     startsOn: day(b?.startsOn), endsOn: day(b?.endsOn), tiers: tiersOf(b?.tiers),
   };
+  if (isEmi(o)) throw new BadRequestError('Only full-payment offers are used, not EMI ones');
   if (!o.bank) throw new BadRequestError('Which bank or card is the offer for?');
   if (!o.endsOn) throw new BadRequestError('Set the last day of the offer, so that it stops by itself');
   if (o.startsOn && o.startsOn > o.endsOn) throw new BadRequestError('The offer ends before it starts');
@@ -119,10 +131,11 @@ export async function trust(on: boolean) {
   return { on };
 }
 export const lastRun = async () => (await q<{ value: any }>(`SELECT value FROM price_watch_settings WHERE key=$1`, RUN))[0]?.value ?? null;
-export const waiting = async () => (await q<{ n: number }>(`SELECT COUNT(*)::int AS n FROM amazon_bank_offers WHERE status='wait' AND "endsOn" >= $1::date`, today()))[0]?.n ?? 0;
+export const waiting = async () => (await q<{ n: number }>(`SELECT COUNT(*)::int AS n FROM amazon_bank_offers o WHERE ${USED} AND o.status='wait' AND o."endsOn" >= $1::date`, today()))[0]?.n ?? 0;
 
 /** What scraper/banks.mjs read. The terms (not the dates) make an offer the same one: its last day moves on, the admin's answer stays. */
 export async function ingest(sources: any[]) {
+  if (!(await sites())) return { added: 0, renewed: 0, skipped: 0, off: true };
   const now = today(), done: any[] = [], trusted = await trusts();
   let added = 0, renewed = 0, skipped = 0;
   // Banks first: what a bank says itself is not asked again from another site's list.

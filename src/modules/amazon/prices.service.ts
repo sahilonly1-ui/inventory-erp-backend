@@ -1,6 +1,7 @@
 /**
  * Amazon's prices for Market Prices, from Amazon's own pricing API (the seller account), not from
- * the website. It gives the price and whether anyone sells it now. Bank offers are not part of it.
+ * the website. It gives the price, whether anyone sells it now, running deals and coupons. Bank offers
+ * are in none of Amazon's APIs (all 134 published definitions searched on 30-Dec-2026).
  */
 import { logger } from '../../config/logger';
 import * as amz from './client';
@@ -58,11 +59,20 @@ export async function readPrices(ids?: string[]): Promise<void> {
     const extra = ids ? [] : (await q(`SELECT DISTINCT asin FROM amazon_pages WHERE asin IS NOT NULL AND verdict='same' AND permission='ok' AND "foundBy"<>'listing'`)).map(r => r.asin as string);
     const asins = [...new Set([...[...want.values()].flat(), ...extra])];
     const prices = new Map<string, amz.MarketPrice>();
-    let saved = 0;
+    let saved = 0, coupons = 0, deals = 0;
     const left = new Map([...want].map(([id, list]) => [id, new Set(list)]));
-    for (let n = 0; n < asins.length; n += 20) {
-      const part = asins.slice(n, n + 20);
-      const got = await amz.marketPrices(part);
+    // One failed call does not end the run: its pages, and those Amazon gave no answer for, are asked once more at the end.
+    const parts: { list: string[]; last: boolean }[] = [];
+    for (let n = 0; n < asins.length; n += 20) parts.push({ list: asins.slice(n, n + 20), last: false });
+    let retry: string[] = [], failed = 0, inRow = 0;
+    for (let k = 0; k < parts.length; k++) {
+      const { list, last } = parts[k];
+      let got = new Map<string, amz.MarketPrice>();
+      try { got = await amz.marketPrices(list); inRow = 0; }
+      catch (e: any) { failed++; logger.warn({ err: e?.message, pages: list.length }, 'Amazon: one price call failed'); if (++inRow >= 3) throw e; }
+      const part = last ? list : list.filter(a => got.has(a));
+      if (!last) retry.push(...list.filter(a => !got.has(a)));
+      if (k === parts.length - 1 && retry.length) { for (let n = 0; n < retry.length; n += 20) parts.push({ list: retry.slice(n, n + 20), last: true }); retry = []; }
       for (const [a, p] of got) {
         prices.set(a, p);
         await x(`INSERT INTO amazon_prices (asin, price, offers, "checkedAt") VALUES ($1,$2,$3,now()) ON CONFLICT (asin) DO UPDATE SET price=EXCLUDED.price, offers=EXCLUDED.offers, "checkedAt"=now()`, a, p.price, p.offers);
@@ -74,14 +84,20 @@ export async function readPrices(ids?: string[]): Promise<void> {
         left.delete(id);
         const known = want.get(id)!.filter(a => prices.has(a));
         if (!known.length) continue;
-        const best = known.filter(a => prices.get(a)!.price).sort((a, b) => prices.get(a)!.price! - prices.get(b)!.price!)[0];
+        const best = known.filter(a => prices.get(a)!.price).sort((a, b) => prices.get(a)!.price! - prices.get(b)!.price! || (prices.get(b)!.coupon?.off ?? 0) - (prices.get(a)!.coupon?.off ?? 0))[0];
         const asin = best ?? known[0];
-        await saveReading(id, { store: 'amazon', url: `https://www.amazon.in/dp/${asin}`, price: best ? prices.get(best)!.price : null, inStock: !!best, title: nameOf.get(asin) ?? null, note: best ? null : 'No seller has it on Amazon right now' }, 'amazon-api');
+        const p = best ? prices.get(best)! : null, c = p?.coupon;
+        if (c) coupons++;
+        if (p?.before) deals++;
+        await saveReading(id, { store: 'amazon', url: `https://www.amazon.in/dp/${asin}`, price: p?.price ?? null, inStock: !!best,
+          offers: c ? [{ bank: 'Coupon', cardType: null, offerType: 'coupon', mode: null, amount: c.percent ? null : c.off, percent: c.percent, maxDiscount: null, minTxn: null, summary: `Tick the coupon on the Amazon page: ₹${c.off.toLocaleString('en-IN')} off${c.percent ? ` (${c.percent}%)` : ''}`, value: c.off } as any] : [],
+          title: nameOf.get(asin) ?? null, note: p?.before ? `Deal running on Amazon: ₹${Math.round(p.before).toLocaleString('en-IN')} without it` : best ? null : 'No seller has it on Amazon right now' }, 'amazon-api');
         saved++;
       }
     }
-    if (!ids) await setMeta('pricesInfo', { at: new Date().toISOString(), entries: saved, pages: asins.length });
-    logger.info({ entries: saved, pages: asins.length, withPrice: [...prices.values()].filter(p => p.price).length }, 'Amazon: market prices read');
+    if (!ids) await setMeta('pricesInfo', { at: new Date().toISOString(), entries: saved, pages: asins.length, unread: asins.length - prices.size, coupons, deals });
+    logger.info({ entries: saved, pages: asins.length, withPrice: [...prices.values()].filter(p => p.price).length, unread: asins.length - prices.size, failedCalls: failed, coupons, deals }, 'Amazon: market prices read');
+    if (!ids) logger.info({ fields: [...amz.offerFields].sort() }, 'Amazon: fields sent with offers');
     forgetList();
   } catch (e: any) { logger.warn({ err: e?.message }, 'Amazon: market prices not read'); }
   finally {

@@ -375,9 +375,10 @@ async function buildItemsNow() {
   const clean = (s: any) => {
     if (!s) return s;
     const out = { ...s, price: num(s.price), mrp: num(s.mrp), effectivePrice: num(s.effectivePrice) };
-    const offers = Array.isArray(s.offers) ? s.offers.filter((o: any) => typeof o?.value === 'number') : [];
-    if (offers.length && out.price) {
-      const b = bestOfferOf(offers);
+    const all = Array.isArray(s.offers) ? s.offers.filter((o: any) => typeof o?.value === 'number') : [];
+    out.offers = (Array.isArray(s.offers) ? s.offers : []).filter((o: any) => !emiOnly(o));
+    if (all.length && out.price) {
+      const b = bestOfferOf(all);
       out.bestOffer = b ? offerLabel(b) : null;
       out.effectivePrice = b ? out.price - b.value : null;
     }
@@ -394,7 +395,7 @@ async function buildItemsNow() {
       // From before Amazon's API took over: an old scraped price is not shown as if it were new.
       const ours = (r: any) => (api && r?.method !== 'amazon-api' ? undefined : r);
       // Amazon's bank offers come from the admin's list as it is today, not from when the price was read.
-      const withBank = (r: any) => (api && r ? { ...r, ...bankPart(r.price == null ? null : Number(r.price), bankOffers, i) } : r);
+      const withBank = (r: any) => (api && r ? { ...r, ...bankPart(r.price == null ? null : Number(r.price), bankOffers, i, couponsOf(r.offers)) } : r);
       const last = withBank(ours(latestOf.get(`${i.id}|${k}`)));
       const g = withBank(ours(goodOf.get(`${i.id}|${k}`)));
       // The last good reading is only shown when the latest one isn't usable: not sent twice otherwise (keeps the list small).
@@ -532,8 +533,9 @@ export async function priceDrops(days = 1) {
       store: r.store, now, was, wasStore: r.wasStore, storeWas: r.storeWas == null ? null : Number(r.storeWas),
       drop: was - now, pct: Math.round(((was - now) / was) * 1000) / 10,
       droppedAt: r.droppedAt ?? r.fetchedAt, prevAt: r.prevAt, url: r.url, inStock: r.inStock,
-      effectivePrice: r.effectivePrice == null ? null : Number(r.effectivePrice),
-      bestOffer: r.bestOffer, stock: Number(r.stock),
+      // (readings from before EMI offers were left out may still carry one)
+      effectivePrice: r.effectivePrice == null || / · EMI$/.test(r.bestOffer ?? '') ? null : Number(r.effectivePrice),
+      bestOffer: / · EMI$/.test(r.bestOffer ?? '') ? null : r.bestOffer, stock: Number(r.stock),
       matchedBy: others.filter(o => Math.round(o.price) === Math.round(now)).map(o => o.store),
       nextBest: others.find(o => o.price > now) ?? null,
     };
@@ -835,16 +837,20 @@ function offerValue(o: AgentOffer, price: number): number {
   return Math.max(0, Math.round(v));
 }
 
+/** Given only on EMI. The owner wants full-payment offers only (Dec 2026): these are neither counted nor shown. */
+export const emiOnly = (o: { offerType?: string | null; mode?: string | null }) => o?.offerType === 'no_cost_emi' || /^(no cost )?emi$/i.test(String(o?.mode ?? '').trim());
+/** Coupons Amazon's API gave with a stored price. */
+const couponsOf = (offers: any): any[] => (Array.isArray(offers) ? offers : []).filter((o: any) => o?.offerType === 'coupon' && o.value > 0);
+
 /**
- * The offer shown under a store's price: the best instant bank-card discount on full
- * payment. Wallet / co-brand cashback (Amazon Pay ICICI, NeuCoins, Flipkart Axis
- * cashback), UPI and pay-later offers count only when there is no such discount, and
- * EMI-only offers only when nothing else exists.
+ * The offer shown under a store's price: the best instant bank-card discount (or a coupon
+ * anyone can use) on full payment. Wallet / co-brand cashback (Amazon Pay ICICI, NeuCoins,
+ * Flipkart Axis cashback), UPI and pay-later offers count only when there is no such
+ * discount. EMI-only offers never count.
  */
 export function offerTier(o: { offerType?: string | null; mode?: string | null; bank?: string | null; cardType?: string | null }): number {
-  const emi = /^emi$/i.test(String(o.mode ?? '').trim());
   const card = /card/i.test(String(o.cardType ?? '')) || (!o.cardType && !!o.bank && !/upi|pay later|wallet/i.test(String(o.bank)));
-  if (emi) return 4;
+  if (o.offerType === 'coupon') return 1;
   if (o.offerType === 'instant_discount' && card) return 1;
   if (o.offerType === 'cashback' && card) return 2;
   return 3;
@@ -852,17 +858,17 @@ export function offerTier(o: { offerType?: string | null; mode?: string | null; 
 export const offerLabel = (b: { value: number; offerType?: string | null; bank?: string | null; cardType?: string | null; mode?: string | null }) =>
   [`₹${b.value.toLocaleString('en-IN')} ${b.offerType === 'cashback' ? 'cashback' : 'off'}`, b.bank, b.cardType, b.mode].filter(Boolean).join(' · ');
 export function bestOfferOf<T extends { offerType?: string | null; mode?: string | null; bank?: string | null; cardType?: string | null; value: number }>(offers: T[]): T | undefined {
-  return offers.filter(o => o.offerType !== 'no_cost_emi' && o.value > 0)
+  return offers.filter(o => !emiOnly(o) && o.value > 0)
     .sort((a, b) => offerTier(a) - offerTier(b) || b.value - a.value)[0];
 }
 
 /** The admin's Amazon bank offers worked out on one price: the same parts a scraped price carries. */
-export function bankPart(price: number | null, all: BankOffer[], item: { id: string; brand?: string | null; category?: string | null }) {
-  const offers = !price ? [] : offersFor(all, item).map(o => {
+export function bankPart(price: number | null, all: BankOffer[], item: { id: string; brand?: string | null; category?: string | null }, coupons: any[] = []) {
+  const offers = !price ? [] : [...coupons, ...offersFor(all, item).map(o => {
     const c: AgentOffer = { bank: o.bank, cardType: o.cardType, offerType: o.offerType, mode: o.mode, amount: o.amount, percent: o.percent, maxDiscount: o.maxDiscount, minTxn: o.minTxn, summary: o.summary };
     const value = offerValue(c, price) + Math.max(0, ...(o.tiers ?? []).filter(t => price >= t.min).map(t => t.off));
     return { ...c, endsOn: o.endsOn, value: value > price * 0.5 ? 0 : value };
-  });
+  })];
   const best = bestOfferOf(offers);
   return { offers, bestOffer: best ? offerLabel(best) : null, effectivePrice: best && price ? price - best.value : null };
 }
@@ -913,10 +919,8 @@ export function verify(r: AgentResult, expected: number | null, brand: string | 
     return { ...clean, value: value > price * 0.5 ? 0 : value };
   }).filter(o => o.summary || o.bank);
 
-  // "Best deal" is what a customer pays on a full (non-EMI) payment; EMI-only
-  // savings are still listed under the store but don't set the effective price.
-  // When the only bank saving is on EMI (Reliance "₹5,000 off on ICICI No Cost EMI"),
-  // that one is shown, marked EMI.
+  // "Best deal" is what a customer pays on a full (non-EMI) payment. EMI-only savings are
+  // stored with the reading but never set the effective price.
   const best = bestOfferOf(offers);
   const effectivePrice = best && best.value > 0 ? price - best.value : null;
   // "₹1,500 off · HDFC Bank · Credit Card · Full swipe" — what the saving is, then on what.
@@ -1010,7 +1014,7 @@ export async function saveReading(itemId: string, r: AgentResult, method: string
     `INSERT INTO price_watch_links("itemId",store,url,"notListed","discoveredAt","updatedAt") VALUES($1,$2,$3,false,now(),now())
      ON CONFLICT("itemId",store) DO UPDATE SET url=EXCLUDED.url,"notListed"=false,"updatedAt"=now() WHERE price_watch_links."lockedByUser"=false`, itemId, r.store, v.url);
   // Kept with the reading as well: price history and price drops show the offers of that day.
-  const b = r.store === 'amazon' ? bankPart(v.price ?? null, await currentBankOffers().catch(() => []), item) : { offers: [], bestOffer: null, effectivePrice: null };
+  const b = r.store === 'amazon' ? bankPart(v.price ?? null, await currentBankOffers().catch(() => []), item, v.price ? couponsOf(r.offers) : []) : { offers: [], bestOffer: null, effectivePrice: null };
   await x(`INSERT INTO price_snapshots("itemId",store,url,status,price,mrp,"inStock",title,offers,notes,method,"effectivePrice","bestOffer") VALUES($1,$2,$3,$4,$5,$6,$7,$8,$11::jsonb,$9,$10,$12,$13)`,
     itemId, r.store, v.url ?? link?.url ?? null, v.status, v.price ?? null, v.mrp ?? null, v.inStock ?? r.inStock ?? null, v.title ?? r.title ?? null, (v.notes ?? []).join(' · ') || null, method,
     JSON.stringify(b.offers), b.effectivePrice, b.bestOffer);
